@@ -1,0 +1,113 @@
+box:
+  id: gway-001
+  role: Control
+  base_os:
+    family: Raspberry Pi OS
+    architecture: arm64
+    pin_required: true
+    note: Use a verified base image checksum from gway-rpi-ops before media build.
+
+source_policy:
+  require_clean_source_refs: true
+  require_recorded_source_sha: true
+  reject_dirty_worktree_pins: true
+  secrets_in_source: forbidden
+
+required_repos:
+  - arthexis
+  - gway-ap-kiosk
+  - gway-lcd-sound
+  - gway-field-usb
+  - gway-bastion-security
+  - gway-jabra-recorder
+  - gway-rpi-ops
+  - gway-agent-ops
+  - kindle-postbox
+
+optional_or_transition_repos:
+  - gway-mail-todo
+  - local-standalone-tools
+
+system_services:
+  suite:
+    - arthexis.service
+    - arthexis-ap-portal.service
+    - arthexis-vnc-kiosk.service
+  ap_wifi:
+    - arthexis-wifi-role.timer
+    - prodigy-ap-password.service
+    - arthexis-ap-authorized-firewall-sync.service
+  kiosk:
+    - gway-kiosk-status.service
+  lcd_sound:
+    - lcd-arthexis.service
+    - gway-eth0-node-lcd.service
+    - gway-event-sound.service
+    - gway-event-sound-hotplug@.service
+    - arthexis-llm-lcd-summary.timer
+  rfid:
+    - rfid-scan-publisher.service
+  usb_field:
+    - arthexis-usb-inventory.timer
+    - gway-gadget-next-boot.service
+    - gway-gadget-passthrough.service
+    - gway-gadget-serial-console@.service
+  bastion:
+    - bastion-ssh-agent.service
+    - bastion-usb-refresh.timer
+  readiness:
+    - arthexis-readiness-watch.timer
+
+user_services:
+  rfid:
+    - rfid-mode-runner.service
+  lcd_sound:
+    - lcd-lockfile.service
+    - lcd-system-info-publisher.timer
+  jabra:
+    - gway-jabra-rolling-recorder.service
+    - jabra-noise-watch.timer
+  kiosk:
+    - workgroup-kiosk-screenshot.service
+  usb_field:
+    - gway-gadget-arm-watch.service
+
+host_customizations:
+  required_private_inputs:
+    - NetworkManager profiles for local uplinks
+    - AP SSID/password material
+    - bastion private key and USB unlock policy
+    - GitHub/token bootstrap material
+    - RFID card registry and labels
+    - customer/OCPP/energy account data
+    - local mail credentials if mail watchers remain enabled
+    - Kindle device identity and postbox credentials when used
+  generated_state:
+    - logs
+    - recordings
+    - LCD lockfiles
+    - RFID scan histories
+    - CUPS queues
+    - image build artifacts
+    - USB captures
+    - pcap files
+    - caches
+
+validation_gates:
+  before_burn:
+    - all required repos clean at selected refs
+    - base image checksum verified
+    - profile file mode 0600
+    - image customization exits successfully
+    - image inspection reports expected node id and roles
+  after_boot:
+    - default route and DNS
+    - AP SSID visible and portal reachable
+    - arthexis HTTP reachable
+    - kiosk status reachable on loopback
+    - LCD service active and lockfile events render
+    - RFID publisher and runner active
+    - USB gadget helpers installed
+    - bastion guard passes
+    - no failed system or user units
+

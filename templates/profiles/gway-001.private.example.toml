@@ -1,0 +1,38 @@
+# Example only. Copy outside the repository, chmod 0600, and fill privately.
+# Never commit real values.
+
+[box]
+id = "gway-001"
+role = "Control"
+
+[network]
+# Names only; profile bodies and PSKs stay private.
+required_profiles = ["SITE-UPLINK-1", "SITE-UPLINK-2"]
+ap_ssid = "PRODIGY"
+ap_password_source = "private"
+
+[bastion]
+private_key_source = "private-usb-or-operator"
+github_token_source = "guarded-bootstrap"
+usb_unlock_policy = "private"
+
+[rfid]
+registry_source = "private-backup-or-local-reregister"
+raw_card_ids_in_source = false
+
+[ocpp]
+charger_profiles_source = "private-or-product-database"
+energy_accounts_source = "private-or-product-database"
+
+[mail]
+enabled = false
+credentials_source = "private"
+
+[kindle]
+enabled = false
+device_identity_source = "private"
+
+[printer]
+enabled = false
+queue_names = []
+

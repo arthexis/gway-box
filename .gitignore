@@ -1,0 +1,16 @@
+/.venv/
+/build/
+/dist/
+/artifacts/
+/state/
+/logs/
+/private/
+/*.img
+/*.img.xz
+/*.zip
+/*.pcap
+/*.key
+/*.pem
+*.pyc
+__pycache__/
+

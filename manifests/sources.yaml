@@ -1,0 +1,117 @@
+# Source ownership map for GWAY box assembly.
+# Rebuild pins must be clean, reviewed refs. The observed refs here are an
+# inventory snapshot only when a repo is dirty.
+
+repos:
+  arthexis:
+    path: /home/arthe/arthexis
+    role: suite product application
+    owns:
+      - Django suite runtime
+      - OCPP/energy/account models
+      - product-level RFID records and imports
+      - AP portal application when served by the suite
+    exclude_from_gway_box:
+      - host-local AP firewall scripts
+      - standalone kiosk status server
+      - hardware RFID runner sidecars
+      - LCD/audio daemons
+      - USB gadget and field probing tools
+      - bastion/token guards
+
+  gway-ap-kiosk:
+    path: /home/arthe/gway-ap-kiosk
+    role: AP, kiosk, RFID, Wi-Fi role
+    owns:
+      - PRODIGY AP helpers and AP reveal/reset commands
+      - AP nftables/firewall templates
+      - standalone kiosk status server
+      - gway-kiosk-status.service source
+      - RFID scan publisher, mode runner, registration helpers, templates
+      - Wi-Fi role helper source
+
+  gway-lcd-sound:
+    path: /home/arthe/gway-lcd-sound
+    role: LCD, sound, GPIO, local audio event surface
+    owns:
+      - lcd-arthexis and LCD lockfile services
+      - LCD summary/system-info publishers
+      - eth0 LCD node monitor
+      - GPIO/event-sound monitor and hotplug units
+      - mute toggle and local sound helper source
+
+  gway-field-usb:
+    path: /home/arthe/gway-field-usb
+    role: field probing, examine, USB gadget, EV Ethernet
+    owns:
+      - examine command and examine skill bundle
+      - passive USB/Ethernet field capture helpers
+      - EV/OCPP Ethernet simulator/intake helpers
+      - USB gadget arm, bridge, input, storage, console helpers
+      - RFID examine stop/trigger helpers
+      - USB inventory source
+
+  gway-bastion-security:
+    path: /home/arthe/gway-bastion-security
+    role: guarded keys, USB unlock, GitHub/token safety
+    owns:
+      - bastion-key-present and bastion-require
+      - usb-git and guarded gh wrappers
+      - bastion USB refresh and SSH-agent units
+      - token bootstrap helpers
+      - USB unlock controls
+
+  gway-jabra-recorder:
+    path: /home/arthe/gway-jabra-recorder
+    role: Jabra recorder and noise monitoring
+    owns:
+      - rolling recorder service
+      - noise watch/listen/alarm helpers
+      - microphone fallback configuration templates
+      - Piper/Jabra recording-related helpers
+
+  gway-rpi-ops:
+    path: /home/arthe/gway-rpi-ops
+    role: image build, SD burn, Raspberry Pi field ops
+    owns:
+      - gway-image-build and progress/status helpers
+      - burn-rpi-image integration
+      - recovery image preparation and inspection
+      - NetworkManager profile sharing
+      - remote RPi triage, repair, validate, configure tools
+
+  gway-agent-ops:
+    path: /home/arthe/gway-agent-ops
+    role: local agent/workgroup operations
+    owns:
+      - Codex/GWAY operational alerts
+      - workgroup-oriented host helpers
+
+  kindle-postbox:
+    path: /home/arthe/kindle-postbox
+    role: Kindle documentation postbox
+    owns:
+      - Kindle postbox delivery source
+      - FTP/import source code
+      - install-systemd helper
+
+  gway-mail-todo:
+    path: /home/arthe/gway-mail-todo
+    role: mail/TODO transition archive
+    owns:
+      - historical tecnologia/admin mail watchers
+      - boot-health email source if still active
+      - legacy TODO snapshots
+    note: Future durable TODO/mail handling should move to a permanent service,
+      not remain an ad-hoc control-node customization.
+
+  local-standalone-tools:
+    path: /home/arthe/local-standalone-tools
+    role: unrelated local tools archive
+    owns:
+      - non-GWAY loose utilities
+    exclude_from_gway_box:
+      - runtime databases
+      - generated documents
+      - OAuth tokens and credentials
+
