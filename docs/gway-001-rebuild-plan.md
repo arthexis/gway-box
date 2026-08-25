@@ -40,7 +40,9 @@ Required source repos:
 | Bastion/security | `gway-bastion-security` | bastion guard, USB unlock, guarded GitHub/token helpers |
 | Jabra/noise | `gway-jabra-recorder` | rolling recorder, noise watch/listen/alarm |
 | RPi/image ops | `gway-rpi-ops` | image build, burn, progress, remote validate |
-| Agent ops | `gway-agent-ops` | Codex/workgroup operational helpers |
+| Agent ops | `gway-agent-ops` | Codex/operator automation helpers |
+| Boot stagger | `gway-boot-stagger` | Shared startup-delay helper for systemd units |
+| Guide | `gway-guide` | Host-local command discovery |
 | Kindle docs | `kindle-postbox` | Kindle delivery and postbox units |
 
 Transition/optional:
@@ -113,7 +115,6 @@ Install and enable from owner repos:
 | `gway-jabra-rolling-recorder.service` | `gway-jabra-recorder` | Source-owned, private recordings excluded |
 | `jabra-noise-watch.timer` | `gway-jabra-recorder` | Source-owned |
 | `kindle-postbox` units | `kindle-postbox` | Optional source-owned |
-| `arthexis-readiness-watch.timer` | needs owner confirmation | Gap unless source located |
 | `arthexis-llm-lcd-summary.timer` | likely `gway-lcd-sound` | Confirm migration from legacy local packaging |
 
 ## Phase 4: Installed Commands
@@ -130,20 +131,16 @@ Source-owned examples:
 | `bastion-*`, `usb-git`, `usb-ssh`, `usb-unlock-*` | `gway-bastion-security` |
 | `gway-jabra-*`, `jabra-*` | `gway-jabra-recorder` |
 | `gway-image-*`, `gway-write-status`, `burn-rpi-image.sh`, `gwx`, `gway-nm-share`, `gway-node-validate` | `gway-rpi-ops` |
-| `guide`, `arthexis`, `arx` shortcut | host utility; confirm current source or move |
+| `guide` | `gway-guide` | Source-owned command discovery surface |
+| `gway-boot-stagger-until` | `gway-boot-stagger` | Source-owned shared startup delay |
+| `arthexis` / `arx` shortcut | not bundled by default | Preserve in `gway-agent-ops` only if active use is proven; otherwise delete from rebuild target |
 
 Immediate ownership checks still needed:
 
-- `arthexis-post-upgrade-hook`
-- `arthexis-readiness-watch`
-- `arthexis-rfid-energy-account-next`
-- `arthexis-workgroup-user`
 - `arthexis-usb-inventory`
 - `arthexis-wifi-role`
-- `prodigy-nmcli`
 - `gway-system-notify`
-- `gway-boot-stagger-until`
-- `guide` and legacy guide backups
+- `guide` legacy backups
 - camera commands such as `rpicam-*` if not just OS packages
 
 These must be either located in an owner repo, moved, documented as OS package
@@ -192,7 +189,8 @@ No rebuild should be called complete until every row below is closed.
 | --- | --- |
 | Dirty split repos | Finish, commit, or explicitly exclude dirty changes before source pin |
 | Legacy `arthexis-*` host helpers | Locate source owner or move to correct split repo |
-| `guide`/`arx` shortcut source | Confirm source ownership and install path |
+| `guide` legacy backups | Exclude from rebuild; source lives in `gway-guide` |
+| `arx` shortcut | Preserve in `gway-agent-ops` only if active use appears; otherwise remove from rebuild target |
 | `arthexis-llm-lcd-summary` legacy unit | Move to `gway-lcd-sound` or retire |
 | Mail/TODO local handling | Decide server-side move, archive-only, or source-owned local service |
 | Camera/gallery host packages | Classify as OS package, remove, or create/source owner |
@@ -214,4 +212,3 @@ No rebuild should be called complete until every row below is closed.
 6. Pass the post-boot validation gates.
 7. Explain every installed non-OS command and unit as repo-owned,
    customization-owned, generated state, or intentionally absent.
-

@@ -22,6 +22,8 @@ required_repos:
   - gway-jabra-recorder
   - gway-rpi-ops
   - gway-agent-ops
+  - gway-boot-stagger
+  - gway-guide
   - kindle-postbox
 
 optional_or_transition_repos:
@@ -55,8 +57,6 @@ system_services:
   bastion:
     - bastion-ssh-agent.service
     - bastion-usb-refresh.timer
-  readiness:
-    - arthexis-readiness-watch.timer
 
 user_services:
   rfid:
@@ -67,8 +67,6 @@ user_services:
   jabra:
     - gway-jabra-rolling-recorder.service
     - jabra-noise-watch.timer
-  kiosk:
-    - workgroup-kiosk-screenshot.service
   usb_field:
     - gway-gadget-arm-watch.service
 
@@ -110,4 +108,3 @@ validation_gates:
     - USB gadget helpers installed
     - bastion guard passes
     - no failed system or user units
-

@@ -21,7 +21,8 @@ current node, and which local choices remain explicit customizations.
 
 - Do not vendor `gway-ap-kiosk`, `gway-lcd-sound`, `gway-field-usb`,
   `gway-bastion-security`, `gway-jabra-recorder`, `gway-rpi-ops`,
-  `gway-agent-ops`, `kindle-postbox`, or Arthexis application code here.
+  `gway-agent-ops`, `gway-boot-stagger`, `gway-guide`, `kindle-postbox`, or
+  Arthexis application code here.
 - Do not store NetworkManager profile contents, RFID card IDs, OCPP identities,
   AP passwords, bastion keys, USB unlock material, or mailbox credentials.
 - Do not treat current dirty worktrees as release pins.
@@ -44,4 +45,3 @@ scripts/check-source-ownership.sh
 
 Before rebuilding real media, update `manifests/gway-001.yaml` with clean,
 chosen source refs and then run the image workflow from `gway-rpi-ops`.
-

@@ -82,10 +82,25 @@ repos:
 
   gway-agent-ops:
     path: /home/arthe/gway-agent-ops
-    role: local agent/workgroup operations
+    role: local agent and operator automation
     owns:
       - Codex/GWAY operational alerts
-      - workgroup-oriented host helpers
+      - agent/operator host helpers
+
+  gway-boot-stagger:
+    path: /home/arthe/gway-boot-stagger
+    role: shared boot startup delay helper
+    owns:
+      - gway-boot-stagger-until
+      - man page and tests for the boot stagger helper
+
+  gway-guide:
+    path: /home/arthe/gway-guide
+    role: host-local command discovery
+    owns:
+      - guide command
+      - guide man page
+      - command-description catalog for local discoverability
 
   kindle-postbox:
     path: /home/arthe/kindle-postbox
@@ -114,4 +129,3 @@ repos:
       - runtime databases
       - generated documents
       - OAuth tokens and credentials
-

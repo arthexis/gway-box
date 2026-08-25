@@ -14,10 +14,8 @@ arthexis-usb-inventory.timer
 gway-gadget-next-boot.service
 bastion-ssh-agent.service
 bastion-usb-refresh.timer
-arthexis-readiness-watch.timer
 rfid-mode-runner.service
 lcd-lockfile.service
 lcd-system-info-publisher.timer
 gway-jabra-rolling-recorder.service
 jabra-noise-watch.timer
-
