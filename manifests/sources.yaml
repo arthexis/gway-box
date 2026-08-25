@@ -85,6 +85,7 @@ repos:
     role: local agent and operator automation
     owns:
       - Codex/GWAY operational alerts
+      - operator interaction logging
       - agent/operator host helpers
 
   gway-boot-stagger:

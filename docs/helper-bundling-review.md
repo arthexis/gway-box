@@ -15,7 +15,7 @@ the `gway-001` rebuild inventory. The decision for each helper should be one of:
 | `arthexis-post-upgrade-hook` | Manages one-shot executable hooks under `/home/arthe/arthexis/.locks/post-upgrade.d`; supports listing and installing named hooks. | Installed at `/home/arthe/.local/bin`; only referenced as a source gap in `gway-rpi-ops` rebuild inventory. | Remove from the GWAY rebuild bundle. Do not create a GWAY owner repo for it. |
 | `arthexis-readiness-watch` | Measures boot/readiness timing against local Arthexis HTTP, tracks state, and can file high-priority GitHub issues after repeated regressions. | Installed at `/home/arthe/.local/bin`; system service/timer live; referenced as a source gap in `gway-rpi-ops`. | Remove from the GWAY rebuild bundle. |
 | `arthexis-rfid-energy-account-next` | Waits for the next RFID scan and enrolls it as an Arthexis energy account card, with LCD/sound feedback and label allocation. | Installed at `/home/arthe/.local/bin`; no split-repo source found in the local search. | Remove from the GWAY rebuild bundle. |
-| `arthexis-workgroup-user` | Ensures an Arthexis checkout has a staff/superuser account for a workgroup name, optionally setting email/password. | Installed at `/home/arthe/.local/bin`; no split-repo source found in the local search. | Remove. Future rebuilds should use only the admin email for notifications and should not preserve workgroup terminology. |
+| Retired suite-account helper | Ensured an Arthexis checkout had a staff/superuser account for a local group name, optionally setting email/password. | Formerly installed at `/home/arthe/.local/bin`; no split-repo source found in the local search. | Remove. Future rebuilds should use only the admin email for notifications and should not preserve retired group terminology. |
 | `arthexis-usb-inventory` | Inventories USB storage devices, applies local claim rules, and writes current device state. | Source and systemd templates are in `gway-field-usb`; live claim rules stay local/redacted. | Bundle via field ops: `gway-field-usb`. Private `/etc/arthexis-usb/claims.json` remains customization. |
 | `arthexis-wifi-role` | Manages AP/uplink Wi-Fi role, preferred client connections, failover state, and NetworkManager dispatch triggers. | Source, env template, systemd units, and dispatcher hook are in `gway-ap-kiosk`. | Bundle via AP kiosk: `gway-ap-kiosk`. Actual NM profiles and local env values remain customization. |
 | `prodigy-nmcli` | Wraps `/usr/bin/nmcli`; before bringing up `PRODIGY`, ensures AP password rotation helper has run. | Installed at `/usr/local/bin`; referenced by `gway-ap-kiosk` AP reveal docs. | Do not include in future GWAY rebuilds. It is original `gway-001` compatibility only. |
@@ -41,6 +41,6 @@ the `gway-001` rebuild inventory. The decision for each helper should be one of:
 - `arthexis-post-upgrade-hook`
 - `arthexis-readiness-watch`
 - `arthexis-rfid-energy-account-next`
-- `arthexis-workgroup-user`
+- retired suite-account helper
 - `prodigy-nmcli`
 - `arthexis` / `arx` unless active use is proven

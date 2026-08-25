@@ -40,7 +40,7 @@ Required source repos:
 | Bastion/security | `gway-bastion-security` | bastion guard, USB unlock, guarded GitHub/token helpers |
 | Jabra/noise | `gway-jabra-recorder` | rolling recorder, noise watch/listen/alarm |
 | RPi/image ops | `gway-rpi-ops` | image build, burn, progress, remote validate |
-| Agent ops | `gway-agent-ops` | Codex/operator automation helpers |
+| Agent ops | `gway-agent-ops` | Codex/operator automation helpers and operator interaction logging |
 | Boot stagger | `gway-boot-stagger` | Shared startup-delay helper for systemd units |
 | Guide | `gway-guide` | Host-local command discovery |
 | Kindle docs | `kindle-postbox` | Kindle delivery and postbox units |
