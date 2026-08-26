@@ -8,7 +8,7 @@ gway-kiosk-status.service
 lcd-arthexis.service
 gway-eth0-node-lcd.service
 gway-event-sound.service
-arthexis-llm-lcd-summary.timer
+arthexis-deterministic-lcd-summary.timer
 rfid-scan-publisher.service
 arthexis-usb-inventory.timer
 gway-gadget-next-boot.service

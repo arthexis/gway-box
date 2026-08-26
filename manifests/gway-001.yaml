@@ -46,7 +46,7 @@ system_services:
     - gway-eth0-node-lcd.service
     - gway-event-sound.service
     - gway-event-sound-hotplug@.service
-    - arthexis-llm-lcd-summary.timer
+    - arthexis-deterministic-lcd-summary.timer
   rfid:
     - rfid-scan-publisher.service
   usb_field:

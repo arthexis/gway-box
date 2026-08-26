@@ -115,7 +115,7 @@ Install and enable from owner repos:
 | `gway-jabra-rolling-recorder.service` | `gway-jabra-recorder` | Source-owned, private recordings excluded |
 | `jabra-noise-watch.timer` | `gway-jabra-recorder` | Source-owned |
 | `kindle-postbox` units | `kindle-postbox` | Optional source-owned |
-| `arthexis-llm-lcd-summary.timer` | likely `gway-lcd-sound` | Confirm migration from legacy local packaging |
+| `arthexis-deterministic-lcd-summary.timer` | `gway-lcd-sound` | Source-owned deterministic LCD summary |
 
 ## Phase 4: Installed Commands
 
@@ -191,7 +191,7 @@ No rebuild should be called complete until every row below is closed.
 | Legacy `arthexis-*` host helpers | Locate source owner or move to correct split repo |
 | `guide` legacy backups | Exclude from rebuild; source lives in `gway-guide` |
 | `arx` shortcut | Preserve in `gway-agent-ops` only if active use appears; otherwise remove from rebuild target |
-| `arthexis-llm-lcd-summary` legacy unit | Move to `gway-lcd-sound` or retire |
+| Legacy LCD summary naming | Retired; use `arthexis-deterministic-lcd-summary` from `gway-lcd-sound` |
 | Mail/TODO local handling | Decide server-side move, archive-only, or source-owned local service |
 | Camera/gallery host packages | Classify as OS package, remove, or create/source owner |
 | RFID private registry | Define private backup/restore process without leaking IDs |
