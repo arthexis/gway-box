@@ -1,6 +1,8 @@
 box:
   id: gway-001
   role: Control
+  role_owner: gway-box
+  role_semantics: host
   base_os:
     family: Raspberry Pi OS
     architecture: arm64
