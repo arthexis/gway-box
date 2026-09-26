@@ -1,6 +1,6 @@
 # gway-box
 
-`gway-box` is the rebuild assembler for a complete GWAY control box such as
+`gway-box` is the rebuild assembler for a complete GWAY node such as
 `gway-001`.
 
 This repository should not own feature implementations. It owns the box-level
@@ -45,3 +45,21 @@ scripts/check-source-ownership.sh
 
 Before rebuilding real media, update `manifests/gway-001.yaml` with clean,
 chosen source refs and then run the image workflow from `gway-rpi-ops`.
+
+
+## Node Role Ownership
+
+The Box manifest is the authoritative source of the assembled node's identity and
+role. Roles such as Terminal, Control, Satellite, and Watchtower describe the
+host composition, not any one application installed on it.
+
+Box provisioning is responsible for exposing the selected role to GWAY semantic
+context. Generic role-aware operations such as `node status`, `node diagnose`,
+and `node security audit` are Box-level composition surfaces: they may call
+component-owned checks, but they do not belong to Arthexis or another individual
+application.
+
+Applications consume the active role only when it changes their own product
+behavior. For example, Arthexis may distinguish charger-adjacent Satellites from
+Watchtowers that receive replicated information, while remaining uninvolved in
+how the host role is assigned or how box-level services are diagnosed.
