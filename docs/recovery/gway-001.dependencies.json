@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "box_id": "gway-001",
+  "groups": [
+    {
+      "id": "system-rebuild",
+      "requires": []
+    },
+    {
+      "id": "developer-continuation",
+      "requires": [
+        "system-rebuild"
+      ]
+    },
+    {
+      "id": "remote-continuation",
+      "requires": [
+        "system-rebuild"
+      ]
+    },
+    {
+      "id": "charging-recovery",
+      "requires": [
+        "system-rebuild"
+      ]
+    },
+    {
+      "id": "reports-replay",
+      "requires": [
+        "system-rebuild",
+        "charging-recovery"
+      ]
+    },
+    {
+      "id": "artifact-recovery",
+      "requires": [
+        "system-rebuild",
+        "remote-continuation"
+      ]
+    },
+    {
+      "id": "mail-replay",
+      "requires": [
+        "system-rebuild"
+      ]
+    },
+    {
+      "id": "arthexis-recovery",
+      "requires": [
+        "system-rebuild"
+      ]
+    },
+    {
+      "id": "kindle-replay",
+      "requires": [
+        "system-rebuild"
+      ]
+    }
+  ]
+}
