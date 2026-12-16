@@ -45,3 +45,7 @@ scripts/check-source-ownership.sh
 
 Before rebuilding real media, update `manifests/gway-001.yaml` with clean,
 chosen source refs and then run the image workflow from `gway-rpi-ops`.
+
+## Operational recovery (design only)
+
+See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed policy schema v1](docs/recovery/policy-v1.schema.json), and the [disabled gway-001 example](docs/recovery/gway-001.example.json). GWay Box owns box-level recovery coordination; GWay RPi Ops owns media preparation/inspection. Historical scripts under `docs/recovery/reference/` are inert review material and must not be installed or executed. No backup scheduling or media changes are enabled by these documents.
