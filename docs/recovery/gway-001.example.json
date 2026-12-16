@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "box_id": "gway-001",
+  "enabled": false,
+  "profile": "operational-recovery",
+  "schedule": {
+    "time": "02:00",
+    "timezone": "America/Monterrey",
+    "window_end": "06:00",
+    "retry_minutes": 15,
+    "catch_up": false,
+    "stale_after_hours": 24
+  },
+  "admission": {
+    "require_authoritative_idle": true,
+    "require_atomic_reservation": true,
+    "unknown_state": "defer",
+    "defer_on_customer_impact": true
+  },
+  "content": {
+    "include": [
+      "/boot/firmware",
+      "/etc",
+      "/home/arthe/.codex",
+      "/home/arthe/.local/share/gway-agent-ops/codex-home",
+      "/home/arthe/Repos"
+    ],
+    "exclude": [
+      "/var/log/journal/***",
+      "/run/log/journal/***",
+      "/var/tmp/systemd-private-*/***",
+      "/tmp/***",
+      "/proc/***",
+      "/sys/***",
+      "/dev/***",
+      "/run/***",
+      "/mnt/***",
+      "/media/***"
+    ],
+    "component_rules_review_required": true,
+    "preserve_credentials": true,
+    "preserve_worktrees": true,
+    "preserve_agent_state": true,
+    "preserve_receipts": true,
+    "ordinary_logs": "exclude-reviewed",
+    "recordings": false,
+    "build_artifacts": false
+  },
+  "storage": {
+    "mode": "incremental",
+    "generation_strategy": "independent-media",
+    "preserve_last_good": true,
+    "format_automatically": false,
+    "verify_before_commit": true,
+    "media_enrollment_required": true
+  },
+  "quiescence": {
+    "candidate_units": [
+      "ocpp-reports-ingest.service",
+      "ocpp-reports-csms-reader.service",
+      "ocpp-reports-diagnostics-import.timer",
+      "kindle-ftp-import.timer",
+      "kindle-ftp-import.path",
+      "kindle-postbox.service"
+    ],
+    "require_reviewed_dependency_plan": true,
+    "restore_on_failure": true
+  }
+}
