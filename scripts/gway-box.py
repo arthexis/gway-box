@@ -56,10 +56,10 @@ def main(argv=None):
         return load_script("verify-raw-image-layout.py").main(args[2:])
     if args[:2] == ["bundle", "expand-image"]:
         return load_script("expand-authenticated-image.py").main(args[2:])
-    if args[:2] == ["backup", "preview"]:
-        parser = argparse.ArgumentParser(prog="gway-box backup preview")
+    if args[:2] in (["backup", "preview"], ["backup", "schedule"], ["backup", "run"]):
+        parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
         parser.add_argument("--policy", required=True, type=Path)
-        parser.add_argument("--estimated-seconds", type=int)
+        parser.add_argument("--estimated-seconds", type=int, required=args[1] == "schedule")
         options = parser.parse_args(args[2:])
         try:
             with options.policy.open("rb") as stream:
@@ -76,6 +76,24 @@ def main(argv=None):
             return 2
         print(json.dumps(result, sort_keys=True))
         return 3
+    if args[:2] == ["backup", "verify"]:
+        parser = argparse.ArgumentParser(prog="gway-box backup verify")
+        parser.add_argument("directory", type=Path)
+        parser.add_argument("--manifest-sha256", required=True)
+        parser.add_argument("--architecture", choices=("arm64", "amd64"), required=True)
+        parser.add_argument("--source-node", required=True)
+        options = parser.parse_args(args[2:])
+        try:
+            result = load_script("verify-offline-bundle.py").verify(
+                options.directory, options.manifest_sha256, "recover",
+                options.architecture, options.source_node)
+        except (OSError, ValueError, TypeError, RecursionError):
+            print(json.dumps({"status": "rejected", "reason": "recovery bundle invalid"}))
+            return 2
+        result.update({"backup_admitted": False, "production_last_good": False,
+                       "restore_verified": False})
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args[:2] in (["backup", "status"], ["backup", "history"]):
         parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
         parser.add_argument("--state-directory", type=Path, required=True)
@@ -91,7 +109,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (deferred only) | backup verify | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2

@@ -63,3 +63,29 @@ reconciliation and coverage of the selected incompatible producers are still
 required for P1. See [resource consistency](resource-consistency.md). P2–P4
 remain partial/pending and P5 separately authorized. No real node or media
 interaction is permitted by this PR.
+
+## CLI reconciliation (source-only)
+
+The six backup subcommands now have an explicit interface. `backup run`
+uses exactly the same policy and scheduling evaluation as preview and
+returns exit 3 (deferred); no reservation is taken, no backup is performed
+and no attempt is persisted. `backup schedule --policy FILE --estimated-seconds N`
+is a read-only opportunity evaluation, not a timer or registration command.
+Both report no live runner. Stale last-good remains conservative until an
+independently verified production recovery receipt is available.
+
+`backup verify DIRECTORY --manifest-sha256 SHA256 --architecture arm64 --source-node gway-001`
+reuses the existing recovery-mode bundle verifier, with an independently
+trusted manifest digest and an explicitly identified original node.
+It rejects provisioning bundles and corrupt or mismatched recovery payloads.
+Exit 0 means staged integrity only; it does not establish restoration,
+dependency closure, physical last-good, boot, or backup admission.
+Exit 2 means invalid input/evidence; exit 3 means deferred (not a failure
+of a running backup). Status/history remain reference-journal views.
+
+The owner-side Remote #1085, AgentOps #227 and CSMS #418 candidates retain
+their existing locks and producer admission contracts. They must remain
+owner-managed; the Box CLI cannot promote CI evidence, an observation,
+or a successful staging verifier into a production reservation. No owner
+main merge, live caller, new authority, permissions, or deployment is
+authorized by this CLI change.
