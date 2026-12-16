@@ -61,7 +61,7 @@ def copy_payload(root, relative, target):
         os.close(fd)
 
 
-def build(source, destination, plan):
+def build(source, destination, plan, *, previous=None, previous_digest=None, reuse=()):
     source, destination = Path(source), Path(destination)
     bundle.require(source.is_dir() and not source.is_symlink(), "invalid source")
     bundle.require(destination.parent.is_dir(), "destination parent must exist")
@@ -98,12 +98,42 @@ def build(source, destination, plan):
                                for i in range(1, len(path.split("/")))) for path in paths),
                    "file and directory path conflict")
     bundle.require(bundle.ROLES[mode] <= roles, "missing required role")
+    # A delta explicitly identifies unchanged paths from an authenticated
+    # previous full bundle. Missing changed files never implicitly fall back.
+    bundle.require(isinstance(reuse, (list, tuple)) and
+                   all(type(path) is str and path in paths for path in reuse) and
+                   len(set(reuse)) == len(reuse), "invalid reuse list")
+    reused = {}
+    if previous is not None or previous_digest is not None or reuse:
+        bundle.require(previous is not None and previous_digest is not None and bool(reuse),
+                       "previous bundle, digest and explicit reuse list required")
+        previous = Path(previous)
+        bundle.require(previous.is_dir() and not previous.is_symlink(), "invalid previous bundle")
+        previous = previous.resolve()
+        bundle.require(destination != previous and previous not in destination.parents,
+                       "destination must be outside previous generation")
+        bundle.verify(previous, previous_digest, mode, arch, node)
+        prior_raw = bundle.read_regular(previous, "manifest.json", bundle.MAX_MANIFEST)
+        bundle.require(hashlib.sha256(prior_raw).hexdigest() == previous_digest, "previous manifest changed")
+        prior = json.loads(prior_raw, object_pairs_hook=bundle.unique_object)
+        prior_entries = {entry["path"]: entry for entry in prior["artifacts"]}
+        for entry in entries:
+            path = entry["path"]
+            if path in reuse:
+                bundle.require(path in prior_entries and prior_entries[path]["role"] == entry["role"],
+                               "previous path missing or role changed")
+                reused[path] = prior_entries[path]
     # Exclusive directory creation: even empty preexisting generations are protected.
     destination.mkdir(mode=0o700)
     sync_dir(destination.parent)
     records = []
     for entry in entries:
-        size, digest = copy_payload(source, entry["path"], destination / entry["path"])
+        path = entry["path"]
+        origin = previous if path in reused else source
+        size, digest = copy_payload(origin, path, destination / path)
+        if path in reused:
+            bundle.require((size, digest) == (reused[path]["size"], reused[path]["sha256"]),
+                           "reused payload changed")
         records.append({**entry, "size": size, "sha256": digest})
     manifest = {**plan, "artifacts": records}
     raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
@@ -126,7 +156,9 @@ def build(source, destination, plan):
         (destination / "manifest.json").unlink()
         sync_dir(destination)
         raise
-    return {**result, "status": "bundle-built", "last_good_committed": False}
+    return {**result, "status": "bundle-built", "last_good_committed": False,
+            "reused_artifacts": len(reused), "changed_artifacts": len(records) - len(reused),
+            "previous_manifest_sha256": previous_digest, "independent_payloads": True}
 
 
 def main(argv=None):
@@ -134,13 +166,17 @@ def main(argv=None):
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--previous-manifest-sha256")
+    parser.add_argument("--reuse", action="append", default=[])
     args = parser.parse_args(argv)
     try:
         with args.plan.open("rb") as stream:
             raw = stream.read(bundle.MAX_MANIFEST + 1)
         bundle.require(len(raw) <= bundle.MAX_MANIFEST, "plan too large")
         plan = json.loads(raw, object_pairs_hook=bundle.unique_object)
-        result = build(args.source, args.destination, plan)
+        result = build(args.source, args.destination, plan, previous=args.previous,
+                       previous_digest=args.previous_manifest_sha256, reuse=args.reuse)
     except (OSError, ValueError, TypeError, RecursionError):
         print(json.dumps({"status": "rejected", "reason": "invalid plan, payload or destination"}))
         return 2
