@@ -64,3 +64,14 @@ No live invocation is authorized here.
   separately authorized targets, unique fresh identities, restore of original
   identity only, network-disabled acceptance; no online fallback.
 - P5: separately authorized physical test. Preserve existing gway-001 card.
+
+## Staging restore and declared plan preflight
+
+`scripts/restore-sqlite.py` restores a standalone, SHA-256-pinned SQLite snapshot into a new file in a private staging directory. It verifies integrity before publishing the new file and refuses an existing destination or sidecars. This is an independently testable single-database round trip, not a live restore or cross-component recovery proof. The expected digest must be authenticated separately; no production data is included.
+
+```sh
+python3 -B scripts/restore-sqlite.py /private/snapshot.db /private/stage/restored.db --sha256 TRUSTED_SHA256
+python3 -B scripts/gway-box.py bundle preflight /private/bundle --manifest-sha256 TRUSTED_SHA256 --mode provision --architecture arm64
+```
+
+The plan referenced by the bundle manifest must be a JSON object with schema_version (1), mode, architecture, source_node (null for provision or original node for recovery), packages (entries with id, path, pin, requires), and roots (package IDs). A component pin is a declared exact 40-hex revision, other pins match the payload SHA-256. The graph must be reachable from roots, acyclic and contain every listed component/package/wheel/configuration payload. This verifies the **declared graph** only: it cannot prove actual OS dependency resolution, wheel platform compatibility, correspondence of a component archive to a Git revision, installer behavior, trusted signature roots, or the absence of external dependencies in executable payloads. Those are still P3/P4 gates. No commands or media operations are executed.
