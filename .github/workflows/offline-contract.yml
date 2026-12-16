@@ -29,3 +29,21 @@ jobs:
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- "$PYTHON" -B -c 'import socket; assert {name for _, name in socket.if_nameindex()} == {"lo"}'
           sudo -n unshare --net -- "$PYTHON" -B -m unittest discover -s tests -v
+  postgres-offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Locate preinstalled PostgreSQL tools
+        run: |
+          BINDIR="$(pg_config --bindir)"
+          for tool in initdb pg_ctl pg_dump pg_restore createdb psql; do
+            test -x "$BINDIR/$tool"
+          done
+          "$BINDIR/pg_dump" --version
+      - name: Real PostgreSQL round-trip without network
+        run: |
+          PYTHON="$(command -v python3)"
+          BINDIR="$(pg_config --bindir)"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/postgres_roundtrip.py --bindir "$BINDIR"
