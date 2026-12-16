@@ -1,0 +1,107 @@
+"""Ephemeral owner keys and synthetic payloads only."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location("provenance",ROOT/"scripts/verify-owner-provenance.py")
+module=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class OwnerSignatureTests(unittest.TestCase):
+    def setUp(self):
+        t=tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root=Path(t.name)
+        self.bundle=self.root/"bundle"
+        self.bundle.mkdir()
+        (self.bundle/"private").mkdir()
+        self.signatures=self.root/"signatures"
+        self.signatures.mkdir()
+        self.trust=self.root/"trust"
+        self.trust.mkdir()
+        self.index=self.trust/"index.json"
+        self.catalog=self.root/"catalog.json"
+        self.artifacts=[]
+        self.data={"schema_version":2,"architecture":"arm64","private_components":{}}
+        base=self.add("base.img","base-image",b"x"*4096)
+        self.data["base"]={**base,"family":"Raspberry Pi OS","format":"raw-img",
+                           "owner_revision":"a"*40,"raw_sha256":base["sha256"],"raw_size":base["size"]}
+        self.add("plan.json","install-plan",b"{}")
+        for name in sorted(module.owner.REQUIRED_PRIVATE):
+            self.data["private_components"][name]={**self.add("private/"+name+".tar","component",name.encode()),
+                "repository":"arthexis/"+name,"revision":"b"*40,"format":"owner-archive"}
+        raw=json.dumps({"schema_version":1,"mode":"provision","architecture":"arm64",
+                       "source_node":None,"artifacts":self.artifacts}).encode()
+        (self.bundle/"manifest.json").write_bytes(raw)
+        self.bd=hashlib.sha256(raw).hexdigest()
+        raw=json.dumps(self.data).encode()
+        self.catalog.write_bytes(raw)
+        self.cd=hashlib.sha256(raw).hexdigest()
+        keys={}
+        for name in sorted(self.data["private_components"]):
+            key=self.root/"ephemeral.pem"
+            public=self.trust/(name+".pem")
+            msg=self.root/"message"
+            msg.write_bytes(module.statement(name,self.data,self.cd))
+            self.run_openssl("genpkey","-algorithm","ED25519","-out",key)
+            self.run_openssl("pkey","-in",key,"-pubout","-out",public)
+            self.run_openssl("pkeyutl","-sign","-inkey",key,"-rawin","-in",msg,
+                             "-out",self.signatures/(name+".sig"))
+            key.unlink()
+            keys[name]={"algorithm":"ed25519","sha256":hashlib.sha256(public.read_bytes()).hexdigest()}
+        raw=json.dumps({"schema_version":1,"keys":keys}).encode()
+        self.index.write_bytes(raw)
+        self.td=hashlib.sha256(raw).hexdigest()
+
+    def run_openssl(self,*args):
+        subprocess.run(["/usr/bin/openssl",*map(str,args)],check=True,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+
+    def add(self,path,role,data):
+        (self.bundle/path).write_bytes(data)
+        pin={"path":path,"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}
+        self.artifacts.append({**pin,"role":role})
+        return pin
+
+    def check(self):
+        return module.verify_provenance(self.bundle,self.bd,self.catalog,self.cd,
+                                        self.index,self.td,self.signatures)
+
+    def test_signed_owner_pins(self):
+        result=self.check()
+        self.assertTrue(result["owner_signatures_verified"])
+        self.assertEqual(result["signed_owner_count"],4)
+        self.assertFalse(result["source_provenance_verified"])
+        self.assertFalse(result["install_authorized"])
+
+    def test_signature_substitution(self):
+        path=self.signatures/"gway-guide.sig"
+        path.write_bytes((self.signatures/"gway-rpi-ops.sig").read_bytes())
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.check()
+
+    def test_missing_signature(self):
+        (self.signatures/"gway-guide.sig").unlink()
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_key_substitution(self):
+        (self.trust/"gway-guide.pem").write_bytes((self.trust/"gway-rpi-ops.pem").read_bytes())
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_tampered_private_payload(self):
+        (self.bundle/"private/gway-guide.tar").write_bytes(b"wrong")
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_untrusted_index_digest(self):
+        self.td="0"*64
+        with self.assertRaises(ValueError):
+            self.check()
