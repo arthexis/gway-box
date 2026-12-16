@@ -7,10 +7,12 @@ from pathlib import Path
 import socket
 import sqlite3
 import tempfile
+from unittest.mock import patch
 
 import httpx
 from ocpp_csms.evidence.store import EventStore
 from ocpp_csms.schema import source_id
+from ocpp_csms.node_identity import configured_node_id
 from ocpp_reports.follow import follow, source_cursor
 from ocpp_reports.changefeed import changes_page
 from ocpp_reports.replication.forwarder import confirmed_cursor, forward_once, local_evidence_source
@@ -102,7 +104,13 @@ def send(warehouse, state, node, collector, *, lose_ack=False, limit=500):
 
 def create_source(root, name):
     data = root / (name + "-producer")
-    store = EventStore(data)
+    # Fresh identities are normally configured per host. The two disposable
+    # stores share a runner hostname, so inject distinct fixture-local TOML
+    # through the owner's actual identity parser, never mutate /etc or DB IDs.
+    config = root / (name + "-node.toml")
+    config.write_text('[node]\nid = "fixture-' + name + '"\n')
+    with patch("ocpp_csms.schema.configured_node_id", lambda: configured_node_id(config)):
+        store = EventStore(data)
     tx = store.commit_start("same-fixture-cp", {"connector_id": 1, "id_tag": "SYNTHETIC",
                 "meter_start": 100, "timestamp": "2026-01-01T00:00:00Z"})
     warehouse = root / (name + "-warehouse.sqlite")
