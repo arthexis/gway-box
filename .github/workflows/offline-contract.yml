@@ -99,19 +99,26 @@ jobs:
           ref: 4dd957ebdc425fb63a522d13515defab12db05d0
           path: acquisition/ocpp-reports
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/ocpp-simulator
+          ref: eecf3e08306b27a73643d87d0a727c164ded7826
+          path: acquisition/ocpp-simulator
+          persist-credentials: false
       - name: Online acquisition only - build pinned public sources and wheelhouse
         run: |
           test "$(git -C acquisition/ocpp-csms rev-parse HEAD)" = ed787d8908a3cb4c95e514aa974fecb3999dba4d
           test "$(git -C acquisition/ocpp-reports rev-parse HEAD)" = 4dd957ebdc425fb63a522d13515defab12db05d0
+          test "$(git -C acquisition/ocpp-simulator rev-parse HEAD)" = eecf3e08306b27a73643d87d0a727c164ded7826
           mkdir -m 700 "$RUNNER_TEMP/box-wheelhouse"
-          python3 -m pip --disable-pip-version-check wheel --no-cache-dir --only-binary=:all: --wheel-dir "$RUNNER_TEMP/box-wheelhouse" ./acquisition/ocpp-csms ./acquisition/ocpp-reports
+          python3 -m pip --disable-pip-version-check wheel --no-cache-dir --only-binary=:all: --wheel-dir "$RUNNER_TEMP/box-wheelhouse" ./acquisition/ocpp-csms ./acquisition/ocpp-reports ./acquisition/ocpp-simulator
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
           root = Path(os.environ["RUNNER_TEMP"])
           files = sorted((root/"box-wheelhouse").glob("*.whl"))
           assert files
-          receipt = {"source_revisions":{"ocpp-csms":"ed787d8908a3cb4c95e514aa974fecb3999dba4d","ocpp-reports":"4dd957ebdc425fb63a522d13515defab12db05d0"},
+          receipt = {"source_revisions":{"ocpp-csms":"ed787d8908a3cb4c95e514aa974fecb3999dba4d","ocpp-reports":"4dd957ebdc425fb63a522d13515defab12db05d0","ocpp-simulator":"eecf3e08306b27a73643d87d0a727c164ded7826"},
                      "wheels":{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
           (root/"box-acquisition.json").write_text(json.dumps(receipt,sort_keys=True))
           PY
@@ -119,3 +126,26 @@ jobs:
         run: |
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/real_arm64_components.py "$RUNNER_TEMP/box-wheelhouse" "$RUNNER_TEMP/box-acquisition.json"
+  owner-components-arm64-offline:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-ap-kiosk
+          ref: 17b3ac1e06789b1b299cc6634ad56941e3c611fb
+          path: acquisition/gway-ap-kiosk
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-lcd-sound
+          ref: 18c0428b22e7e2fdcc6f949044b2cba8d73161d4
+          path: acquisition/gway-lcd-sound
+          persist-credentials: false
+      - name: Native offline owner installer contracts
+        run: |
+          PYTHON="$(command -v python3)"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/owner_arm64_components.py "$PWD/acquisition"
