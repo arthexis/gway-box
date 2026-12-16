@@ -90,3 +90,21 @@ and recovery after partially overlapping ACK ranges require separate evidence.
 The owner ACK contract rejects mismatched returned ACKs; no implicit rewind,
 fast-forward or correction is authorized. P5 and owner deployment remain
 separate.
+
+## Generation-local evidence references (P3)
+
+The existing private staged-generation index can attach an immutable detached
+fixture evidence receipt to a previously recorded recovery generation with
+an authenticated manifest and valid restore dependency contract. The caller
+supplies the independent digest of exact receipt bytes, containing generation,
+manifest digest, source identity, architecture, group, fixture ID, exact
+source revision, and passed outcome. A distinct group/fixture key is
+append-only; conflicting bytes, another generation, unknown group, failed
+outcome or corrupt bundle reject. Existing integrity receipts are unchanged;
+legacy v1 indexes gain an additive evidence table only on explicit attachment.
+Readback reverifies the generation and stored receipt digest. This is a
+source-only library, no new CLI, reservation, publication or live index access.
+The detached digest is not a signature and a claim is not a verified owner
+restore. All production/restore flags remain false. Tests use synthetic
+receipts; automatic attachment of actual integration evidence to an actual
+recovery generation remains a separate gate.

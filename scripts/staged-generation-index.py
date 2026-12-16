@@ -4,6 +4,8 @@ A generation is a verified immutable private bundle under a trusted staging root
 No production media, formatting, deletion, automatic fallback or installation.
 """
 from contextlib import contextmanager
+import hashlib
+import json
 import importlib.util
 import os
 from pathlib import Path
@@ -16,6 +18,10 @@ spec = importlib.util.spec_from_file_location(
     "bundle", Path(__file__).with_name("verify-offline-bundle.py"))
 bundle = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bundle)
+contract_spec = importlib.util.spec_from_file_location(
+    "restore_contract", Path(__file__).with_name("verify-recovery-contract.py"))
+contract = importlib.util.module_from_spec(contract_spec)
+contract_spec.loader.exec_module(contract)
 GENERATION = re.compile(r"[a-zA-Z0-9_-]{1,96}\Z")
 
 
@@ -121,6 +127,89 @@ class Index:
                 "verified_ns": verified_ns, "status": "staged-integrity-verified",
                 "boot_tested": False, "production_last_good": False,
                 "install_authorized": False}
+
+    def attach_fixture_evidence(self, generation, digest, architecture, node,
+                                evidence_raw, expected_evidence_digest):
+        """Append independently digest-pinned fixture evidence to an existing generation.
+
+        The caller authenticates the detached digest externally. No signature,
+        owner approval or real restore is inferred from a JSON assertion.
+        Existing integrity receipts are never replaced or promoted.
+        """
+        self.generation_id(generation)
+        identity = self.identity("recover", architecture, node)
+        if (type(evidence_raw) is not bytes or not 0 < len(evidence_raw) <= 1024 * 1024
+                or not isinstance(expected_evidence_digest, str)
+                or not bundle.HEX.fullmatch(expected_evidence_digest)
+                or hashlib.sha256(evidence_raw).hexdigest() != expected_evidence_digest):
+            raise ValueError("invalid detached evidence digest")
+        evidence = json.loads(evidence_raw, object_pairs_hook=bundle.unique_object)
+        fields = {"schema_version", "scope", "generation", "manifest_sha256",
+                  "source_node", "architecture", "group_id", "fixture_id",
+                  "source_revision", "outcome"}
+        if (type(evidence) is not dict or set(evidence) != fields
+                or type(evidence["schema_version"]) is not int or evidence["schema_version"] != 1
+                or evidence["scope"] != "disposable-fixture"
+                or evidence["generation"] != generation or evidence["manifest_sha256"] != digest
+                or evidence["source_node"] != node or evidence["architecture"] != architecture
+                or evidence["outcome"] != "passed"
+                or type(evidence["source_revision"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{40}", evidence["source_revision"])):
+            raise ValueError("invalid fixture evidence identity")
+        for key in ("group_id", "fixture_id"):
+            contract.inventory.identifier(evidence[key])
+        checked = contract.verify(self.staging / generation, digest, architecture, node)
+        if evidence["group_id"] not in checked["declared_restore_order"]:
+            raise ValueError("evidence group not in generation contract")
+        with self.transaction() as db:
+            row = db.execute("SELECT digest,mode,architecture,node FROM generations WHERE generation=?",
+                             (generation,)).fetchone()
+            if row != (digest, *identity):
+                raise ValueError("existing matching integrity receipt required")
+            # Additive index-local evidence table; no independent authority.
+            # Existing v1 indexes can attach evidence without rewriting rows.
+            db.execute("""CREATE TABLE IF NOT EXISTS fixture_evidence (
+                generation TEXT NOT NULL, group_id TEXT NOT NULL, fixture_id TEXT NOT NULL,
+                evidence_digest TEXT NOT NULL, raw BLOB NOT NULL, recorded_ns INTEGER NOT NULL,
+                PRIMARY KEY(generation,group_id,fixture_id))""")
+            key = (generation, evidence["group_id"], evidence["fixture_id"])
+            old = db.execute("SELECT evidence_digest,raw FROM fixture_evidence "
+                             "WHERE generation=? AND group_id=? AND fixture_id=?", key).fetchone()
+            if old is not None:
+                if old != (expected_evidence_digest, evidence_raw):
+                    raise ValueError("fixture evidence cannot be overwritten")
+                return False
+            db.execute("INSERT INTO fixture_evidence VALUES (?,?,?,?,?,?)",
+                       (*key, expected_evidence_digest, evidence_raw, time.time_ns()))
+        return True
+
+    def fixture_evidence(self, generation, digest, architecture, node):
+        """Read attached references; reverify generation and detached bytes."""
+        self.generation_id(generation)
+        identity = self.identity("recover", architecture, node)
+        checked = contract.verify(self.staging / generation, digest, architecture, node)
+        with self.transaction(readonly=True) as db:
+            row = db.execute("SELECT digest,mode,architecture,node FROM generations WHERE generation=?",
+                             (generation,)).fetchone()
+            if row != (digest, *identity):
+                raise ValueError("existing matching integrity receipt required")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fixture_evidence'").fetchone():
+                entries = []
+            else:
+                entries = db.execute("SELECT group_id,fixture_id,evidence_digest,raw FROM fixture_evidence "
+                                     "WHERE generation=? ORDER BY group_id,fixture_id", (generation,)).fetchall()
+        refs = []
+        for group, fixture, sha, raw in entries:
+            if hashlib.sha256(raw).hexdigest() != sha or group not in checked["declared_restore_order"]:
+                raise ValueError("stored evidence changed")
+            data = json.loads(raw, object_pairs_hook=bundle.unique_object)
+            if (data["generation"], data["manifest_sha256"], data["group_id"], data["fixture_id"],
+                    data["source_node"], data["architecture"]) != (generation, digest, group, fixture, node, architecture):
+                raise ValueError("stored evidence identity mismatch")
+            refs.append({"group_id": group, "fixture_id": fixture, "evidence_sha256": sha})
+        return {"generation": generation, "manifest_sha256": digest, "fixture_evidence": refs,
+                "restore_verified": False, "owner_contracts_verified": False,
+                "production_last_good": False, "backup_admitted": False}
 
     def history(self, limit=50):
         if type(limit) is not int or not 1 <= limit <= 200:
