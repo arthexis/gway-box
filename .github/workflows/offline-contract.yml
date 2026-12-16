@@ -197,3 +197,23 @@ jobs:
         run: |
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/remaining_public_arm64.py "$PWD/acquisition" "$RUNNER_TEMP/box-remaining"
+  bastion-arm64-offline:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-bastion
+          ref: 9041238292a5ab5059f598ef077faf3745f256d6
+          path: acquisition/gway-bastion
+          persist-credentials: false
+      - name: Acquire Ansible test tooling before isolating network
+        run: |
+          python3 -m venv "$RUNNER_TEMP/box-bastion-tools"
+          "$RUNNER_TEMP/box-bastion-tools/bin/python" -m pip --disable-pip-version-check install 'ansible-core>=2.16,<2.20'
+      - name: Verify real Bastion staging without service or credential access
+        run: |
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$RUNNER_TEMP/box-bastion-tools/bin/python" -B tests/integration/bastion_arm64_staging.py "$PWD/acquisition/gway-bastion"
