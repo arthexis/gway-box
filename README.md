@@ -107,3 +107,11 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 The CI test step runs in a Linux network namespace without Internet.
+
+### Local development CLI
+
+See [offline implementation and remaining gates](docs/recovery/offline-implementation.md).
+The development CLI provides `bundle build`, `bundle verify`, and read-only
+`backup preview` via `python3 -B scripts/gway-box.py`. No live backup runner,
+installer, or physical-media changes are enabled. The SQLite snapshot helper
+is a staging primitive, not a complete recovery guarantee.
