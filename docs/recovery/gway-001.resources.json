@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "box_id": "gway-001",
+  "resources": [
+    {
+      "id": "boot-root",
+      "owner": "gway-box",
+      "method": "stable-tree",
+      "scope": "boot/root, package and configuration state; exclude raw live databases"
+    },
+    {
+      "id": "node-identity",
+      "owner": "gway-box",
+      "method": "stable-tree",
+      "scope": "private node identity, network and bastion credentials"
+    },
+    {
+      "id": "worktrees",
+      "owner": "repository-owners",
+      "method": "git-worktree",
+      "scope": "/home/arthe/Repos; include index, dirty and untracked files"
+    },
+    {
+      "id": "codex-primary",
+      "owner": "gway-agent-ops",
+      "method": "sqlite-discovery",
+      "scope": "/home/arthe/.codex; enumerate databases and associated session files"
+    },
+    {
+      "id": "codex-agent",
+      "owner": "gway-agent-ops",
+      "method": "sqlite-discovery",
+      "scope": "/home/arthe/.local/share/gway-agent-ops/codex-home; enumerate databases and associated session files"
+    },
+    {
+      "id": "agent-state",
+      "owner": "gway-agent-ops",
+      "method": "owner-contract",
+      "scope": "durable tasks, leases, workspaces and operational receipts"
+    },
+    {
+      "id": "remote-jobs",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "scope": "/var/lib/gway-remote-exec-arthe/jobs.sqlite3"
+    },
+    {
+      "id": "executor-jobs",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "scope": "/var/lib/gway-exec/jobs.sqlite3"
+    },
+    {
+      "id": "remote-receipts",
+      "owner": "gway-remote",
+      "method": "owner-contract",
+      "scope": "deployment receipts and registration state"
+    },
+    {
+      "id": "csms",
+      "owner": "ocpp-csms",
+      "method": "owner-contract",
+      "scope": "owner-selected charging database and schema boundary"
+    },
+    {
+      "id": "postgres",
+      "owner": "postgresql",
+      "method": "postgres-logical",
+      "scope": "required databases, globals, roles and extensions"
+    },
+    {
+      "id": "reports-warehouse",
+      "owner": "ocpp-reports",
+      "method": "sqlite",
+      "scope": "/var/lib/ocpp-reports/warehouse.sqlite"
+    },
+    {
+      "id": "reports-auth",
+      "owner": "ocpp-reports",
+      "method": "sqlite",
+      "scope": "/var/lib/ocpp-reports/local-dashboard-auth.sqlite"
+    },
+    {
+      "id": "reports-cursors",
+      "owner": "ocpp-reports",
+      "method": "owner-contract",
+      "scope": "ingestion and reader cursors and replay dependencies"
+    },
+    {
+      "id": "desktop-index",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "scope": "/var/lib/gway-desktop-artifacts/artifacts.sqlite"
+    },
+    {
+      "id": "desktop-blobs",
+      "owner": "gway-remote",
+      "method": "owner-contract",
+      "scope": "referenced artifact payloads and retention contract"
+    },
+    {
+      "id": "mail-index",
+      "owner": "gway-mail",
+      "method": "sqlite",
+      "scope": "/var/lib/gway-mail/receipts.sqlite3"
+    },
+    {
+      "id": "mail-queue",
+      "owner": "gway-mail",
+      "method": "owner-contract",
+      "scope": "queued delivery and receipt reconciliation"
+    },
+    {
+      "id": "arthexis-local",
+      "owner": "arthexis",
+      "method": "sqlite",
+      "scope": "/var/lib/arthexis-2/db.sqlite3"
+    },
+    {
+      "id": "arthexis-app",
+      "owner": "arthexis",
+      "method": "sqlite",
+      "scope": "/opt/arthexis/app/db.sqlite3"
+    },
+    {
+      "id": "arthexis-state",
+      "owner": "arthexis",
+      "method": "owner-contract",
+      "scope": "application media and referenced durable state"
+    },
+    {
+      "id": "kindle-state",
+      "owner": "kindle-postbox",
+      "method": "owner-contract",
+      "scope": "FTP queue, postbox delivery state and replay"
+    },
+    {
+      "id": "peripheral-config",
+      "owner": "component-owners",
+      "method": "owner-contract",
+      "scope": "RFID, LCD, audio, kiosk, USB and peripheral durable configuration"
+    }
+  ],
+  "groups": [
+    {
+      "id": "system-rebuild",
+      "members": [
+        "boot-root",
+        "node-identity",
+        "peripheral-config"
+      ],
+      "required_evidence": "boot/config/identity restore and correct ownership; private inputs"
+    },
+    {
+      "id": "developer-continuation",
+      "members": [
+        "worktrees",
+        "codex-primary",
+        "codex-agent",
+        "agent-state"
+      ],
+      "required_evidence": "owner reservations, session/workspace/task continuation and full discovered resource set"
+    },
+    {
+      "id": "remote-continuation",
+      "members": [
+        "remote-jobs",
+        "executor-jobs",
+        "remote-receipts"
+      ],
+      "required_evidence": "reconcile jobs and receipts with owner-defined restart semantics"
+    },
+    {
+      "id": "charging-recovery",
+      "members": [
+        "csms",
+        "postgres"
+      ],
+      "required_evidence": "owner must identify actual database consumers and compatible schema/data restore; no assumed common transaction"
+    },
+    {
+      "id": "reports-replay",
+      "members": [
+        "reports-warehouse",
+        "reports-auth",
+        "reports-cursors"
+      ],
+      "required_evidence": "owner-defined cursor replay and dependency on recovered CSMS"
+    },
+    {
+      "id": "artifact-recovery",
+      "members": [
+        "desktop-index",
+        "desktop-blobs"
+      ],
+      "required_evidence": "every required index reference resolves to verified payload"
+    },
+    {
+      "id": "mail-replay",
+      "members": [
+        "mail-index",
+        "mail-queue"
+      ],
+      "required_evidence": "no loss or duplicate delivery under owner replay contract"
+    },
+    {
+      "id": "arthexis-recovery",
+      "members": [
+        "arthexis-local",
+        "arthexis-app",
+        "arthexis-state"
+      ],
+      "required_evidence": "owner identifies active instances and verifies referenced data; no assumed shared transaction"
+    },
+    {
+      "id": "kindle-replay",
+      "members": [
+        "kindle-state"
+      ],
+      "required_evidence": "owner verifies import/delivery replay and timer/path trigger dependencies"
+    }
+  ],
+  "unresolved": [
+    "Owner discovery of additional persistent resources and database consumers",
+    "Exact paths and owner capture contracts for unresolved scopes",
+    "Cross-group dependencies and restored identity isolation",
+    "Complete metadata restoration and physical acceptance"
+  ]
+}
