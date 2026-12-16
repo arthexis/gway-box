@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import lzma
 from pathlib import Path
 import re
 import sys
@@ -154,7 +155,7 @@ def main(argv=None):
         else:
             require(a.expanded_destination is None,"destination requires image preparation")
             result = verify_contract(a.directory,a.manifest_sha256,a.catalog,a.catalog_sha256)
-    except (OSError,ValueError,TypeError,KeyError,RecursionError):
+    except (OSError,ValueError,TypeError,KeyError,RecursionError,lzma.LZMAError,EOFError):
         print(json.dumps({"status":"rejected","reason":"owner artifact contract rejected"}))
         return 2
     print(json.dumps(result,sort_keys=True))
