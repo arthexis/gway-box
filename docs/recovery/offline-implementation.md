@@ -79,3 +79,13 @@ The plan referenced by the bundle manifest must be a JSON object with schema_ver
 ## Verified staging generations (P3 reference)
 
 `scripts/staged-generation-index.py` records SHA-256-verified staged bundles in a private SQLite index. New generations have unique IDs; re-recording an identical verified generation is idempotent, and previous receipts and payloads are retained. The latest receipt is scoped by mode, architecture and original node and is reverified before use. A corrupt latest generation fails closed instead of selecting older data silently. The staging and state directories must be separate, trusted and private; the caller must keep staged payloads immutable. The index is a library tested against disposable fixtures; it does not enable a live generation commit operation. A verified staging bundle is not a bootable recovery card or production last-good pointer. Incremental media updates, independent media enrollment, boot compatibility, power-loss qualification and actual restoration acceptance remain separate gates. No automatic deletion, formatting, or media writes are implemented.
+
+## Incremental input, independent recovery generations
+
+An authenticated previous full bundle can supply explicitly unchanged artifacts:
+
+```sh
+python3 -B scripts/gway-box.py bundle build /private/changed-input /private/new-generation --plan /private/full-plan.json --previous /private/prior-generation --previous-manifest-sha256 TRUSTED_PRIOR_SHA256 --reuse base.img
+```
+
+The plan still enumerates the complete desired generation. Each --reuse path must exist in the verified prior manifest with the same role, mode, architecture and source identity; all other paths must exist in the changed-input directory. No implicit fallback. Reused files are copied and checked against the old digest; no hardlink aliases or dependency on the prior generation. A failure never changes the previous bundle or commits the new generation receipt. This saves acquisition of unchanged inputs, not necessarily local storage or copy bandwidth. Physical-media incremental synchronization, boot acceptance and power-loss qualification remain pending. Do not use this on live node state or the existing card.
