@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GWay Box proposed recovery policy v1 (P0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "box_id",
+    "enabled",
+    "profile",
+    "schedule",
+    "admission",
+    "content",
+    "storage",
+    "quiescence"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "box_id": {
+      "type": "string",
+      "pattern": "^gway-[a-z0-9-]+$"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "profile": {
+      "enum": [
+        "operational-recovery",
+        "full-archive",
+        "clean-rebuild"
+      ]
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "time",
+        "timezone",
+        "window_end",
+        "retry_minutes",
+        "catch_up",
+        "stale_after_hours"
+      ],
+      "properties": {
+        "time": {
+          "type": "string",
+          "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window_end": {
+          "type": "string",
+          "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "retry_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "catch_up": {
+          "const": false
+        },
+        "stale_after_hours": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "require_authoritative_idle",
+        "require_atomic_reservation",
+        "unknown_state",
+        "defer_on_customer_impact"
+      ],
+      "properties": {
+        "require_authoritative_idle": {
+          "const": true
+        },
+        "require_atomic_reservation": {
+          "const": true
+        },
+        "unknown_state": {
+          "const": "defer"
+        },
+        "defer_on_customer_impact": {
+          "const": true
+        }
+      }
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "include",
+        "exclude",
+        "component_rules_review_required",
+        "preserve_credentials",
+        "preserve_worktrees",
+        "preserve_agent_state",
+        "preserve_receipts",
+        "ordinary_logs",
+        "recordings",
+        "build_artifacts"
+      ],
+      "properties": {
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^/"
+          },
+          "uniqueItems": true
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^/"
+          },
+          "uniqueItems": true
+        },
+        "component_rules_review_required": {
+          "const": true
+        },
+        "preserve_credentials": {
+          "const": true
+        },
+        "preserve_worktrees": {
+          "const": true
+        },
+        "preserve_agent_state": {
+          "const": true
+        },
+        "preserve_receipts": {
+          "const": true
+        },
+        "ordinary_logs": {
+          "enum": [
+            "exclude-reviewed",
+            "include"
+          ]
+        },
+        "recordings": {
+          "type": "boolean"
+        },
+        "build_artifacts": {
+          "type": "boolean"
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "generation_strategy",
+        "preserve_last_good",
+        "format_automatically",
+        "verify_before_commit",
+        "media_enrollment_required"
+      ],
+      "properties": {
+        "mode": {
+          "const": "incremental"
+        },
+        "generation_strategy": {
+          "enum": [
+            "independent-media",
+            "validated-transactional"
+          ]
+        },
+        "preserve_last_good": {
+          "const": true
+        },
+        "format_automatically": {
+          "const": false
+        },
+        "verify_before_commit": {
+          "const": true
+        },
+        "media_enrollment_required": {
+          "const": true
+        }
+      }
+    },
+    "quiescence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_units",
+        "require_reviewed_dependency_plan",
+        "restore_on_failure"
+      ],
+      "properties": {
+        "candidate_units": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "require_reviewed_dependency_plan": {
+          "const": true
+        },
+        "restore_on_failure": {
+          "const": true
+        }
+      }
+    }
+  }
+}
