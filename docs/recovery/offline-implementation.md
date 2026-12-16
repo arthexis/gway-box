@@ -1,7 +1,6 @@
 # Offline implementation handoff (P1–P4, incomplete)
 
-This stacked development branch depends on PR #4 and must not merge before its
-exact-head CI passes. No production deployment, media authorization, format,
+PRs #4 and #5 have been integrated after their unit and network-isolated CI passed. No production deployment, media authorization, format,
 mount, backup activation, or physical acceptance is included.
 
 ## Local CLI
@@ -12,10 +11,11 @@ python3 -B scripts/gway-box.py bundle build /private/staged /private/new-generat
 python3 -B scripts/gway-box.py bundle verify /private/new-generation --manifest-sha256 TRUSTED_SHA256 --mode provision --architecture arm64
 ```
 
-Preview is read-only and returns 3 (deferred), 2 (rejected). It checks the
-disabled flag and same-day schedule window, but never grants admission: no
-authoritative shared reservation adapter or complete policy validator is
-implemented. Manual and scheduled backups must ultimately share that adapter
+Preview is read-only and returns 3 (deferred), 2 (rejected). It validates the
+committed v1 policy schema locally with a deliberately limited standard-library
+validator, rejects duplicate keys and unknown schema keywords, and checks the
+local timezone and same-day window. It never grants admission: no authoritative
+shared reservation adapter is implemented. Manual and scheduled backups must ultimately share that adapter
 with existing local dispatchers and remain functional without Internet.
 No live runner or timer exists.
 
@@ -54,7 +54,7 @@ No live invocation is authorized here.
 
 ## Remaining gates
 
-- P1: full policy validation, durable requests/history, local shared fenced
+- P1: durable requests/history, local shared fenced
   maintenance reservation and authoritative admission, no remote dependency.
 - P2: component snapshot/restore adapters, PostgreSQL, queue/replay ordering,
   quiescence and crash recovery; verify SQLite restore and coupled state.
