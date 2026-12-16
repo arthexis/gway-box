@@ -4,6 +4,9 @@ import importlib.util
 import os
 from pathlib import Path
 import socket
+import sqlite3
+import threading
+from contextlib import closing
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +15,13 @@ root = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("pg_snapshot", root / "scripts/snapshot-postgresql.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, root / "scripts" / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def main():
@@ -56,6 +66,69 @@ def main():
             else:
                 raise AssertionError("existing archive was not protected")
             print("PostgreSQL offline archive/restore round-trip passed")
+            # A coupled application fixture: both stores encode the same
+            # committed epoch. All fixture writes use one shared boundary.
+            sqlite_snapshot = load("snapshot-sqlite")
+            sqlite_restore = load("restore-sqlite")
+            coordinated = load("coordinated-snapshot-fixture")
+            gate = threading.Lock()
+            source = root / "coupled.db"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("CREATE TABLE epoch (value INTEGER)")
+                db.execute("INSERT INTO epoch VALUES (7)")
+                db.commit()
+            run("psql", *connect, "-d", "original", "-v", "ON_ERROR_STOP=1", "-c",
+                "CREATE TABLE epoch (value integer); INSERT INTO epoch VALUES (7);")
+            def capture_sqlite(path):
+                assert gate.locked()
+                return sqlite_snapshot.snapshot(source, path)
+            def capture_pg(path):
+                assert gate.locked()
+                return module.snapshot(sock, port, "fixture_owner", "original", path, args.bindir)
+            def validate(paths):
+                assert gate.locked()
+                digest = coordinated.digest_file(paths["sqlite"])[1]
+                destination = stage / "coupled-restored.db"
+                sqlite_restore.restore(paths["sqlite"], destination, digest)
+                with closing(sqlite3.connect(destination)) as db:
+                    left = db.execute("SELECT value FROM epoch").fetchone()[0]
+                run("createdb", *connect, "coupled_restored")
+                run("pg_restore", *connect, "-d", "coupled_restored", "--exit-on-error",
+                    "--no-owner", "--no-privileges", paths["postgres"])
+                right = int(run("psql", *connect, "-d", "coupled_restored", "-At", "-c",
+                                "SELECT value FROM epoch", capture=True).stdout.strip())
+                return left == right == 7
+            receipt = coordinated.capture_fixture_set(stage / "set",
+                {"sqlite": capture_sqlite, "postgres": capture_pg},
+                boundary=gate, verify_restored=validate)
+            assert receipt["fixture_restore_invariant_verified"]
+            assert not receipt["production_quiescence_verified"]
+            assert (stage / "set/receipt.json").exists()
+            with gate:
+                with closing(sqlite3.connect(source)) as db:
+                    db.execute("UPDATE epoch SET value=8")
+                    db.commit()
+            # Deliberately create a divergent fixture. Both database snapshots
+            # are valid, but a set with incompatible epochs must not be sealed.
+            def reject_divergence(paths):
+                with closing(sqlite3.connect(paths["sqlite"])) as db:
+                    left = db.execute("SELECT value FROM epoch").fetchone()[0]
+                run("createdb", *connect, "divergent_restored")
+                run("pg_restore", *connect, "-d", "divergent_restored", "--exit-on-error",
+                    "--no-owner", "--no-privileges", paths["postgres"])
+                right = int(run("psql", *connect, "-d", "divergent_restored", "-At", "-c",
+                                "SELECT value FROM epoch", capture=True).stdout.strip())
+                return left == right
+            try:
+                coordinated.capture_fixture_set(stage / "divergent",
+                    {"sqlite": capture_sqlite, "postgres": capture_pg},
+                    boundary=gate, verify_restored=reject_divergence)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("divergent coupled snapshots sealed")
+            assert not (stage / "divergent/receipt.json").exists()
+            print("Coupled SQLite/PostgreSQL restore invariant and rejection passed")
         finally:
             run("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
 
