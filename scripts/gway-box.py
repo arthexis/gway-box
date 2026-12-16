@@ -5,29 +5,19 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-from zoneinfo import ZoneInfo
 
 
 def preview(policy, now=None):
-    # This limited preview intentionally never admits a backup. The full
-    # versioned policy validator and authoritative shared local reservation
-    # contract must exist before a live runner can be implemented.
-    if not isinstance(policy, dict) or type(policy.get("schema_version")) is not int or policy["schema_version"] != 1:
-        raise ValueError("unsupported policy")
-    if type(policy.get("enabled")) is not bool:
-        raise ValueError("invalid enabled flag")
-    schedule = policy["schedule"]
-    zone = ZoneInfo(schedule["timezone"])
+    # Policy validation never grants admission; local reservation is required.
+    zone, start, end = load_script("recovery-policy.py").validate(policy)
+    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
+        raise ValueError("timezone-aware time required")
     now = datetime.now(zone) if now is None else now.astimezone(zone)
-    start = datetime.strptime(schedule["time"], "%H:%M").time()
-    end = datetime.strptime(schedule["window_end"], "%H:%M").time()
-    if start >= end or schedule["catch_up"] is not False:
-        raise ValueError("unsupported schedule window")
     in_window = start <= now.time() < end
     reason = ("policy-disabled" if not policy["enabled"] else
               "outside-window" if not in_window else "local-reservation-unavailable")
     return {"status": "deferred", "reason": reason, "in_window": in_window,
-            "admitted": False, "policy_fully_validated": False,
+            "admitted": False, "policy_fully_validated": True,
             "live_runner_available": False}
 
 
@@ -54,8 +44,8 @@ def main(argv=None):
                 raw = stream.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise ValueError("policy too large")
-            result = preview(json.loads(raw))
-        except (ValueError, KeyError, TypeError, OSError):
+            result = preview(load_script("recovery-policy.py").parse(raw))
+        except (ValueError, KeyError, TypeError, OSError, RecursionError):
             print(json.dumps({"status": "rejected", "reason": "invalid policy"}))
             return 2
         print(json.dumps(result, sort_keys=True))
