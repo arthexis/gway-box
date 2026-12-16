@@ -75,6 +75,8 @@ def main(wheelhouse, acquisition_receipt):
                            timeout=30,stdout=subprocess.DEVNULL)
         subprocess.run([str(python), "-B", str(ROOT / "tests/integration/csms_reports_restore_replay.py")],
                        env=env, check=True, timeout=120)
+        subprocess.run([str(python), "-B", str(ROOT / "tests/integration/reports_replication_restore.py")],
+                       env=env, check=True, timeout=120)
         try:
             installer.install_wheels(staged,destination,digest,"arm64")
         except FileExistsError:

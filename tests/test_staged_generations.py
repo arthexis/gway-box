@@ -78,6 +78,94 @@ class GenerationTests(unittest.TestCase):
         self.assertIsNone(self.index.latest("provision","arm64"))
         self.assertEqual(self.index.latest("recover","arm64","gway-001")["generation"],"one")
 
+    def create_recovery_contract(self, name):
+        digest = self.create(name, node="gway-001")
+        directory = self.staging / name
+        manifest = json.loads((directory / "manifest.json").read_bytes())
+        (directory / "recovery").mkdir()
+        for source, dest in (("gway-001.resources.json", "inventory.json"),
+                             ("gway-001.dependencies.json", "dependencies.json")):
+            raw = (root / "docs/recovery" / source).read_bytes()
+            path = "recovery/" + dest
+            (directory / path).write_bytes(raw)
+            manifest["artifacts"].append({"path": path, "role": "metadata", "size": len(raw),
+                                          "sha256": hashlib.sha256(raw).hexdigest()})
+        raw = json.dumps(manifest).encode()
+        (directory / "manifest.json").write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    def evidence(self, generation, digest, **overrides):
+        raw = json.dumps({"schema_version": 1, "scope": "disposable-fixture",
+                          "generation": generation, "manifest_sha256": digest,
+                          "source_node": "gway-001", "architecture": "arm64",
+                          "group_id": "reports-replay", "fixture_id": "replication-replay",
+                          "source_revision": "a"*40, "outcome": "passed",
+                          **overrides}).encode()
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    def test_attach_evidence_preserves_integrity_receipt(self):
+        digest = self.create_recovery_contract("one")
+        self.index.record("one", digest, "recover", "arm64", "gway-001")
+        before = self.index.history()
+        raw, sha = self.evidence("one", digest)
+        args = ("one", digest, "arm64", "gway-001")
+        self.assertTrue(self.index.attach_fixture_evidence(*args, raw, sha))
+        self.assertFalse(self.index.attach_fixture_evidence(*args, raw, sha))
+        reopened = module.Index(self.state, self.staging)
+        result = reopened.fixture_evidence(*args)
+        self.assertEqual(result["fixture_evidence"], [{"group_id": "reports-replay",
+                         "fixture_id": "replication-replay", "evidence_sha256": sha}])
+        self.assertFalse(result["restore_verified"])
+        self.assertFalse(result["production_last_good"])
+        self.assertEqual(reopened.history(), before)
+        self.assertEqual(reopened.latest("recover", "arm64", "gway-001")["generation"], "one")
+
+    def test_evidence_requires_matching_committed_generation(self):
+        digest = self.create_recovery_contract("one")
+        raw, sha = self.evidence("one", digest)
+        with self.assertRaises(ValueError):
+            self.index.attach_fixture_evidence("one", digest, "arm64", "gway-001", raw, sha)
+
+    def test_evidence_rejects_wrong_scope_or_digest_or_group(self):
+        digest = self.create_recovery_contract("one")
+        self.index.record("one", digest, "recover", "arm64", "gway-001")
+        args = ("one", digest, "arm64", "gway-001")
+        for overrides in ({"scope": "production"}, {"group_id": "unknown"},
+                          {"outcome": "failed"}, {"manifest_sha256": "0"*64},
+                          {"source_node": "gway-003"}):
+            raw, sha = self.evidence("one", digest, **overrides)
+            with self.assertRaises(ValueError):
+                self.index.attach_fixture_evidence(*args, raw, sha)
+        raw, sha = self.evidence("one", digest)
+        with self.assertRaises(ValueError):
+            self.index.attach_fixture_evidence(*args, raw, "0"*64)
+        self.assertEqual(self.index.fixture_evidence(*args)["fixture_evidence"], [])
+
+    def test_evidence_no_overwrite_and_no_cross_generation(self):
+        first = self.create_recovery_contract("one")
+        second = self.create_recovery_contract("two")
+        for name, digest in (("one", first), ("two", second)):
+            self.index.record(name, digest, "recover", "arm64", "gway-001")
+        args = ("one", first, "arm64", "gway-001")
+        raw, sha = self.evidence("one", first)
+        self.index.attach_fixture_evidence(*args, raw, sha)
+        with self.assertRaises(ValueError):
+            self.index.attach_fixture_evidence("two", second, "arm64", "gway-001", raw, sha)
+        changed, new_sha = self.evidence("one", first, source_revision="b"*40)
+        with self.assertRaises(ValueError):
+            self.index.attach_fixture_evidence(*args, changed, new_sha)
+        self.assertEqual(self.index.fixture_evidence(*args)["fixture_evidence"][0]["evidence_sha256"], sha)
+
+    def test_evidence_read_rejects_corrupted_generation(self):
+        digest = self.create_recovery_contract("one")
+        self.index.record("one", digest, "recover", "arm64", "gway-001")
+        args = ("one", digest, "arm64", "gway-001")
+        raw, sha = self.evidence("one", digest)
+        self.index.attach_fixture_evidence(*args, raw, sha)
+        (self.staging / "one/image.bin").write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.index.fixture_evidence(*args)
+
     def test_no_reinitialize(self):
         self.index.record("one",self.create("one"),"provision","arm64")
         with self.assertRaises(FileExistsError):

@@ -109,7 +109,7 @@ jobs:
           test "$(git -C acquisition/ocpp-reports rev-parse HEAD)" = 4dd957ebdc425fb63a522d13515defab12db05d0
           test "$(git -C acquisition/ocpp-simulator rev-parse HEAD)" = eecf3e08306b27a73643d87d0a727c164ded7826
           mkdir -m 700 "$RUNNER_TEMP/box-wheelhouse"
-          python3 -m pip --disable-pip-version-check wheel --no-cache-dir --only-binary=:all: --wheel-dir "$RUNNER_TEMP/box-wheelhouse" ./acquisition/ocpp-csms ./acquisition/ocpp-reports ./acquisition/ocpp-simulator
+          python3 -m pip --disable-pip-version-check wheel --no-cache-dir --only-binary=:all: --wheel-dir "$RUNNER_TEMP/box-wheelhouse" ./acquisition/ocpp-csms "./acquisition/ocpp-reports[web]" ./acquisition/ocpp-simulator
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path

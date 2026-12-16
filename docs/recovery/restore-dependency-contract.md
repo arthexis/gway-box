@@ -68,3 +68,45 @@ admission or replay implementation. Reports continues to own ingest and
 projection. Actual warehouse replication/forwarder receipts, multiple source
 identities, external auth database and other owner-specific state still need
 review. No deployment, activation, production reserve, or P5 acceptance.
+
+## Reports replication recovery fixture
+
+The same pinned native ARM64 wheelset runs the actual Reports historical queue,
+changefeed, forwarder cursor/binding and Collector acceptance functions. Only
+HTTP transport is mocked; no server, network access or real credentials.
+Two independent CSMS stores and satellite warehouses share a disposable
+Collector. The fixture restores the queued journal, older acknowledged cursor
+and newer Collector independently after a committed but lost ACK. The exact
+outstanding batch must replay without duplicate changes, receipt freshness
+advance or mutation of the other source. Historical sample enqueue is
+idempotent, and local ingest cursor is unchanged. A Collector behind a
+confirmed ACK, missing producer journal or mismatched binding fails before
+replay; a warehouse with multiple local evidence identities must still be
+rejected by the owner Forwarder. No reset or cursor rewrite.
+
+This is bounded fixture acceptance, not a production scanner. The actual
+Collector transport, credential restore, owner holds, arbitrary batch sizes
+and recovery after partially overlapping ACK ranges require separate evidence.
+The owner ACK contract rejects mismatched returned ACKs; no implicit rewind,
+fast-forward or correction is authorized. P5 and owner deployment remain
+separate.
+
+## Generation-local evidence references (P3)
+
+The existing private staged-generation index can attach an immutable detached
+fixture evidence receipt to a previously recorded recovery generation with
+an authenticated manifest and valid restore dependency contract. The caller
+supplies the independent digest of exact receipt bytes, containing generation,
+manifest digest, source identity, architecture, group, fixture ID, exact
+source revision, and passed outcome. A distinct group/fixture key is
+append-only; conflicting bytes, another generation, unknown group, failed
+outcome or corrupt bundle reject. Existing integrity receipts are unchanged;
+legacy v1 indexes gain an additive evidence table only on explicit attachment.
+Readback reverifies the generation and stored receipt digest. This is a
+source-only library, no new CLI, reservation, publication or live index access.
+The detached digest is not a signature and a claim is not a verified owner
+restore. All production/restore flags remain false. Tests use synthetic
+receipts; automatic attachment of actual integration evidence to an actual
+recovery generation remains a separate gate.
+
+The real wheelset acquisition explicitly requests the pinned Reports `web` extra for Collector imports. All resulting wheels are included in the existing hashed acquisition receipt; offline installation does not download dependencies. The initial missing-FastAPI CI failure is retained as historical evidence.
