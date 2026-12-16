@@ -1,7 +1,6 @@
 # gway-box
 
-`gway-box` is the rebuild assembler for a complete GWAY control box such as
-`gway-001`.
+`gway-box` is the offline deployment, provisioning, backup and recovery assembler for a complete GWAY device such as `gway-001`. GWay Remote owns online delivery, admission and remote management.
 
 This repository should not own feature implementations. It owns the box-level
 composition: which source repositories are required, which host packages,
@@ -49,3 +48,62 @@ chosen source refs and then run the image workflow from `gway-rpi-ops`.
 ## Operational recovery (design only)
 
 See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed policy schema v1](docs/recovery/policy-v1.schema.json), and the [disabled gway-001 example](docs/recovery/gway-001.example.json). GWay Box owns box-level recovery coordination; GWay RPi Ops owns media preparation/inspection. Historical scripts under `docs/recovery/reference/` are inert review material and must not be installed or executed. No backup scheduling or media changes are enabled by these documents.
+
+## Offline-first boundary
+
+A prepared Box must be able to provision a fresh device or recover an existing
+one with no Internet, DNS, GitHub, Watchtower, OAuth or remote registry access.
+GWay Remote may acquire or transport release artifacts while online, but is not
+a runtime dependency of offline workflows. GWay RPi Ops remains the owner of
+reviewed image/media primitives; Box owns composition, policy and acceptance.
+Local maintenance reservations must function without a remote connection.
+Unknown local work/lease state still defers backups; offline is not a bypass.
+
+Two different contracts:
+- **Provision:** fresh device, pinned base image and local installation plan;
+  generate unique identities locally, never clone production credentials.
+  Remote enrollment is a separate optional online step.
+- **Recover:** original device identity, protected operational data and recovery
+  plan; never allow the source and restored identity to run concurrently online.
+
+Future bundle preparation must capture exact release refs, OS packages and
+transitive dependencies, Python wheels, component installers, base images and
+offline trust material. Missing dependencies fail closed; no download fallback.
+Secrets and recovery payloads are private media content, never Git artifacts.
+Build/transport may be online; verification, installation and recovery must
+pass with networking disabled. Installation must be separately authorized,
+idempotent, and preserve the last known good generation.
+
+### Implemented: bundle integrity preflight v1
+
+On Linux, using only Python 3 standard library, verify a quiescent, trusted,
+read-only staging directory:
+
+```sh
+python3 -B scripts/verify-offline-bundle.py /path/to/bundle \
+  --manifest-sha256 TRUSTED_SHA256 --mode provision --architecture arm64
+```
+
+Recovery uses `--mode recover --source-node gway-001`. The expected manifest
+SHA-256 must come from independently authenticated release metadata or a trusted
+offline channel, never from an untrusted adjacent file. Signature/key lifecycle
+and dependency closure are subsequent work. The verifier does not mount disks,
+run installers, validate image bootability or grant write authorization.
+
+The directory contains manifest.json and exactly the listed payload files.
+The manifest v1 fields are schema_version (1), mode (provision or recover),
+architecture (arm64 or amd64), source_node (null for provision, original node
+for recover), and artifacts (list of path, role, size in bytes, sha256).
+Required roles: base-image and install-plan for provision; recovery-image and
+restore-plan for recover. Optional roles: component, os-package, python-wheel,
+configuration, metadata. All payloads must be nonempty regular files;
+symlinks, hard links, unknown fields and undeclared files are rejected.
+Treat integrity verification as distinct from dependency closure, installation,
+restore and physical boot acceptance. Use immutable staging and reverify at
+point of use before future execution; this is not a sandbox for hostile media.
+
+```sh
+python3 -B -m unittest discover -s tests -v
+```
+
+The CI test step runs in a Linux network namespace without Internet.
