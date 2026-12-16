@@ -86,6 +86,55 @@ class BuildTests(unittest.TestCase):
         builder.build(self.source, self.target, self.plan)
         self.assertFalse((self.target / "private-unlisted").exists())
 
+    def test_delta_creates_independent_full_generation(self):
+        first = builder.build(self.source, self.target, self.plan)
+        (self.source / "base.img").unlink()
+        (self.source / "plan.json").write_bytes(b'{"updated":true}')
+        second = self.root / "second"
+        result = builder.build(self.source, second, self.plan, previous=self.target,
+                               previous_digest=first["manifest_sha256"], reuse=["base.img"])
+        self.assertEqual(result["reused_artifacts"], 1)
+        self.assertEqual(result["changed_artifacts"], 1)
+        self.assertEqual((second / "base.img").read_bytes(), b"base image fixture")
+        self.assertNotEqual((second / "base.img").stat().st_ino,
+                            (self.target / "base.img").stat().st_ino)
+        self.assertEqual((self.target / "plan.json").read_bytes(), b"{}")
+        self.assertEqual(builder.bundle.verify(second, result["manifest_sha256"],
+                                               "provision", "arm64")["artifacts"], 2)
+
+    def test_delta_wrong_base_digest(self):
+        builder.build(self.source, self.target, self.plan)
+        second = self.root / "second"
+        with self.assertRaises(ValueError):
+            builder.build(self.source, second, self.plan, previous=self.target,
+                          previous_digest="0"*64, reuse=["base.img"])
+        self.assertFalse(second.exists())
+
+    def test_delta_never_implicitly_reuses_missing_file(self):
+        first = builder.build(self.source, self.target, self.plan)
+        (self.source / "plan.json").unlink()
+        second = self.root / "second"
+        with self.assertRaises(OSError):
+            builder.build(self.source, second, self.plan, previous=self.target,
+                          previous_digest=first["manifest_sha256"], reuse=["base.img"])
+        self.assertFalse((second / "manifest.json").exists())
+        self.assertEqual((self.target / "plan.json").read_bytes(), b"{}")
+
+    def test_delta_rejects_corrupt_previous(self):
+        first = builder.build(self.source, self.target, self.plan)
+        (self.target / "base.img").write_bytes(b"corrupt")
+        second = self.root / "second"
+        with self.assertRaises(ValueError):
+            builder.build(self.source, second, self.plan, previous=self.target,
+                          previous_digest=first["manifest_sha256"], reuse=["base.img"])
+        self.assertFalse(second.exists())
+
+    def test_delta_rejects_destination_inside_previous(self):
+        first = builder.build(self.source, self.target, self.plan)
+        with self.assertRaises(ValueError):
+            builder.build(self.source, self.target / "new", self.plan, previous=self.target,
+                          previous_digest=first["manifest_sha256"], reuse=["base.img"])
+
 
 if __name__ == "__main__":
     unittest.main()
