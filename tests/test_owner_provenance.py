@@ -105,3 +105,53 @@ class OwnerSignatureTests(unittest.TestCase):
         self.td="0"*64
         with self.assertRaises(ValueError):
             self.check()
+
+
+    def test_owner_prepares_only_own_local_payload(self):
+        name="gway-guide"
+        dest=self.root/(name+".statement.json")
+        artifact=self.bundle/"private/gway-guide.tar"
+        # No other private payloads are needed at the owner's location.
+        (self.bundle/"private/gway-rpi-ops.tar").unlink()
+        proof=module.prepare_owner_statement(self.catalog,self.cd,name,"b"*40,artifact,dest)
+        self.assertEqual(dest.read_bytes(),module.statement(name,self.data,self.cd))
+        self.assertFalse(proof["signature_created"])
+        self.assertEqual(dest.stat().st_mode&0o777,0o600)
+        with self.assertRaises(FileExistsError):
+            module.prepare_owner_statement(self.catalog,self.cd,name,"b"*40,artifact,dest)
+
+    def test_owner_rejects_wrong_revision_or_payload(self):
+        name="gway-guide"
+        dest=self.root/(name+".statement.json")
+        artifact=self.bundle/"private/gway-guide.tar"
+        with self.assertRaises(ValueError):
+            module.prepare_owner_statement(self.catalog,self.cd,name,"c"*40,artifact,dest)
+        artifact.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            module.prepare_owner_statement(self.catalog,self.cd,name,"b"*40,artifact,dest)
+        self.assertFalse(dest.exists())
+
+    def test_rpi_ops_must_verify_base_and_source_revision(self):
+        name="gway-rpi-ops"
+        dest=self.root/(name+".statement.json")
+        artifact=self.bundle/"private/gway-rpi-ops.tar"
+        base=self.bundle/"base.img"
+        for kwargs in ({},{"base":base,"base_revision":"c"*40}):
+            with self.assertRaises(ValueError):
+                module.prepare_owner_statement(self.catalog,self.cd,name,"b"*40,artifact,dest,**kwargs)
+        proof=module.prepare_owner_statement(self.catalog,self.cd,name,"b"*40,artifact,dest,
+                                             base=base,base_revision="a"*40)
+        self.assertEqual(dest.read_bytes(),module.statement(name,self.data,self.cd))
+        self.assertFalse(proof["install_authorized"])
+
+    def test_same_public_key_with_different_pem_encoding_rejected(self):
+        first=self.trust/"gway-guide.pem"
+        second=self.trust/"gway-rpi-ops.pem"
+        second.write_bytes(first.read_bytes().replace(b"\n",b"\r\n"))
+        data=json.loads(self.index.read_bytes())
+        data["keys"]["gway-rpi-ops"]["sha256"]=hashlib.sha256(second.read_bytes()).hexdigest()
+        raw=json.dumps(data).encode()
+        self.index.write_bytes(raw)
+        self.td=hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(ValueError,"same public key reused"):
+            self.check()

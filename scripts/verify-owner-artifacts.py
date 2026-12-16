@@ -39,13 +39,11 @@ def payload(entry):
             and path_ok(entry["path"]), "invalid pinned payload")
 
 
-def verify_contract(root, bundle_digest, catalog, catalog_digest):
-    root, catalog = Path(root), Path(catalog)
+def read_catalog(catalog, catalog_digest):
+    catalog = Path(catalog)
+    require(catalog.is_absolute() and not catalog.is_symlink(), "absolute independent catalog required")
     require(type(catalog_digest) is str and bundle.HEX.fullmatch(catalog_digest),
             "invalid trusted catalog digest")
-    require(catalog.is_absolute() and root.is_absolute(), "absolute staging paths required")
-    require(not root.is_symlink() and not catalog.is_symlink(), "unsafe staging path")
-    require(root.resolve() not in catalog.resolve().parents, "catalog must be independent of bundle")
     raw = bundle.read_regular(catalog.parent,catalog.name,bundle.MAX_MANIFEST)
     require(hashlib.sha256(raw).hexdigest() == catalog_digest, "catalog digest mismatch")
     data = strict_json(raw)
@@ -89,6 +87,18 @@ def verify_contract(root, bundle_digest, catalog, catalog_digest):
     require(base["path"] not in expected and not base["path"].startswith("private/"),
             "invalid base image location")
     expected[base["path"]] = ("base-image",base["size"],base["sha256"])
+    return data, expected
+
+
+def verify_contract(root, bundle_digest, catalog, catalog_digest):
+    root, catalog = Path(root), Path(catalog)
+    require(type(catalog_digest) is str and bundle.HEX.fullmatch(catalog_digest),
+            "invalid trusted catalog digest")
+    require(catalog.is_absolute() and root.is_absolute(), "absolute staging paths required")
+    require(not root.is_symlink() and not catalog.is_symlink(), "unsafe staging path")
+    require(root.resolve() not in catalog.resolve().parents, "catalog must be independent of bundle")
+    data, expected = read_catalog(catalog, catalog_digest)
+    base, private = data["base"], data["private_components"]
     proof = bundle.verify(root,bundle_digest,"provision","arm64")
     manifest_raw = bundle.read_regular(root,"manifest.json",bundle.MAX_MANIFEST)
     require(hashlib.sha256(manifest_raw).hexdigest() == bundle_digest,"manifest changed")

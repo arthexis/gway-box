@@ -10,6 +10,8 @@ import binascii
 import hashlib
 import importlib.util
 import json
+import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -55,6 +57,7 @@ def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_dige
     names=set(data["private_components"])
     require(set(index["keys"])==names,"exact owner keys required")
     seen=set()
+    seen_keys=set()
     require({p.name for p in signatures.iterdir()}=={name+".sig" for name in names},
             "exact signature set required")
     with tempfile.TemporaryDirectory(prefix="box-owner-proof-") as temp:
@@ -74,6 +77,8 @@ def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_dige
             der=base64.b64decode(b"".join(lines[1:-1]),validate=True)
             require(len(der)==44 and der[:12]==bytes.fromhex("302a300506032b6570032100"),
                     "Ed25519 public key required")
+            require(der not in seen_keys,"same public key reused by multiple owners")
+            seen_keys.add(der)
             signature=bundle.read_regular(signatures,name+".sig",64)
             require(len(signature)==64,"invalid Ed25519 signature length")
             # Only the public key, exact generated statement and detached signature
@@ -93,6 +98,79 @@ def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_dige
             "trust_index_sha256":trust_digest,"signed_owner_count":len(names),
             "source_provenance_verified":False,"reproducible_build_verified":False,
             "install_authorized":False,"boot_tested":False}
+
+
+def prepare_owner_statement(catalog,catalog_digest,name,revision,artifact,destination,
+                            *,base=None,base_revision=None):
+    """Produce only one owner's unsigned exact statement from its local bytes.
+
+    The owner independently supplies its reviewed source revision, artifact,
+    and (for RPi Ops) base image. Other private owners' payloads are unnecessary.
+    The caller must independently establish source-to-artifact provenance.
+    """
+    data,_=owner.read_catalog(catalog,catalog_digest)
+    require(data["schema_version"]==2 and name in data["private_components"],
+            "listed catalog v2 owner required")
+    entry=data["private_components"][name]
+    require(revision==entry["revision"],"owner source revision mismatch")
+    def verify_file(path,pin):
+        path=Path(path)
+        require(path.is_absolute() and not path.is_symlink(),"absolute owner payload required")
+        require(bundle.read_regular(path.parent,path.name)==(pin["size"],pin["sha256"]),
+                "owner payload pin mismatch")
+    verify_file(artifact,entry)
+    if name=="gway-rpi-ops":
+        require(base is not None and base_revision==data["base"]["owner_revision"],
+                "owner base image and revision required")
+        verify_file(base,data["base"])
+    else:
+        require(base is None and base_revision is None,"base belongs to RPi Ops")
+    destination=Path(destination)
+    require(destination.is_absolute() and destination.name==name+".statement.json",
+            "exact owner statement filename required")
+    parent=destination.parent.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid==os.geteuid()
+            and not parent.st_mode&0o077,"private owner output directory required")
+    message=statement(name,data,catalog_digest)
+    with tempfile.TemporaryDirectory(prefix=".owner-statement-",dir=destination.parent) as temp:
+        stage=Path(temp)/"statement"
+        fd=os.open(stage,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"wb") as out:
+            out.write(message)
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(stage,destination,follow_symlinks=False)
+        stage.unlink()
+        fd=os.open(destination.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return {"status":"owner-statement-prepared","statement_sha256":hashlib.sha256(message).hexdigest(),
+            "catalog_sha256":catalog_digest,"owner_payload_pin_verified":True,
+            "signature_created":False,"source_provenance_verified":False,
+            "install_authorized":False}
+
+
+def prepare_main(argv=None):
+    p=argparse.ArgumentParser(description=prepare_owner_statement.__doc__)
+    p.add_argument("--catalog",required=True,type=Path)
+    p.add_argument("--catalog-sha256",required=True)
+    p.add_argument("--owner",required=True)
+    p.add_argument("--revision",required=True)
+    p.add_argument("--artifact",required=True,type=Path)
+    p.add_argument("--destination",required=True,type=Path)
+    p.add_argument("--base",type=Path)
+    p.add_argument("--base-revision")
+    a=p.parse_args(argv)
+    try:
+        result=prepare_owner_statement(a.catalog,a.catalog_sha256,a.owner,a.revision,
+                    a.artifact,a.destination,base=a.base,base_revision=a.base_revision)
+    except (OSError,ValueError,TypeError,KeyError,RecursionError):
+        print(json.dumps({"status":"rejected","reason":"owner statement preparation failed"}))
+        return 2
+    print(json.dumps(result,sort_keys=True))
+    return 0
 
 
 def main(argv=None):
