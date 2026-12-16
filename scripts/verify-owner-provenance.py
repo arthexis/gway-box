@@ -5,6 +5,8 @@ Trusted public-key index and catalog digests arrive through independent
 authorized channels. An attestation is an owner claim, not a reproducible build.
 """
 import argparse
+import base64
+import binascii
 import hashlib
 import importlib.util
 import json
@@ -66,15 +68,21 @@ def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_dige
             seen.add(pin["sha256"])
             key=bundle.read_regular(trust.parent,name+".pem",65536)
             require(hashlib.sha256(key).hexdigest()==pin["sha256"],"owner key digest mismatch")
+            lines=key.splitlines()
+            require(len(lines)>=3 and lines[0]==b"-----BEGIN PUBLIC KEY-----"
+                    and lines[-1]==b"-----END PUBLIC KEY-----","public key PEM required")
+            der=base64.b64decode(b"".join(lines[1:-1]),validate=True)
+            require(len(der)==44 and der[:12]==bytes.fromhex("302a300506032b6570032100"),
+                    "Ed25519 public key required")
             signature=bundle.read_regular(signatures,name+".sig",64)
             require(len(signature)==64,"invalid Ed25519 signature length")
             # Only the public key, exact generated statement and detached signature
             # are passed to OpenSSL; no untrusted configuration or user credentials.
-            (stage/"key.pem").write_bytes(key)
+            (stage/"key.der").write_bytes(der)
             (stage/"statement").write_bytes(statement(name,data,catalog_digest))
             (stage/"signature").write_bytes(signature)
             subprocess.run(["/usr/bin/openssl","pkeyutl","-verify","-pubin",
-                "-inkey",str(stage/"key.pem"),"-rawin","-in",str(stage/"statement"),
+                "-inkey",str(stage/"key.der"),"-keyform","DER","-rawin","-in",str(stage/"statement"),
                 "-sigfile",str(stage/"signature")],
                 env={"PATH":"/usr/bin:/bin","LC_ALL":"C","OPENSSL_CONF":"/dev/null"},
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -100,7 +108,7 @@ def main(argv=None):
     try:
         result=verify_provenance(a.directory,a.manifest_sha256,a.catalog,a.catalog_sha256,
                                  a.trust,a.trust_sha256,a.signatures)
-    except (OSError,ValueError,TypeError,KeyError,RecursionError,subprocess.SubprocessError):
+    except (OSError,ValueError,TypeError,KeyError,RecursionError,binascii.Error,subprocess.SubprocessError):
         print(json.dumps({"status":"rejected","reason":"owner attestation verification failed"}))
         return 2
     print(json.dumps(result,sort_keys=True))
