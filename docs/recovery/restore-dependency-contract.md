@@ -108,3 +108,5 @@ The detached digest is not a signature and a claim is not a verified owner
 restore. All production/restore flags remain false. Tests use synthetic
 receipts; automatic attachment of actual integration evidence to an actual
 recovery generation remains a separate gate.
+
+The real wheelset acquisition explicitly requests the pinned Reports `web` extra for Collector imports. All resulting wheels are included in the existing hashed acquisition receipt; offline installation does not download dependencies. The initial missing-FastAPI CI failure is retained as historical evidence.
