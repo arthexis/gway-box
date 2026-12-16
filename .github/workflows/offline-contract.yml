@@ -149,3 +149,51 @@ jobs:
         run: |
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/owner_arm64_components.py "$PWD/acquisition"
+  remaining-public-arm64-offline:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-rfid
+          ref: 5a4502d7f620d35e921787b0a765c4023b17e81a
+          path: acquisition/gway-rfid
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/arthexis
+          ref: 28458663d2005c90a48a79e082d6ade09f04969c
+          path: acquisition/arthexis
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-remote
+          ref: 55db0e971631ca38acce6f7cd4057f528bf58d35
+          path: acquisition/gway-remote
+          persist-credentials: false
+      - name: Acquire public native wheelsets and exact archive digest
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/box-remaining"
+          for name in gway-rfid arthexis; do
+            mkdir -m 700 "$RUNNER_TEMP/box-remaining/$name"
+            python3 -m pip --disable-pip-version-check wheel --no-cache-dir --only-binary=:all: --wheel-dir "$RUNNER_TEMP/box-remaining/$name" "./acquisition/$name"
+          done
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])/"box-remaining"
+          pins = {"gway-rfid":"5a4502d7f620d35e921787b0a765c4023b17e81a","arthexis":"28458663d2005c90a48a79e082d6ade09f04969c","gway-remote":"55db0e971631ca38acce6f7cd4057f528bf58d35"}
+          for name,pin in pins.items():
+              assert subprocess.check_output(["git","-C","acquisition/"+name,"rev-parse","HEAD"],text=True).strip() == pin
+          archive = subprocess.check_output(["git","-C","acquisition/gway-remote","archive","--format=tar","HEAD","--","gway_remote"])
+          receipt = {"source_revisions":pins,"remote_archive_sha256":hashlib.sha256(archive).hexdigest(),
+                     "wheelsets":{name:{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((root/name).glob("*.whl"))} for name in ("gway-rfid","arthexis")}}
+          (root/"receipt.json").write_text(json.dumps(receipt,sort_keys=True))
+          PY
+      - name: Offline native owner contract acceptance
+        run: |
+          PYTHON="$(command -v python3)"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/remaining_public_arm64.py "$PWD/acquisition" "$RUNNER_TEMP/box-remaining"
