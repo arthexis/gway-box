@@ -110,15 +110,50 @@ def verify_contract(root, bundle_digest, catalog, catalog_digest):
             "private_payloads_extracted":False,"install_authorized":False,"boot_tested":False}
 
 
+def prepare_image(root, bundle_digest, catalog, catalog_digest, destination=None):
+    """Bind the image operation to the complete independently pinned owner catalog."""
+    proof = verify_contract(root,bundle_digest,catalog,catalog_digest)
+    require(proof["raw_image_pins_present"],"owner catalog v2 required")
+    root,catalog = Path(root),Path(catalog)
+    raw = bundle.read_regular(catalog.parent,catalog.name,bundle.MAX_MANIFEST)
+    require(hashlib.sha256(raw).hexdigest() == catalog_digest,"catalog changed")
+    base = strict_json(raw)["base"]
+    source = root/base["path"]
+    name = "expand-authenticated-image" if base["format"] == "xz-img" else "verify-raw-image-layout"
+    spec = importlib.util.spec_from_file_location("image_preflight",Path(__file__).with_name(name+".py"))
+    image = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(image)
+    if base["format"] == "xz-img":
+        require(destination is not None,"private expansion destination required")
+        destination = Path(destination)
+        require(destination.is_absolute() and root.resolve() not in destination.resolve().parents
+                and destination.resolve() != root.resolve() and destination.resolve() != catalog.resolve(),
+                "expansion must be outside verified inputs")
+        result = image.expand(source,destination,base["sha256"],base["raw_sha256"],base["raw_size"])
+    else:
+        require(destination is None,"raw image requires no expansion destination")
+        result = image.inspect_raw_image(source,base["raw_sha256"])
+    require(result["bytes"] == base["raw_size"],"raw size mismatch")
+    return {**proof,"status":"owner-image-layout-prepared","raw_sha256":base["raw_sha256"],
+            "raw_bytes":base["raw_size"],"image_layout_markers_verified":True,
+            "image_contents_verified":False,"install_authorized":False}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory",type=Path)
     p.add_argument("--manifest-sha256",required=True)
     p.add_argument("--catalog",type=Path,required=True)
     p.add_argument("--catalog-sha256",required=True)
+    p.add_argument("--prepare-image",action="store_true")
+    p.add_argument("--expanded-destination",type=Path)
     a = p.parse_args(argv)
     try:
-        result = verify_contract(a.directory,a.manifest_sha256,a.catalog,a.catalog_sha256)
+        if a.prepare_image:
+            result = prepare_image(a.directory,a.manifest_sha256,a.catalog,a.catalog_sha256,a.expanded_destination)
+        else:
+            require(a.expanded_destination is None,"destination requires image preparation")
+            result = verify_contract(a.directory,a.manifest_sha256,a.catalog,a.catalog_sha256)
     except (OSError,ValueError,TypeError,KeyError,RecursionError):
         print(json.dumps({"status":"rejected","reason":"owner artifact contract rejected"}))
         return 2
