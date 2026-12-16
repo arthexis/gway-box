@@ -26,7 +26,8 @@ builder = load("build-offline-bundle")
 importer = load("import-offline-bundle")
 installer = load("install-offline-wheelset")
 PINS = {"ocpp-csms":"ed787d8908a3cb4c95e514aa974fecb3999dba4d",
-        "ocpp-reports":"4dd957ebdc425fb63a522d13515defab12db05d0"}
+        "ocpp-reports":"4dd957ebdc425fb63a522d13515defab12db05d0",
+        "ocpp-simulator":"eecf3e08306b27a73643d87d0a727c164ded7826"}
 
 
 def main(wheelhouse, acquisition_receipt):
@@ -66,10 +67,10 @@ def main(wheelhouse, acquisition_receipt):
         assert result["pip_check_passed"] and not result["service_activated"]
         python = destination/"bin/python"
         # Entry point discovery and help are non-service acceptance only.
-        probe = "import importlib.metadata as m; import ocpp_csms, ocpp_reports; print(m.version('ocpp-csms'), m.version('ocpp-reports'))"
+        probe = "import importlib.metadata as m; import ocpp_csms, ocpp_reports, ocpp_simulator; print(m.version('ocpp-csms'), m.version('ocpp-reports'), m.version('ocpp-simulator'))"
         env = {"PATH":"/usr/bin:/bin","HOME":str(destination),"LC_ALL":"C"}
         subprocess.run([str(python),"-I","-c",probe],env=env,check=True,timeout=30)
-        for command in ("ocpp-csms","ocpp-discover","ocpp-reports"):
+        for command in ("ocpp-csms","ocpp-discover","ocpp-reports","ocpp-simulator","ocpp-simulator-py"):
             subprocess.run([str(destination/"bin"/command),"--help"],env=env,check=True,
                            timeout=30,stdout=subprocess.DEVNULL)
         try:
@@ -78,7 +79,7 @@ def main(wheelhouse, acquisition_receipt):
             pass
         else:
             raise AssertionError("existing environment was not protected")
-        print("Real OCPP CSMS, Discover and Reports ARM64 offline wheel install and entrypoint checks passed")
+        print("Real OCPP CSMS, Discover, Reports and Simulator ARM64 offline wheel install and entrypoint checks passed")
 
 
 if __name__ == "__main__":
