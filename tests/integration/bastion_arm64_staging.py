@@ -22,7 +22,7 @@ def main(repo):
         home.mkdir(mode=0o700)
         target = tmp/"staging"
         env = {"HOME":str(home),"PATH":str(Path(sys.executable).parent)+":/usr/bin:/bin",
-               "LC_ALL":"C","BASTION_INSTALL_ROOT":str(target),
+               "LC_ALL":"C.UTF-8","LANG":"C.UTF-8","BASTION_INSTALL_ROOT":str(target),
                "ANSIBLE_NOCOLOR":"1","ANSIBLE_LOCAL_TEMP":str(tmp/"ansible-local")}
         # The pinned owner entrypoint only stages Git archive files into
         # BASTION_INSTALL_ROOT; non-default root means no privilege escalation.
