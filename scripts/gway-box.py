@@ -38,6 +38,8 @@ def main(argv=None):
         return load_script("verify-offline-bundle.py").main(args[2:])
     if args[:2] == ["bundle", "preflight"]:
         return load_script("preflight-offline-plan.py").main(args[2:])
+    if args[:2] == ["bundle", "resolve"]:
+        return load_script("resolve-offline-packages.py").main(args[2:])
     if args[:2] == ["backup", "preview"]:
         parser = argparse.ArgumentParser(prog="gway-box backup preview")
         parser.add_argument("--policy", required=True, type=Path)
@@ -73,7 +75,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | backup preview | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | backup preview | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2
