@@ -1,7 +1,7 @@
 # Local maintenance coordination — source-only reference
 
-P1 of #3 remains incomplete until all actual incompatible entrypoints adopt a
-single reviewed authority. This increment intentionally does not install a
+P1 of #3 remains incomplete until the selected incompatible entrypoints
+adopt the existing reviewed owner reservations and resource capture contracts. This increment intentionally does not install a
 service or create state on a GWAY node.
 
 ## Existing contracts (source inventory)
@@ -13,15 +13,17 @@ service or create state on a GWAY node.
 - The GWay Reserve source pinned by the AgentOps repository at
   d5959e3b33699bd0c94f947f73c6236300f4ab16 provides owner-local per-resource
   reservations; repo leases additionally depend on an adapter. Reading this
-  contract is not executing AgentOps. No canonical global backup exclusion
-  or complete active-work coverage was demonstrated.
+  contract is not executing AgentOps. No global write exclusion was demonstrated or is required.
 
 Do not introduce a second production authority or change existing permissions.
 Reconcile the common host/UID, lock ordering, repository and node-scoped effects,
-local charging/customer activity, manual operator work, deployments and service
-quiescence in the owning repositories before any runtime adoption. All
-incompatible work must be prevented from starting while maintenance is reserved;
-a read-only status snapshot plus a Box-only lock is not sufficient.
+local charging/customer impact, protected operator work, deployments and the
+selected consistency groups before runtime adoption. Prevent incompatible work
+from starting under the applicable existing owner reservation. A read-only
+status snapshot plus a Box-only lock is not sufficient for exclusion. Compatible
+writers may continue during verified native snapshots, immutable Git capture,
+or bounded stable copies; a changed required resource defers the generation.
+Do not infer global exclusion from advisory locks or require a universal fence.
 
 ## Cooperative reference and schedule
 
@@ -57,6 +59,7 @@ even when cooperative participants are idle.
 
 Cross-repository adoption and a validated local authority adapter, durable
 scheduler attempt/deferral reasons and last-good receipts, crash/uncertainty
-reconciliation and full producer coverage are still required for P1. P2–P4
+reconciliation and coverage of the selected incompatible producers are still
+required for P1. See [resource consistency](resource-consistency.md). P2–P4
 remain partial/pending and P5 separately authorized. No real node or media
 interaction is permitted by this PR.
