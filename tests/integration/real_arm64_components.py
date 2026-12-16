@@ -73,6 +73,8 @@ def main(wheelhouse, acquisition_receipt):
         for command in ("ocpp-csms","ocpp-discover","ocpp-reports","ocpp-simulator","ocpp-simulator-py"):
             subprocess.run([str(destination/"bin"/command),"--help"],env=env,check=True,
                            timeout=30,stdout=subprocess.DEVNULL)
+        subprocess.run([str(python), "-B", str(ROOT / "tests/integration/csms_reports_restore_replay.py")],
+                       env=env, check=True, timeout=120)
         try:
             installer.install_wheels(staged,destination,digest,"arm64")
         except FileExistsError:

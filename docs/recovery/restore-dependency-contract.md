@@ -46,3 +46,25 @@ metadata fails before creation; existing generic bundle staging remains
 compatible when the new option is not requested. The real isolated Ansible
 fixture checks valid, invalid, repeated and check-mode behavior. This is only
 staging, not an installation or activation gate for production.
+
+## Real CSMS/Reports replay fixture
+
+The existing native ARM64 isolated wheelset job now runs the actual pinned
+CSMS EventStore/export and Reports follow/ingest APIs after offline install.
+A disposable producer and warehouse are independently captured and restored
+using the existing Box SQLite primitives. Older warehouse + newer producer
+must replay forward, preserving the source identity, committed cursor,
+immutable events/samples and final stopped transaction. Repeated historical
+replay must not duplicate evidence or regress the cursor. A newer warehouse
+with an older producer, mismatched source identity or missing committed event
+must fail the fixture prefix check before replay. No sockets/listeners or
+charging traffic are used; synthetic evidence is written only via the real
+owner store API in temporary directories.
+
+Owner references: [CSMS export contract](https://github.com/arthexis/ocpp-csms/blob/ed787d8908a3cb4c95e514aa974fecb3999dba4d/src/ocpp_csms/export_contract.py)
+and [Reports continuous ingestion](https://github.com/arthexis/ocpp-reports/blob/4dd957ebdc425fb63a522d13515defab12db05d0/docs/continuous-ingest.md).
+The prefix check is a bounded single-source fixture, not a new production
+admission or replay implementation. Reports continues to own ingest and
+projection. Actual warehouse replication/forwarder receipts, multiple source
+identities, external auth database and other owner-specific state still need
+review. No deployment, activation, production reserve, or P5 acceptance.
