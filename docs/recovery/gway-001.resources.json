@@ -90,13 +90,13 @@
       "id": "desktop-index",
       "owner": "gway-remote",
       "method": "sqlite",
-      "scope": "/var/lib/gway-desktop-artifacts/artifacts.sqlite"
+      "scope": "/var/lib/gway-desktop-artifacts/artifacts.sqlite; owner-reviewed metadata and retention semantics only"
     },
     {
       "id": "desktop-blobs",
       "owner": "gway-remote",
       "method": "owner-contract",
-      "scope": "referenced artifact payloads and retention contract"
+      "scope": "owner-defined retention and omission contract; private desktop pixels excluded by default, retention requires explicit policy"
     },
     {
       "id": "mail-index",
@@ -193,7 +193,7 @@
         "desktop-index",
         "desktop-blobs"
       ],
-      "required_evidence": "every required index reference resolves to verified payload"
+      "required_evidence": "owner-approved omission or replay for excluded private captures; every retained required index reference resolves to verified payload"
     },
     {
       "id": "mail-replay",
