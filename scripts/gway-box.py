@@ -46,6 +46,8 @@ def main(argv=None):
         return load_script("verify-owner-artifacts.py").main(args[2:])
     if args[:2] == ["bundle", "build-owner-archive"]:
         return load_script("build-owner-archive.py").main(args[2:])
+    if args[:2] == ["bundle", "verify-owner-archive"]:
+        return load_script("verify-owner-archive.py").main(args[2:])
     if args[:2] == ["bundle", "prepare-owner-statement"]:
         return load_script("verify-owner-provenance.py").prepare_main(args[2:])
     if args[:2] == ["bundle", "verify-owner-provenance"]:
@@ -89,7 +91,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2
