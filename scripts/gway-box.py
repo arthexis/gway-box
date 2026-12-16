@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import sqlite3
 
 
 def preview(policy, now=None):
@@ -38,20 +39,39 @@ def main(argv=None):
     if args[:2] == ["backup", "preview"]:
         parser = argparse.ArgumentParser(prog="gway-box backup preview")
         parser.add_argument("--policy", required=True, type=Path)
+        parser.add_argument("--estimated-seconds", type=int)
         options = parser.parse_args(args[2:])
         try:
             with options.policy.open("rb") as stream:
                 raw = stream.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise ValueError("policy too large")
-            result = preview(load_script("recovery-policy.py").parse(raw))
+            policy = load_script("recovery-policy.py").parse(raw)
+            result = preview(policy)
+            if options.estimated_seconds is not None:
+                result.update(load_script("recovery-schedule.py").decision(
+                    policy, datetime.now().astimezone(), estimated_seconds=options.estimated_seconds))
         except (ValueError, KeyError, TypeError, OSError, RecursionError):
             print(json.dumps({"status": "rejected", "reason": "invalid policy"}))
             return 2
         print(json.dumps(result, sort_keys=True))
         return 3
+    if args[:2] in (["backup", "status"], ["backup", "history"]):
+        parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
+        parser.add_argument("--state-directory", type=Path, required=True)
+        if args[1] == "history":
+            parser.add_argument("--limit", type=int, default=50)
+        options = parser.parse_args(args[2:])
+        try:
+            store = load_script("recovery-journal.py").Journal(options.state_directory)
+            result = store.status() if args[1] == "status" else store.history(options.limit)
+        except (OSError, ValueError, sqlite3.Error):
+            print(json.dumps({"status": "rejected", "reason": "journal unavailable"}))
+            return 2
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | backup preview")
+        print("gway-box bundle build | bundle verify | backup preview | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2
