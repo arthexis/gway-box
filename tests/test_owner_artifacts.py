@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
 import json
+import lzma
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -105,6 +107,61 @@ class OwnerContractTests(unittest.TestCase):
         (self.root/"private/gway-guide.tar").write_bytes(b"corrupted")
         with self.assertRaises(ValueError):
             owner.verify_contract(self.root,b,self.catalog,c)
+
+    def use_v2_image(self, compressed=True):
+        data=bytearray(32*512)
+        data[510:512]=b"\x55\xaa"
+        data[450]=0x0c
+        struct.pack_into("<II",data,454,1,8)
+        data[466]=0x83
+        struct.pack_into("<II",data,470,9,23)
+        data[512+510:512+512]=b"\x55\xaa"
+        struct.pack_into("<H",data,512+11,512)
+        data[512+82:512+85]=b"FAT"
+        data[9*512+1080:9*512+1082]=b"\x53\xef"
+        (self.root/"base.img").unlink()
+        self.artifacts=[x for x in self.artifacts if x["role"]!="base-image"]
+        name="base.img.xz" if compressed else "base.img"
+        self.data["schema_version"]=2
+        self.data["base"]={**self.add(name,"base-image",lzma.compress(data) if compressed else data),
+            "family":"Raspberry Pi OS","format":"xz-img" if compressed else "raw-img",
+            "owner_revision":"a"*40,"raw_sha256":hashlib.sha256(data).hexdigest(),"raw_size":len(data)}
+        return bytes(data)
+
+    def test_v2_complete_owner_catalog_expands_pinned_image(self):
+        raw=self.use_v2_image()
+        b,c=self.seal()
+        dest=self.catalog.parent/"expanded.img"
+        result=owner.prepare_image(self.root,b,self.catalog,c,dest)
+        self.assertEqual(dest.read_bytes(),raw)
+        self.assertTrue(result["image_layout_markers_verified"])
+        self.assertFalse(result["private_payloads_extracted"])
+        self.assertFalse(result["install_authorized"])
+
+    def test_corrupt_private_payload_blocks_image_expansion(self):
+        self.use_v2_image()
+        b,c=self.seal()
+        (self.root/"private/gway-guide.tar").write_bytes(b"bad")
+        dest=self.catalog.parent/"expanded.img"
+        with self.assertRaises(ValueError):
+            owner.prepare_image(self.root,b,self.catalog,c,dest)
+        self.assertFalse(dest.exists())
+
+    def test_v1_cannot_prepare_image_and_v2_raw_pins_must_agree(self):
+        b,c=self.seal()
+        with self.assertRaises(ValueError):
+            owner.prepare_image(self.root,b,self.catalog,c)
+        self.use_v2_image(compressed=False)
+        self.data["base"]["raw_sha256"]="0"*64
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_v2_raw_layout_verified_without_writes(self):
+        self.use_v2_image(compressed=False)
+        b,c=self.seal()
+        result=owner.prepare_image(self.root,b,self.catalog,c)
+        self.assertTrue(result["image_layout_markers_verified"])
+        self.assertFalse(result["image_contents_verified"])
 
 
 if __name__ == "__main__":
