@@ -1,0 +1,16 @@
+name: Offline contract
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline-integrity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run standard-library tests without network
+        run: |
+          PYTHON="$(command -v python3)"
+          sudo unshare --net -- "$PYTHON" -B -m unittest discover -s tests -v
