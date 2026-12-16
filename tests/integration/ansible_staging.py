@@ -57,6 +57,53 @@ def main():
         assert (source/"image.bin").read_bytes() == b"fixture image"
         print("Ansible offline staging, check mode, idempotence and no-overwrite passed")
 
+        # Recovery-specific contract: actual local Ansible, same verified
+        # importer, no installation or change to existing generations.
+        def recovery_fixture(name, valid):
+            staged = temp / (name + "-input")
+            staged.mkdir(mode=0o700)
+            (staged / "image.bin").write_bytes(b"fixture recovery image")
+            (staged / "plan.json").write_bytes(b"{}")
+            (staged / "recovery").mkdir()
+            data = (root / "docs/recovery/gway-001.resources.json").read_bytes()
+            plan = json.loads((root / "docs/recovery/gway-001.dependencies.json").read_text())
+            if not valid:
+                next(row for row in plan["groups"] if row["id"] == "reports-replay")["requires"] = []
+            (staged / "recovery/inventory.json").write_bytes(data)
+            (staged / "recovery/dependencies.json").write_text(json.dumps(plan))
+            source = temp / (name + "-source")
+            built = builder.build(staged, source, {"schema_version": 1, "mode": "recover",
+                "architecture": "arm64", "source_node": "gway-001",
+                "artifacts": [{"path": "image.bin", "role": "recovery-image"},
+                              {"path": "plan.json", "role": "restore-plan"},
+                              {"path": "recovery/inventory.json", "role": "metadata"},
+                              {"path": "recovery/dependencies.json", "role": "metadata"}]})
+            target = temp / (name + "-target")
+            variables = {**vars, "box_stage_source": str(source), "box_stage_destination": str(target),
+                         "box_stage_digest": built["manifest_sha256"], "box_stage_mode": "recover",
+                         "box_stage_node": "gway-001", "box_stage_require_recovery_contract": True}
+            command = ["ansible-playbook", "-i", "localhost,",
+                       str(root / "packaging/ansible/stage-bundle.yml"),
+                       "--extra-vars", json.dumps(variables)]
+            return source, target, command
+
+        source, target, command = recovery_fixture("recovery", True)
+        def recovery_run(command, *extra, check=True):
+            return subprocess.run([*command, *extra], env=env, check=check,
+                                  timeout=90, capture_output=True, text=True)
+        recovery_run(command, "--check")
+        assert not target.exists()
+        first = recovery_run(command)
+        assert "changed=1" in first.stdout, first.stdout
+        for name in ("manifest.json", "recovery/inventory.json", "recovery/dependencies.json"):
+            assert (source / name).read_bytes() == (target / name).read_bytes()
+        assert "changed=0" in recovery_run(command).stdout
+        _, bad_target, bad_command = recovery_fixture("invalid-graph", False)
+        for extra in (("--check",), ()):
+            assert recovery_run(bad_command, *extra, check=False).returncode != 0
+            assert not bad_target.exists()
+        print("Ansible recovery graph preflight, check mode, idempotence and fail-before-write passed")
+
 
 if __name__ == "__main__":
     main()

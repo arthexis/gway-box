@@ -37,3 +37,12 @@ or silently retain private pixels.
 P1 owner reservations, actual replay/restore adapters, complete private payload
 and base-image acquisition, and live runner/installer remain outstanding.
 No deployment, production changes, media writes or P5 acceptance.
+
+The existing localhost staging playbook supports explicit
+`box_stage_require_recovery_contract: true` in recovery mode. The authenticated
+source is checked before any staging write (also in Ansible check mode), and
+the independent destination is checked after import or re-verification. Invalid
+metadata fails before creation; existing generic bundle staging remains
+compatible when the new option is not requested. The real isolated Ansible
+fixture checks valid, invalid, repeated and check-mode behavior. This is only
+staging, not an installation or activation gate for production.
