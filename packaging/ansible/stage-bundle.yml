@@ -1,0 +1,28 @@
+---
+# Explicit localhost staging only. No package install, service, timer or mount.
+- name: Stage an authenticated GWay Box bundle offline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Require explicitly selected local staging parameters
+      ansible.builtin.assert:
+        that:
+          - box_stage_source is defined
+          - box_stage_destination is defined
+          - box_stage_digest is defined
+          - box_stage_mode is defined
+          - box_stage_architecture is defined
+          - box_stage_mode in ['provision', 'recover']
+          - box_stage_architecture in ['arm64', 'amd64']
+          - box_stage_digest is match('^[0-9a-f]{64}$')
+          - box_stage_source is match('^/')
+          - box_stage_destination is match('^/')
+          - (box_stage_mode == 'recover' and box_stage_node is defined) or (box_stage_mode == 'provision' and box_stage_node is not defined)
+    - name: Import or reverify an independent local staging generation
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/import-offline-bundle.py', box_stage_source, box_stage_destination, '--manifest-sha256', box_stage_digest, '--mode', box_stage_mode, '--architecture', box_stage_architecture] + (['--source-node', box_stage_node] if box_stage_mode == 'recover' else []) }}"
+      register: box_stage_result
+      changed_when: box_stage_result.rc == 0 and (box_stage_result.stdout | from_json).status == 'bundle-imported'
+      when: not ansible_check_mode
