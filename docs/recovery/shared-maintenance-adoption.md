@@ -4,6 +4,13 @@ The Box adapter reuses the proposed [GWay Remote maintenance-lock V1](https://gi
 
 The upstream document is still a proposal. The lock only excludes cooperating installers; it does not exclude active Codex/operator work, charging, deployments or other uninstrumented producers. The upstream GWay Reserve repository was unavailable (404) to the current connection; its pinned source in the existing consumer was previously reviewed, but a canonical global backup resource and bilateral coverage were not demonstrated. Do not create one unilaterally.
 
-Before live adoption: confirm actual host/UID and all overlapping entrypoints in their owning repositories, choose a reviewed shared admission contract for work versus backup, recheck protected workload state under the shared authority, prove supervisor lifetime and durable uncertainty after abnormal exit, and add independent runtime acceptance. Box does not expose claim, execution, uncertainty clearing or forced unlock CLI. The lock module alone does not certify crash reconciliation or permission to perform backup effects.
+Before live adoption: confirm actual host/UID and incompatible overlapping entrypoints in their owning repositories, reuse the reviewed owner admission contracts for conflicting work versus backup, recheck protected workload state under the shared authority, prove supervisor lifetime and durable uncertainty after abnormal exit, and add independent runtime acceptance. Box does not expose claim, execution, uncertainty clearing or forced unlock CLI. The lock module alone does not certify crash reconciliation or permission to perform backup effects.
+
+The resource-scoped acceptance criteria in [resource-consistency.md](resource-consistency.md)
+supersede any interpretation that requires a global backup resource or mandatory
+exclusion of arbitrary writers. Compatible writes may continue when consistency
+and bounded impact are established per resource. Unknown critical evidence for
+an incompatible operation or required capture still defers; the Box adapter
+never grants admission by itself.
 
 Tests use only disposable state directories. No node, media, timer or production lock has been accessed.

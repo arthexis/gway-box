@@ -54,8 +54,8 @@ No live invocation is authorized here.
 
 ## Remaining gates
 
-- P1: durable requests/history, local shared fenced
-  maintenance reservation and authoritative admission, no remote dependency.
+- P1: durable requests/history, existing scoped owner reservations for incompatible
+  maintenance and authoritative admission, no remote dependency or global writer fence.
 - P2: component snapshot/restore adapters, PostgreSQL, queue/replay ordering,
   quiescence and crash recovery; verify SQLite restore and coupled state.
 - P3: approved independent media, incremental staging, durable last-good
@@ -100,7 +100,7 @@ The `bundle import` command and `packaging/ansible/stage-bundle.yml` import an a
 
 ## Coupled restore and native ARM64 fixture acceptance
 
-The coordinated snapshot-set fixture API captures multiple components under a caller-owned test boundary, validates artifact hashes and restores/checks a coupled application invariant before publishing a receipt. The PostgreSQL integration fixture uses a shared writer lock and a matching SQLite/PostgreSQL epoch, then deliberately diverges the epochs and requires rejection without a sealed receipt. This is application-level fixture evidence, not actual service quiescence or proof that all node writers honor the same authority. GWay Remote #1083 remains a prerequisite for live use.
+The coordinated snapshot-set fixture API captures multiple components under a caller-owned test boundary, validates artifact hashes and restores/checks a coupled application invariant before publishing a receipt. The PostgreSQL integration fixture uses a shared writer lock and a matching SQLite/PostgreSQL epoch, then deliberately diverges the epochs and requires rejection without a sealed receipt. This is application-level fixture evidence, not actual service quiescence. The owner-defined boundary must cover the selected consistency group, not every node writer. GWay Remote #1083 remains a prerequisite for live use. See [resource consistency](resource-consistency.md).
 
 The native ARM64 job runs APT/pip metadata resolution, extracts a synthetic ARM64 DEB into a disposable root directory and installs synthetic wheels into a new venv, checks installed dependencies and repeats installation without network. No dpkg host transaction, maintainer scripts, system services, physical media, or real component activation. This is native fixture acceptance, not a complete appliance installer or signed closure for the actual production base image.
 
