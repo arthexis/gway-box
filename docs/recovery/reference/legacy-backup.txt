@@ -1,0 +1,364 @@
+Historical source reference only — NEVER install or execute. Captured read-only from gway-001 on 2026-12-16. Live USB reader serial and partition identity replaced with placeholders. This includes destructive legacy operations for review only. No live data or configuration contents were collected.
+
+=== backup ===
+#!/usr/bin/env python3
+"""Pinned, host-local bootable recovery card. No arbitrary device arguments."""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+READER = '/dev/disk/by-id/usb-FNK_TECH_USB_CARD_READER_REDACTED-SERIAL-0:0'
+SOURCE = '/dev/mmcblk0'
+STATE = Path('/var/lib/gway-backup')
+MOUNT = Path('/run/gway-backup')
+EXCLUDES = ['/dev/***', '/proc/***', '/sys/***', '/run/***', '/tmp/***',
+            '/mnt/***', '/media/***', '/boot/firmware/***', '/lost+found',
+            '/var/swap', '/swapfile', '/var/lib/gway-backup/***']
+VERIFY_ROOTS = ['boot/firmware', 'home/arthe/.codex',
+                'home/arthe/.local/share/gway-agent-ops/codex-home',
+                'etc/NetworkManager', 'etc/wireguard', 'etc/ssh',
+                'etc/systemd/system', 'home/arthe/.config/systemd/user',
+                'usr/local', 'home/arthe/.local/bin', 'opt']
+
+
+def run(args, **kw):
+    return subprocess.run([str(a) for a in args], check=True, **kw)
+
+
+def output(args):
+    return run(args, capture_output=True, text=True).stdout.strip()
+
+
+def validate_disk(nodes, target):
+    disks = [n for n in nodes if n['path'] == target and n['type'] == 'disk']
+    if len(disks) != 1:
+        raise RuntimeError('Pinned target is not a whole disk')
+    disk = disks[0]
+    if target == SOURCE or disk.get('tran') != 'usb' or disk.get('serial') != 'REDACTED-SERIAL':
+        raise RuntimeError('Destination identity rejected')
+    if not 110_000_000_000 <= int(disk['size']) <= 300_000_000_000:
+        raise RuntimeError('Unexpected target capacity')
+    for node in nodes:
+        if any(node.get('mountpoints') or []):
+            raise RuntimeError('Destination or one of its partitions is mounted')
+    return disk
+
+
+def preflight():
+    if output(['hostname']) != 'gway-001':
+        raise RuntimeError('This procedure is pinned to gway-001')
+    if output(['findmnt', '-nro', 'SOURCE', '/']) != SOURCE + 'p2':
+        raise RuntimeError('Expected internal system card is not the running root')
+    target = os.path.realpath(READER)
+    nodes = json.loads(output(['lsblk', '-J', '-l', '-b', '-o',
+                              'PATH,TYPE,SIZE,SERIAL,TRAN,MOUNTPOINTS', target]))['blockdevices']
+    disk = validate_disk(nodes, target)
+    if output(['blockdev', '--getro', target]) != '0':
+        raise RuntimeError('Target is write protected')
+    if output(['blockdev', '--getss', target]) != '512':
+        raise RuntimeError('Unexpected sector size')
+    for tool in ['rsync', 'sfdisk', 'mkfs.vfat', 'mkfs.ext4', 'e2fsck', 'fsck.vfat', 'blkid']:
+        if not shutil.which(tool):
+            raise RuntimeError('Missing required tool: ' + tool)
+    # du is deliberately avoided: filesystem allocation is a conservative fit check.
+    usage = shutil.disk_usage('/')
+    if usage.used + 4_000_000_000 > int(disk['size']):
+        raise RuntimeError('Insufficient destination capacity')
+    print(f"Source: {SOURCE}; pinned target: {target}; capacity: {disk['size']} bytes", flush=True)
+    return target
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def mount_card(target, readonly=False):
+    MOUNT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    run(['mount', '-o', 'ro,noload' if readonly else 'rw', target + '2', MOUNT])
+    (MOUNT / 'boot/firmware').mkdir(parents=True, exist_ok=True)
+    run(['mount', '-o', 'ro' if readonly else 'rw', target + '1', MOUNT / 'boot/firmware'])
+
+
+def unmount_card():
+    for mount in [MOUNT / 'boot/firmware', MOUNT]:
+        if os.path.ismount(mount):
+            run(['umount', mount])
+
+
+def filesystems_check(target):
+    run(['fsck.vfat', '-n', target + '1'], stdout=subprocess.DEVNULL)
+    run(['e2fsck', '-f', '-n', target + '2'], stdout=subprocess.DEVNULL)
+
+
+def check_card(target):
+    filesystems_check(target)
+    try:
+        mount_card(target, True)
+        receipt = json.loads((MOUNT / 'var/lib/gway-backup/receipt.json').read_text())
+        if receipt['status'] != 'copy-complete':
+            raise RuntimeError('No completed backup receipt')
+        for rel, expected in receipt['checksums'].items():
+            if digest(MOUNT / rel) != expected:
+                raise RuntimeError('Recorded file checksum mismatch: ' + rel)
+        for rel, expected in receipt.get('symlinks', {}).items():
+            if not (MOUNT / rel).is_symlink() or os.readlink(MOUNT / rel) != expected:
+                raise RuntimeError('Recorded symlink mismatch: ' + rel)
+        partuuid = output(['blkid', '-s', 'PARTUUID', '-o', 'value', target + '2'])
+        if 'root=PARTUUID=' + partuuid not in (MOUNT / 'boot/firmware/cmdline.txt').read_text():
+            raise RuntimeError('Boot root reference mismatch')
+        if 'PARTUUID=' + partuuid not in (MOUNT / 'etc/fstab').read_text():
+            raise RuntimeError('fstab root reference mismatch')
+        print('PASS: filesystems, recorded checksums, boot references, and completed-copy receipt', flush=True)
+        print('Backup date: ' + receipt['completed_at'], flush=True)
+        print('Physical card-swap boot test: still required (not established by --check)', flush=True)
+    finally:
+        unmount_card()
+
+
+def write_card(target):
+    started = datetime.datetime.now().astimezone().isoformat()
+    log = open(STATE / 'copy.log', 'w')
+    dump = STATE / 'postgres.sql'
+    dump.unlink(missing_ok=True)
+    if subprocess.run(['systemctl', 'is-active', '--quiet', 'postgresql@15-main.service']).returncode == 0:
+        print('Saving PostgreSQL logical dump (services remain running)...', flush=True)
+        with dump.open('wb') as stream:
+            run(['runuser', '-u', 'postgres', '--', 'pg_dumpall'], stdout=stream, stderr=log,
+                timeout=600)
+    # Revalidate immediately before the destructive operation.
+    if preflight() != target:
+        raise RuntimeError('Target changed')
+    disk_id = secrets.token_hex(4)
+    layout = f'label: dos\nlabel-id: 0x{disk_id}\nunit: sectors\n\nstart=16384, size=1048576, type=c\nstart=1064960, type=83\n'
+    print('Formatting the pinned recovery card...', flush=True)
+    run(['sfdisk', '--wipe', 'always', target], input=layout, text=True, stdout=log, stderr=log)
+    run(['udevadm', 'settle'])
+    for _ in range(20):
+        if Path(target + '1').exists() and Path(target + '2').exists():
+            break
+        time.sleep(0.5)
+    run(['mkfs.vfat', '-F', '32', '-n', 'GWAYBOOT', target + '1'], stdout=log, stderr=log)
+    run(['mkfs.ext4', '-F', '-L', 'GWAYROOT', '-m', '1', target + '2'], stdout=log, stderr=log)
+    try:
+        mount_card(target)
+        print('Copying root filesystem, including full /home/arthe/.codex ...', flush=True)
+        args = ['rsync', '-aHAXxS', '--numeric-ids', '--delete', '--stats']
+        for excluded in EXCLUDES:
+            args += ['--exclude=' + excluded]
+        result = subprocess.run(args + ['/', str(MOUNT) + '/'], stdout=log, stderr=log)
+        if result.returncode not in (0, 24):
+            raise RuntimeError(f'Root copy failed ({result.returncode}); see private copy.log')
+        if result.returncode == 24:
+            print('Note: some live files vanished during copy (rsync 24).', flush=True)
+        print('Copying boot partition...', flush=True)
+        run(['rsync', '-rt', '--delete', '/boot/firmware/', str(MOUNT / 'boot/firmware') + '/'],
+            stdout=log, stderr=log)
+        # Unique partition IDs avoid ambiguity while source and recovery media coexist.
+        for rel in ['etc/fstab', 'boot/firmware/cmdline.txt']:
+            path = MOUNT / rel
+            value = path.read_text()
+            for number in (1, 2):
+                old = output(['blkid', '-s', 'PARTUUID', '-o', 'value', SOURCE + 'p' + str(number)])
+                new = output(['blkid', '-s', 'PARTUUID', '-o', 'value', target + str(number)])
+                value = value.replace('PARTUUID=' + old, 'PARTUUID=' + new)
+            path.write_text(value)
+        # Excluded mount contents still need their empty mountpoint directories.
+        for rel in ['dev', 'proc', 'sys', 'run', 'tmp', 'mnt', 'media', 'var/lib/gway-backup']:
+            (MOUNT / rel).mkdir(parents=True, exist_ok=True)
+            if rel != 'var/lib/gway-backup':
+                source_stat = (Path('/') / rel).stat()
+                (MOUNT / rel).chmod(source_stat.st_mode & 0o7777)
+                os.chown(MOUNT / rel, source_stat.st_uid, source_stat.st_gid)
+        # A running server's PID file must not be treated as live on next boot.
+        for pidfile in (MOUNT / 'var/lib/postgresql').glob('*/main/postmaster.pid'):
+            pidfile.unlink()
+        backup_state = MOUNT / 'var/lib/gway-backup'
+        backup_state.chmod(0o700)
+        if dump.exists():
+            shutil.copy2(dump, backup_state / 'postgres.sql')
+        codex = MOUNT / 'home/arthe/.codex'
+        if not codex.is_dir() or not (codex / 'config.toml').is_file():
+            raise RuntimeError('Codex configuration missing from destination')
+        # Verify all copied regular Codex files, including private auth, without logging contents.
+        checksums = {}
+        symlinks = {}
+        for root in [MOUNT / rel for rel in VERIFY_ROOTS]:
+            if not root.exists():
+                continue
+            for path in root.rglob('*'):
+                if path.is_symlink():
+                    symlinks[str(path.relative_to(MOUNT))] = os.readlink(path)
+                elif path.is_file():
+                    checksums[str(path.relative_to(MOUNT))] = digest(path)
+        # Confirm essential static setup matches the source at completion.
+        for rel in ['home/arthe/.codex/config.toml', 'home/arthe/.codex/auth.json',
+                    'etc/wireguard/gway.conf', 'usr/local/bin/backup']:
+            source = Path('/') / rel
+            if source.is_file() and digest(source) != digest(MOUNT / rel):
+                raise RuntimeError('Essential source/destination mismatch: ' + rel)
+        checksums['etc/fstab'] = digest(MOUNT / 'etc/fstab')
+        if dump.exists():
+            checksums['var/lib/gway-backup/postgres.sql'] = digest(backup_state / 'postgres.sql')
+        receipt = dict(status='copy-complete', started_at=started,
+                       completed_at=datetime.datetime.now().astimezone().isoformat(),
+                       source=SOURCE, target_reader=READER, rsync_exit=result.returncode,
+                       database_consistency='live file copy plus PostgreSQL logical dump',
+                       physical_boot_test='required', checksums=checksums, symlinks=symlinks,
+                       verification_roots=VERIFY_ROOTS)
+        payload = json.dumps(receipt, indent=2) + '\n'
+        (backup_state / 'receipt.json').write_text(payload)
+        (STATE / 'receipt.json').write_text(payload)
+        print(f'Recorded {len(checksums)} boot/Codex/config/dump checksums.', flush=True)
+        run(['sync', '-f', MOUNT])
+    finally:
+        unmount_card()
+        log.close()
+    print('Copy finished; performing offline verification...', flush=True)
+    check_card(target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--write', action='store_true', help='erase pinned card and produce recovery copy')
+    group.add_argument('--check', action='store_true', help='verify existing card without writing it')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        os.execvp('sudo', ['sudo', '-n', sys.executable, os.path.realpath(__file__)] + sys.argv[1:])
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / 'lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        target = preflight()
+        if args.write:
+            write_card(target)
+        else:
+            check_card(target)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        print('FAIL: ' + str(exc), file=sys.stderr, flush=True)
+        sys.exit(1)
+
+=== snapshot-sqlite.py ===
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import tempfile
+from contextlib import closing
+
+os.umask(0o077)
+backup = runpy.run_path('/usr/local/bin/backup')
+state = backup['STATE']
+mount = backup['MOUNT']
+sources = [Path(path) for path in (
+    '/var/lib/ocpp-reports/warehouse.sqlite',
+    '/var/lib/ocpp-reports/local-dashboard-auth.sqlite',
+    '/var/lib/gway-desktop-artifacts/artifacts.sqlite',
+    '/var/lib/gway-exec/jobs.sqlite3',
+    '/var/lib/gway-mail/receipts.sqlite3',
+    '/var/lib/gway-remote-exec-arthe/jobs.sqlite3',
+    '/var/lib/arthexis-2/db.sqlite3',
+    '/opt/arthexis/app/db.sqlite3',
+)]
+for home in (
+    Path('/home/arthe/.codex'),
+    Path('/home/arthe/.local/share/gway-agent-ops/codex-home'),
+):
+    sources.extend(sorted(home.glob('*.sqlite')))
+
+with (state / 'lock').open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    target = backup['preflight']()
+    try:
+        backup['mount_card'](target)
+        destination = mount / 'var/lib/gway-backup' / 'sqlite-snapshots'
+        if destination.exists():
+            raise RuntimeError('SQLite snapshot directory already exists')
+        with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
+            snapshots = Path(staging) / destination.name
+            hashes = {}
+            for source in sources:
+                if not source.is_file():
+                    print(f'SQLite source absent at backup time: {source}', flush=True)
+                    continue
+                relative = source.relative_to('/')
+                copy = snapshots / relative
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=15)) as live:
+                    with closing(sqlite3.connect(copy)) as snapshot:
+                        live.backup(snapshot, pages=256)
+                        if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                            raise RuntimeError(f'SQLite integrity check failed for {source}')
+                        snapshot.execute('PRAGMA journal_mode=DELETE')
+                hashes[str(relative)] = backup['digest'](copy)
+            if not hashes:
+                raise RuntimeError('No SQLite snapshots were created')
+            (snapshots / 'sha256.json').write_text(json.dumps(hashes, indent=2) + '\n')
+            snapshots.rename(destination)
+        backup['run'](['sync', '-f', mount])
+    finally:
+        backup['unmount_card']()
+
+    backup['filesystems_check'](target)
+    try:
+        backup['mount_card'](target, True)
+        if json.loads((destination / 'sha256.json').read_text()) != hashes:
+            raise RuntimeError('SQLite snapshot manifest verification failed')
+        for relative, expected in hashes.items():
+            if backup['digest'](destination / relative) != expected:
+                raise RuntimeError(f'SQLite snapshot checksum failed for {relative}')
+        print(f'PASS: {len(hashes)} on-card SQLite snapshots verified', flush=True)
+    finally:
+        backup['unmount_card']()
+
+=== gway-001-recovery-backup.service ===
+[Unit]
+Description=Create and verify the gway-001 recovery microSD
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/backup --write
+TimeoutStartSec=infinity
+
+=== gway-001-recovery-backup.timer ===
+[Unit]
+Description=One-time gway-001 recovery microSD backup
+
+[Timer]
+OnCalendar=2026-12-16 02:00:00 America/Monterrey
+AccuracySec=1s
+Unit=gway-001-recovery-backup.service
+
+[Install]
+WantedBy=timers.target
+
+=== 05-inserted-card.conf ===
+[Service]
+ExecCondition=/usr/bin/test /dev/disk/by-partuuid/REDACTED-PARTUUID -ef /dev/disk/by-id/usb-FNK_TECH_USB_CARD_READER_REDACTED-SERIAL-0:0-part2
+
+=== 10-sqlite.conf ===
+[Service]
+ExecStartPost=/usr/bin/python3 /var/lib/gway-backup/snapshot-sqlite.py
+
