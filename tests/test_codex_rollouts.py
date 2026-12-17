@@ -125,6 +125,48 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def paginated(self):
+        self.lines[0]["payload"]["history_mode"] = "paginated"
+        for i, row in enumerate(self.lines):
+            row["ordinal"] = i
+        self.write_rollout(REL_A, self.lines)
+        parts = (self.stage/REL_A).read_bytes().splitlines(keepends=True)
+        history = self.root/"projection.sqlite"
+        with closing(sqlite3.connect(history)) as db, db:
+            db.execute("CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER)")
+            db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,rollout_byte_offset INTEGER,rollout_end_ordinal INTEGER,rollout_end_byte_offset INTEGER,status TEXT,error_json TEXT)")
+            db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (A, sum(map(len,parts)), 3))
+            db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, 1, len(parts[0]), 2, sum(map(len,parts)), "completed", None))
+        snap = self.root/"projection-snapshot.sqlite"
+        receipt = snapshot.snapshot(history,snap)
+        self.args["history_digest"] = receipt["sha256"]
+        restore.restore(snap,self.stage/"thread-history.sqlite",receipt["sha256"])
+
+    def test_paginated_exact_checkpoint_and_turn(self):
+        self.paginated()
+        result = self.check()
+        self.assertTrue(result["projection_checkpoint_verified"])
+        self.assertFalse(result["complete_history_projection_verified"])
+        self.assertFalse(result["resume_authorized"])
+
+    def test_paginated_projection_skew(self):
+        self.paginated()
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE thread_history_projection_state SET next_rollout_ordinal=2")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_paginated_turn_offset_skew(self):
+        self.paginated()
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE thread_turns SET rollout_byte_offset=0")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_wrong_digest(self):
         self.args["rollout_digests"][REL_A] = "0"*64
         with self.assertRaises(ValueError):

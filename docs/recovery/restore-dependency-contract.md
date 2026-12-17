@@ -167,3 +167,26 @@ failed/interrupted turns, current account authentication, actual cleanup,
 resume, release or dispatch authority. Historical workspace paths that changed
 are deferred rather than guessed. Independent owner boundary, real rollout
 inventory and remaining resource dependencies remain open.
+
+## Worktree and paginated dispatch recovery (bounded fixture)
+
+The existing two-pass worktree capture is now restorable in a private, new
+staging path for same-owner regular files and directories. The exact capture
+receipt and payload hashes are checked; modes, mtime, ownership and logical
+bytes are rechecked before publication. Symlinks, hardlinks, extended
+attributes, special modes and external Git metadata defer. Real disposable
+Git tests compare HEAD, staged index, dirty diff and untracked file bytes.
+No Git commands are executed by the restore library itself; restored Git
+configuration/hooks are not activated. This is not a live worktree restore.
+
+For non-forked plaintext paginated rollouts, use the upstream pinned
+[projection schema](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/state/thread_history_migrations/0001_thread_history.sql)
+and [materialization test](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/thread-store/src/local/thread_history_materialization_tests.rs).
+Require a separately restored digest-pinned SQLite history snapshot, complete
+contiguous rollout ordinals, exact projection EOF checkpoint, and matching
+completed dispatch turn with start/end byte positions and no error. This
+validates the selected dispatch and checkpoints, not every projected item,
+all historical turns, lineage, compression, or the native Codex runtime.
+The worktree and Codex checks remain separate fixture validations; linking a
+captured original workspace identity to a verified worktree generation and
+owner-held reservation remains a further P1/P2 gate. No resume authorization.
