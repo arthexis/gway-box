@@ -99,3 +99,14 @@ offset transition uses elapsed UTC seconds for the duration and retry checks.
 A next-day opening is likewise checked before it is returned. The reviewed
 Monterrey schedule remains unchanged. This is a conservative read-only policy
 check, not a timer, persisted attempt, or production admission authority.
+
+## Durable redacted deferral reasons
+
+New disposable reference journals use schema v2, adding an optional enumerated
+reason to deferred/skipped maintenance receipts. An identical request/outcome/
+reason is idempotent; changing any of them is rejected. History reports only
+allowlisted reason codes or null, never free-form diagnostics. Existing v1
+journals remain readable and retain legacy reasonless operations; no implicit
+migration or retrospective reason inference is permitted. This is the existing
+reference journal, not an additional owner reservation or live scheduler.
+No CLI write operation, timer or installed-state migration is introduced.

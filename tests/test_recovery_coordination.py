@@ -67,6 +67,44 @@ class JournalTests(unittest.TestCase):
             self.store.reserve("a", "maintenance")
         self.assertEqual(len(self.store.history()), 1)
 
+    def test_deferral_reason_durable_immutable_and_redacted(self):
+        token = self.store.reserve("owner-work", "work")
+        self.assertTrue(self.store.record_deferral("attempt", "deferred",
+                                                   reason="local-reservation-unavailable"))
+        reopened = journal.Journal(self.dir)
+        self.assertFalse(reopened.record_deferral("attempt", "deferred",
+                                                  reason="local-reservation-unavailable"))
+        for reason in (None, "owner-state-unknown", "secret arbitrary exception", ["unsafe"]):
+            with self.assertRaises(ValueError):
+                reopened.record_deferral("attempt", "deferred", reason=reason)
+        history = reopened.history()
+        self.assertEqual(history[0]["reason"], "local-reservation-unavailable")
+        self.assertIsNone(history[1]["reason"])
+        self.assertNotIn(token, json.dumps(history))
+        self.assertEqual(reopened.status()["active_count"], 1)
+        reopened.finish("owner-work", token, "failed")
+
+    def test_legacy_receipts_readable_without_migration(self):
+        # Construct the exact legacy schema in this disposable journal.
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE requests DROP COLUMN reason")
+            db.execute("UPDATE schema_version SET version=1")
+        self.assertTrue(self.store.record_deferral("legacy", "skipped"))
+        before = self.store.path.read_bytes()
+        reopened = journal.Journal(self.dir)
+        self.assertIsNone(reopened.history()[0]["reason"])
+        with self.assertRaisesRegex(ValueError, "no implicit migration"):
+            reopened.record_deferral("new", "deferred", reason="policy-disabled")
+        self.assertEqual(reopened.history()[0]["request_id"], "legacy")
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_corrupt_reason_not_exposed(self):
+        self.store.record_deferral("attempt", "deferred", reason="owner-state-unknown")
+        with self.store.transaction() as db:
+            db.execute("UPDATE requests SET reason='unsafe exception text'")
+        with self.assertRaises(ValueError):
+            self.store.history()
+
     def test_no_overwrite(self):
         self.store.record_deferral("a", "skipped")
         with self.assertRaises(FileExistsError):
