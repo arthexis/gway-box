@@ -242,7 +242,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/gway-remote
-          ref: a7f7a038314e78be6371b43290d66d2d6015cc16
+          ref: 652a482b84e59675c94eb0c17b67d2462db480e7
           path: acquisition/remote-boundary
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -259,7 +259,7 @@ jobs:
           persist-credentials: false
       - name: Acquire exact public owner dependencies
         run: |
-          test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = a7f7a038314e78be6371b43290d66d2d6015cc16
+          test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = 652a482b84e59675c94eb0c17b67d2462db480e7
           test "$(git -C acquisition/agent-boundary rev-parse HEAD)" = c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c
           test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 819a5313b146b935cc6a9c11d87eba399b730d0c
           mkdir -m 700 "$RUNNER_TEMP/box-boundary-wheels"
