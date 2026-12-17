@@ -2,6 +2,8 @@ from contextlib import closing
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -37,27 +39,28 @@ class RolloutTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.workspace = str(self.root / "workspace")
         self.stage = self.root / "stage"
         self.stage.mkdir(mode=0o700)
-        self.args = {"recorded_home": HOME, "recorded_workspace": WORK, "issue": ISSUE, "at": AT,
+        self.args = {"recorded_home": HOME, "recorded_workspace": self.workspace, "issue": ISSUE, "at": AT,
                      "account_digest": "a"*64, "policy_digest": "b"*64}
-        self.journal = {"schema": 1, "issue": ISSUE, "at": AT, "workspace": WORK, "codex_home": HOME,
+        self.journal = {"schema": 1, "issue": ISSUE, "at": AT, "workspace": self.workspace, "codex_home": HOME,
                         "account": "a"*64, "policy": "b"*64, "phase": "process_reaped",
                         "thread_id": A, "turn_id": TURN, "prior_thread_id": None,
                         "terminal_status": "completed", "error_code": None}
         self.journal_path = self.stage / "app-server" / (hashlib.sha256((ISSUE+"\n"+AT).encode()).hexdigest()+".json")
-        self.lines = [line("session_meta", {"id": A, "cwd": WORK}),
+        self.lines = [line("session_meta", {"id": A, "cwd": self.workspace}),
                       line("event_msg", {"type": "task_started", "turn_id": TURN}),
                       line("event_msg", {"type": "task_complete", "turn_id": TURN})]
         self.args["rollout_digests"] = {}
         self.write_rollout(REL_A, self.lines)
-        self.write_rollout(REL_B, [line("session_meta", {"id": B, "cwd": WORK})])
+        self.write_rollout(REL_B, [line("session_meta", {"id": B, "cwd": self.workspace})])
         self.write_journal()
         source = self.root / "source.sqlite"
         with closing(sqlite3.connect(source)) as db, db:
             db.execute("CREATE TABLE threads(id TEXT, attached_thread_parent_id TEXT, archived INTEGER, cwd TEXT, rollout_path TEXT)")
             db.executemany("INSERT INTO threads VALUES (?,?,?,?,?)",
-                           [(A, B, 0, WORK, HOME+"/"+REL_A), (B, None, 1, WORK, HOME+"/"+REL_B)])
+                           [(A, B, 0, self.workspace, HOME+"/"+REL_A), (B, None, 1, self.workspace, HOME+"/"+REL_B)])
         snap = self.root / "snapshot.sqlite"
         receipt = snapshot.snapshot(source, snap)
         self.args["index_digest"] = receipt["sha256"]
@@ -166,6 +169,53 @@ class RolloutTests(unittest.TestCase):
         self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_combined_actual_git_workspace_and_paginated_dispatch(self):
+        self.paginated()
+        workspace = Path(self.workspace)
+        workspace.mkdir(mode=0o700)
+        env = {"PATH":os.environ["PATH"],"HOME":str(self.root),"GIT_CONFIG_NOSYSTEM":"1",
+               "GIT_CONFIG_GLOBAL":"/dev/null","GIT_OPTIONAL_LOCKS":"0","LC_ALL":"C"}
+        def git(path,*args):
+            return subprocess.check_output(["git","-C",str(path),*args],env=env,timeout=10)
+        git(workspace,"init","-q")
+        git(workspace,"config","user.name","Fixture")
+        git(workspace,"config","user.email","fixture@example.invalid")
+        (workspace/"work.txt").write_text("committed")
+        git(workspace,"add","work.txt")
+        git(workspace,"commit","-qm","fixture")
+        (workspace/"work.txt").write_text("staged")
+        git(workspace,"add","work.txt")
+        (workspace/"work.txt").write_text("unfinished")
+        expected = git(workspace,"status","--porcelain=v1")
+        captured = self.root/"captured"
+        result = load("capture-stable-resource").capture(workspace,captured,kind="worktree")
+        target = self.root/"restored-workspace"
+        # A valid dispatch may not bind to a capture of another workspace.
+        wrong = dict(self.args)
+        wrong["recorded_workspace"] = "/fixture/other"
+        with self.assertRaises(ValueError):
+            verify.restore_bound_workspace(self.stage,captured/"capture",target,
+                                           result["receipt_sha256"],**wrong)
+        self.assertFalse(target.exists())
+        bound = verify.restore_bound_workspace(self.stage,captured/"capture",target,
+                                               result["receipt_sha256"],**self.args)
+        self.assertEqual(git(target,"status","--porcelain=v1"),expected)
+        self.assertEqual((target/"work.txt").read_text(),"unfinished")
+        self.assertTrue(bound["dispatch"]["projection_checkpoint_verified"])
+        self.assertFalse(bound["resume_authorized"])
+        self.assertFalse(bound["lease_reconciled"])
+        # A capture of another repository with valid bytes must also fail.
+        other = self.root/"other"
+        other.mkdir(mode=0o700)
+        git(other,"init","-q")
+        other_capture = self.root/"other-capture"
+        second = load("capture-stable-resource").capture(other,other_capture,kind="worktree")
+        rejected = self.root/"rejected"
+        with self.assertRaises(ValueError):
+            verify.restore_bound_workspace(self.stage,other_capture/"capture",rejected,
+                                           second["receipt_sha256"],**self.args)
+        self.assertFalse(rejected.exists())
 
     def test_wrong_digest(self):
         self.args["rollout_digests"][REL_A] = "0"*64

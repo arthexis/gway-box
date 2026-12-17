@@ -187,6 +187,11 @@ contiguous rollout ordinals, exact projection EOF checkpoint, and matching
 completed dispatch turn with start/end byte positions and no error. This
 validates the selected dispatch and checkpoints, not every projected item,
 all historical turns, lineage, compression, or the native Codex runtime.
-The worktree and Codex checks remain separate fixture validations; linking a
-captured original workspace identity to a verified worktree generation and
-owner-held reservation remains a further P1/P2 gate. No resume authorization.
+New private capture receipts retain the canonical original source path. The
+composition verifies the restored Codex dispatch first, then requires that
+exact workspace identity in the independently digest-pinned worktree receipt.
+A combined disposable test restores a real dirty/staged Git workspace linked
+to a paginated dispatch, and rejects another valid worktree capture. Older
+receipts without source_path cannot be used for this binding. This is local
+fixture composition; an owner-held reservation and generation admission
+remain further P1/P2 gates. No resume authorization.

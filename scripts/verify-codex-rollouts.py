@@ -199,3 +199,19 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             "complete_history_projection_verified": False, "resume_authorized": False,
             "lease_reconciled": False, "original_process_cleanup_verified": False,
             "production_last_good": False, "backup_admitted": False}
+
+
+def restore_bound_workspace(root, capture_root, destination, capture_digest, **bindings):
+    """Compose existing verification and capture restoration; not admission.
+
+    The caller supplies externally pinned inputs and a canonical original
+    workspace binding. No original path is opened or modified.
+    """
+    checked = verify(root, **bindings)
+    worktree = load("restore-worktree").restore(
+        capture_root, destination, capture_digest,
+        expected_workspace=bindings["recorded_workspace"])
+    return {"status": "staged-dispatch-and-workspace-restored",
+            "dispatch": checked, "worktree": worktree,
+            "resume_authorized": False, "lease_reconciled": False,
+            "production_last_good": False, "backup_admitted": False}

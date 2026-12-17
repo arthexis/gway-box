@@ -21,7 +21,7 @@ def load(name):
 capture = load("capture-stable-resource")
 bundle = load("verify-offline-bundle")
 
-def restore(source, destination, expected_digest):
+def restore(source, destination, expected_digest, *, expected_workspace=None):
     source, destination = Path(source), Path(destination)
     if (not source.is_absolute() or source.resolve(strict=True) != source
             or not destination.is_absolute() or destination.parent.resolve(strict=True) != destination.parent
@@ -41,6 +41,8 @@ def restore(source, destination, expected_digest):
             or record.get("scope") != "private-resource-staging"
             or record.get("resource_stability_verified") is not True):
         raise ValueError("verified worktree capture required")
+    if expected_workspace is not None and record.get("source_path") != expected_workspace:
+        raise ValueError("captured workspace identity mismatch")
     rows = record["entries"]
     if type(rows) is not list or not 0 < len(rows) <= capture.MAX_ENTRIES:
         raise ValueError("entry bound exceeded")
