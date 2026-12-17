@@ -1,10 +1,11 @@
-"""Bounded legacy plain-JSONL Codex restore binding; never resume a session.
+"""Bounded Codex rollout restore binding; never resume a session.
 
 Inputs are explicitly selected, private staged copies and independently pinned
 digests. No live path access, auth lookup, subprocess, or lease mutation.
 """
 from contextlib import closing
 import hashlib
+import ctypes
 import importlib.util
 import json
 import os
@@ -51,6 +52,29 @@ def read(root, relative, digest, limit):
     return raw
 
 
+def decompress_zstd(raw, limit=MAX_ROLLOUT):
+    """Bounded single-frame native zstd; no external commands or file writes."""
+    if not 0 < limit <= MAX_ROLLOUT or not raw.startswith(b"\x28\xb5\x2f\xfd"):
+        raise ValueError("unsupported zstd frame")
+    lib = ctypes.CDLL("libzstd.so.1")
+    size_t = ctypes.c_size_t
+    for name, args, result in (
+            ("ZSTD_findFrameCompressedSize", [ctypes.c_void_p, size_t], size_t),
+            ("ZSTD_isError", [size_t], ctypes.c_uint),
+            ("ZSTD_decompress", [ctypes.c_void_p, size_t, ctypes.c_void_p, size_t], size_t)):
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, result
+    source = ctypes.create_string_buffer(raw)
+    size = lib.ZSTD_findFrameCompressedSize(source, len(raw))
+    if lib.ZSTD_isError(size) or size != len(raw):
+        raise ValueError("invalid or concatenated zstd frame")
+    output = ctypes.create_string_buffer(limit)
+    size = lib.ZSTD_decompress(output, limit, source, len(raw))
+    if lib.ZSTD_isError(size) or not 0 < size <= limit:
+        raise ValueError("zstd decode failed or output bound exceeded")
+    return output.raw[:size]
+
+
 def document(raw):
     try:
         return json.loads(raw, object_pairs_hook=bundle.unique_object)
@@ -60,7 +84,7 @@ def document(raw):
 
 def verify(root, *, index_digest, recorded_home, recorded_workspace,
            issue, at, account_digest, policy_digest, journal_digest, rollout_digests,
-           history_digest=None):
+           history_digest=None, verify_item_inventory=False):
     root = Path(root)
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError("canonical private stage required")
@@ -98,6 +122,11 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     seen = set()
     bound = False
     projected = {}
+    lineage = {}
+    expected_items = []
+    expected_turns = []
+    compressed_count = 0
+    total_decoded = 0
     for identity, cwd, rollout, archived in rows:
         original = absolute(rollout)
         absolute(cwd)
@@ -105,13 +134,22 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             relative = original.relative_to(home).as_posix()
         except ValueError:
             raise ValueError("rollout outside recorded home") from None
+        # Owner index may retain the plain filename after compression.
+        if relative.endswith(".jsonl") and relative not in rollout_digests:
+            relative += ".zst"
         parts = PurePosixPath(relative).parts
         if (len(parts) < 2 or parts[0] != ("archived_sessions" if archived else "sessions")
-                or not parts[-1].startswith("rollout-") or not parts[-1].endswith(".jsonl")
+                or not parts[-1].startswith("rollout-") or not parts[-1].endswith((".jsonl", ".jsonl.zst"))
                 or relative in seen or relative not in rollout_digests):
             raise ValueError("unsupported or ambiguous rollout path")
         seen.add(relative)
         raw = read(root, relative, rollout_digests[relative], MAX_ROLLOUT)
+        if relative.endswith(".zst"):
+            raw = decompress_zstd(raw)
+            compressed_count += 1
+        total_decoded += len(raw)
+        if total_decoded > 128 * 1024 * 1024:
+            raise ValueError("aggregate decoded rollout bound exceeded")
         if not raw.endswith(b"\n"):
             raise ValueError("incomplete rollout tail")
         lines = raw.splitlines()
@@ -121,6 +159,9 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
         positions = []
         byte_offset = 0
         mode = None
+        base = None
+        first_ordinal = 0
+        local_turns = {}
         for ordinal, line in enumerate(raw.splitlines(keepends=True)):
             positions.append((byte_offset, byte_offset + len(line)))
             byte_offset += len(line)
@@ -133,14 +174,51 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             if ordinal == 0:
                 if (row["type"] != "session_meta" or payload.get("id") != identity
                         or payload.get("cwd") != cwd or payload.get("history_mode", "legacy") not in ("legacy", "paginated")
-                        or payload.get("forked_from_id") is not None
-                        or payload.get("history_base") is not None):
+                        or payload.get("subagent_history_start_ordinal") is not None):
                     raise ValueError("rollout metadata mismatch or unsupported history mode")
                 mode = payload.get("history_mode", "legacy")
-            if mode == "paginated" and (type(row.get("ordinal")) is not int or row["ordinal"] != ordinal):
+                base = payload.get("history_base")
+                if base is not None:
+                    if (mode != "paginated" or type(base) is not dict
+                            or set(base) != {"thread_id","end_ordinal_exclusive","end_byte_offset"}
+                            or type(base["thread_id"]) is not str or not index.THREAD.fullmatch(base["thread_id"])
+                            or type(base["end_ordinal_exclusive"]) is not int or base["end_ordinal_exclusive"] < 1
+                            or type(base["end_byte_offset"]) is not int or base["end_byte_offset"] < 1
+                            or payload.get("forked_from_id") not in (None, base["thread_id"])):
+                        raise ValueError("unsupported history base")
+                    first_ordinal = base["end_ordinal_exclusive"]
+                elif payload.get("forked_from_id") is not None:
+                    raise ValueError("rollout metadata mismatch or unsupported history mode")
+            if mode == "paginated" and (type(row.get("ordinal")) is not int or row["ordinal"] != first_ordinal + ordinal):
                 raise ValueError("noncontiguous paginated rollout ordinal")
             if ordinal != 0 and row["type"] == "session_meta":
                 raise ValueError("duplicate session metadata")
+            if verify_item_inventory and mode == "paginated" and ordinal:
+                # Narrow complete local inventory: simple completed turns and
+                # completed user/agent items. Other projection semantics defer.
+                if row["type"] != "event_msg":
+                    raise ValueError("unsupported projected item envelope")
+                kind, tid = payload.get("type"), payload.get("turn_id")
+                if type(tid) is not str or not tid:
+                    raise ValueError("missing projected turn")
+                if kind in ("task_started", "turn_started"):
+                    if tid in local_turns:
+                        raise ValueError("duplicate turn start")
+                    local_turns[tid] = [first_ordinal + ordinal, positions[-1][0], None, None]
+                elif kind in ("task_complete", "turn_complete"):
+                    if tid not in local_turns or local_turns[tid][2] is not None or payload.get("error") is not None:
+                        raise ValueError("unsupported terminal projection")
+                    local_turns[tid][2:] = [first_ordinal + ordinal, positions[-1][1]]
+                elif kind == "item_completed":
+                    item = payload.get("item")
+                    if (tid not in local_turns or local_turns[tid][2] is not None
+                            or payload.get("thread_id") != identity or type(item) is not dict
+                            or item.get("type") not in ("userMessage","agentMessage")
+                            or type(item.get("id")) is not str or not item["id"]):
+                        raise ValueError("unsupported completed item")
+                    expected_items.append((identity, tid, item["id"], first_ordinal + ordinal, item["type"]))
+                else:
+                    raise ValueError("unsupported projection event")
             if identity == thread and row["type"] == "event_msg" and payload.get("turn_id") == turn:
                 kind = payload.get("type")
                 if kind in ("task_started", "turn_started"):
@@ -152,18 +230,38 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                 elif kind == "turn_aborted":
                     raise ValueError("terminal abort conflict")
         if mode == "paginated":
-            projected[identity] = (len(raw), len(lines))
+            projected[identity] = (len(raw), first_ordinal + len(lines))
+            lineage[identity] = (base, first_ordinal, [end for _, end in positions])
+            if verify_item_inventory:
+                for tid, offsets in local_turns.items():
+                    if offsets[2] is None:
+                        raise ValueError("uncompleted projected turn")
+                    expected_turns.append((identity, tid, *offsets, "completed", None))
         if identity == thread:
             if cwd != str(workspace) or len(starts) != 1 or len(completes) != 1 or starts[0] >= completes[0]:
                 raise ValueError("exact completed turn/workspace not proven")
             bound = True
             if mode == "paginated":
-                target_positions = (starts[0], positions[starts[0]][0], completes[0], positions[completes[0]][1])
+                target_positions = (first_ordinal + starts[0], positions[starts[0]][0], first_ordinal + completes[0], positions[completes[0]][1])
             else:
                 target_positions = None
     if not bound or seen != set(rollout_digests):
         raise ValueError("unresolved rollout or dispatch binding")
-    # A fully materialized, non-forked projection must agree with the
+    # Validate each exact ancestor bookmark against the ancestor's own
+    # logical uncompressed byte boundary; no inferred ancestry or replay.
+    for identity, (base, _, _) in lineage.items():
+        visited = {identity}
+        while base is not None:
+            parent = base["thread_id"]
+            if parent in visited or parent not in lineage:
+                raise ValueError("missing or cyclic rollout lineage")
+            visited.add(parent)
+            ancestor, start, ends = lineage[parent]
+            offset = base["end_ordinal_exclusive"] - start - 1
+            if not 0 <= offset < len(ends) or ends[offset] != base["end_byte_offset"]:
+                raise ValueError("ancestor bookmark mismatch")
+            base = ancestor
+    # A fully materialized projection must agree with the
     # actual JSONL byte offsets, ordinal, and exact completed dispatch turn.
     # Explicit staged filename is a mapping, not discovery of Codex storage.
     if projected:
@@ -185,6 +283,17 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                                "WHERE thread_id=? AND turn_id=?", (thread, turn)).fetchall()
             if turns != [(*target_positions, "completed", None)]:
                 raise ValueError("projection turn mismatch")
+            if verify_item_inventory:
+                actual_turns = db.execute("SELECT thread_id,turn_id,rollout_ordinal,rollout_byte_offset,"
+                    "rollout_end_ordinal,rollout_end_byte_offset,status,error_json FROM thread_turns LIMIT ?",
+                    (MAX_ROWS+1,)).fetchall()
+                actual_items = db.execute("SELECT thread_id,turn_id,item_id,rollout_ordinal,item_type FROM thread_items LIMIT ?",
+                    (MAX_ROWS+1,)).fetchall()
+                if (len(expected_turns) > MAX_ROWS or len(expected_items) > MAX_ROWS
+                        or sorted(actual_turns) != sorted(expected_turns)
+                        or sorted(actual_items) != sorted(expected_items)
+                        or len(set(expected_items)) != len(expected_items)):
+                    raise ValueError("projected inventory mismatch")
         read(root, history.name, history_digest, 32 * 1024 * 1024)
     elif history_digest is not None:
         raise ValueError("unexpected history snapshot")
@@ -196,7 +305,10 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     return {"status": "staged-paginated-dispatch-binding-verified" if projected else "staged-legacy-rollout-binding-verified", "thread_count": len(rows),
             "matched_completed_turn": True, "session_rollouts_verified": True,
             "account_digest_matched": True, "projection_checkpoint_verified": bool(projected),
-            "complete_history_projection_verified": False, "resume_authorized": False,
+            "complete_history_projection_verified": False,
+            "local_item_turn_inventory_verified": bool(projected and verify_item_inventory),
+            "lineage_bookmarks_verified": len([1 for base,_,_ in lineage.values() if base is not None]),
+            "compressed_rollouts_verified": compressed_count, "resume_authorized": False,
             "lease_reconciled": False, "original_process_cleanup_verified": False,
             "production_last_good": False, "backup_admitted": False}
 
