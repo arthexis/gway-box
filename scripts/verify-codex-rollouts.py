@@ -93,6 +93,13 @@ def text_projection(item):
     kind = item["type"]
     if kind in ("CommandExecution","McpToolCall"):
         return tool_projection(item)
+    if kind == "Reasoning":
+        summary,content=item.get("summary_text"),item.get("raw_content",[])
+        if (set(item)-{"type","id","summary_text","raw_content"}
+                or any(type(v) is not list or any(type(s) is not str for s in v)
+                       for v in (summary,content))):
+            raise ValueError("unsupported reasoning projection")
+        return {"type":"reasoning","id":item["id"],"summary":summary,"content":content}
     if kind == "Plan":
         if set(item)!={"type","id","text"} or type(item["text"]) is not str:
             raise ValueError("unsupported plan")
@@ -177,14 +184,14 @@ def tool_projection(item):
     result,error=item.get("result"),item.get("error")
     if result is not None:
         if (type(result) is not dict or set(result)-{"content","structuredContent","_meta","isError"}
-                or result.get("structuredContent") is not None or result.get("_meta") is not None
+                or result.get("_meta") is not None
                 or result.get("isError") not in (None,True,False)
                 or type(result.get("content")) is not list
                 or any(type(p) is not dict or set(p)!={"type","text"} or p["type"]!="text"
                        or type(p["text"]) is not str for p in result["content"])
                 or len(json.dumps(result,ensure_ascii=False,separators=(",",":")).encode())>65536):
             raise ValueError("unsupported MCP result")
-        result={"content":result["content"],"structuredContent":None,"_meta":None}
+        result={"content":result["content"],"structuredContent":result.get("structuredContent"),"_meta":None}
     if error is not None and (type(error) is not dict or set(error)!={"message"}
                               or type(error["message"]) is not str or len(error["message"].encode())>65536):
         raise ValueError("unsupported MCP error")
@@ -358,7 +365,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                     item = payload.get("item")
                     if (tid not in local_turns or local_turns[tid][2] is not None
                             or payload.get("thread_id") != identity or type(item) is not dict
-                            or item.get("type") not in ("UserMessage","AgentMessage","FunctionCallOutput","McpToolCall","CommandExecution","Plan")
+                            or item.get("type") not in ("UserMessage","AgentMessage","FunctionCallOutput","McpToolCall","CommandExecution","Plan","Reasoning")
                             or type(item.get("id")) is not str or not item["id"]):
                         raise ValueError("unsupported completed item")
                     projection = text_projection(item)

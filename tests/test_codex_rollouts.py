@@ -337,6 +337,13 @@ class RolloutTests(unittest.TestCase):
             self.assertTrue(mcp["result"]["content"][0]["text"].endswith("tail"))
         self.assertTrue((self.stage/"thread-history.sqlite").exists())
 
+    def test_reasoning_and_structured_mcp(self):
+        self.assertEqual(verify.text_projection({"type":"Reasoning","id":"r","summary_text":["summary"],"raw_content":["synthetic"]}),
+                         {"type":"reasoning","id":"r","summary":["summary"],"content":["synthetic"]})
+        item={"type":"McpToolCall","id":"m","server":"fixture","tool":"read","arguments":{},"status":"completed",
+              "result":{"content":[],"structuredContent":{"fixture":True}}}
+        self.assertEqual(verify.tool_projection(item)["result"]["structuredContent"],{"fixture":True})
+
     def test_persisted_tool_bounds_and_plan(self):
         item={"type":"McpToolCall","id":"fixture","server":"fixture","tool":"read","arguments":{},"status":"completed",
               "result":{"content":[{"type":"text","text":"x"*65536}]}}

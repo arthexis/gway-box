@@ -274,3 +274,14 @@ items have direct text mapping. Complex command redaction and structured MCP
 remain deferred. The SQL migrations originate from openai/codex (Apache-2.0),
 see the upstream source and license at the pinned revision. No production
 history or original bytes modified.
+
+## Native library acceptance
+
+The separate CI job acquires pinned Codex source and its locked dependencies
+before network isolation. A synthetic Box reconstruction is imported into a
+fresh database created by the native codex_state opener; SQLx alone writes
+its ten migration receipts. Reopen through the same native library and compare
+persisted item payloads using native serde and CoreTurnItem conversion. Native
+acceptance concerns only the supported fixture subset, not a live session or
+complete history. Structured MCP content without app context/metadata and
+Reasoning records have direct bounded projection. No Codex agent or tool is run.

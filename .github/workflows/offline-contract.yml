@@ -272,3 +272,33 @@ jobs:
           (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum --strict -c SHA256SUMS)
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -m pip install --no-index --find-links "$RUNNER_TEMP/box-boundary-wheels" ocpp-csms
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PYTHONPATH=$PWD/acquisition/remote-boundary:$PWD/acquisition/agent-boundary:$PWD/acquisition/csms-boundary/src" "$PYTHON" -B tests/integration/owner_boundary.py
+
+  codex-native-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: openai/codex
+          ref: 58a34cdec07973026e933ce8ee6d436df11d22b9
+          path: acquisition/codex-native
+          persist-credentials: false
+      - name: Acquire exact upstream toolchain and locked dependencies
+        working-directory: acquisition/codex-native/codex-rs
+        run: |
+          test "$(git rev-parse HEAD)" = 58a34cdec07973026e933ce8ee6d436df11d22b9
+          rustup show
+          cargo fetch --locked
+          mkdir -p thread-store/tests
+          cp "$GITHUB_WORKSPACE/tests/integration/box_native_history.rs" thread-store/tests/box_native_history.rs
+      - name: Generate private synthetic recovery subset
+        run: python3 -B tests/integration/native_codex_fixture.py "$RUNNER_TEMP/box-native-fixture"
+      - name: Native migration and projection acceptance without network
+        working-directory: acquisition/codex-native/codex-rs
+        run: |
+          export BOX_NATIVE_FIXTURE="$RUNNER_TEMP/box-native-fixture"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline -p codex-thread-store --test box_native_history -- --nocapture
+          (cd "$BOX_NATIVE_FIXTURE" && sha256sum -c subset.sha256)
