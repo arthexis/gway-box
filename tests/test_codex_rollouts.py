@@ -132,7 +132,7 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
-    def paginated(self, items=False, lineage=False, updates=False):
+    def paginated(self, items=False, lineage=False, updates=False, tools=False):
         self.lines[0]["payload"]["history_mode"] = "paginated"
         start = 0
         if lineage:
@@ -165,6 +165,14 @@ class RolloutTests(unittest.TestCase):
             self.lines.insert(5,line("event_msg",{"type":"item_completed","thread_id":A,"turn_id":TURN,
                 "started_at_ms":999,"completed_at_ms":888,
                 "item":{"type":"FunctionCallOutput","id":"tool-item","name":"fixture_tool","namespace":"fixture","output":"corrected result"}}))
+        if tools:
+            self.lines.insert(-1,line("event_msg",{"type":"item_completed","thread_id":A,"turn_id":TURN,
+                "item":{"type":"CommandExecution","id":"command-item","command":["true"],"cwd":"file://"+self.workspace,
+                        "parsed_cmd":[{"type":"unknown","cmd":"true"}],"source":"agent","status":"completed",
+                        "aggregated_output":"","exit_code":0,"duration":{"secs":0,"nanos":12000000}}}))
+            self.lines.insert(-1,line("event_msg",{"type":"item_completed","thread_id":A,"turn_id":TURN,
+                "item":{"type":"McpToolCall","id":"mcp-item","server":"fixture","tool":"fixture_read",
+                        "arguments":{"key":"value"},"status":"completed","result":{"content":[{"type":"text","text":"result"}],"isError":False}}}))
         for i, row in enumerate(self.lines, start):
             row["ordinal"] = i
         self.write_rollout(REL_A, self.lines)
@@ -189,6 +197,20 @@ class RolloutTests(unittest.TestCase):
             if updates:
                 db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.text','corrected response'),updated_at_ordinal=?,started_at_ms=123,completed_at_ms=456 WHERE item_id='fixture-item'",(start+3,))
                 db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?,?,?,?,?)",(A,TURN,"tool-item",start+4,"functionCallOutput",json.dumps({"type":"functionCallOutput","id":"tool-item","name":"fixture_tool","namespace":"fixture","output":"corrected result"}),start+5,200,200,300))
+            if tools:
+                for ordinal,row in enumerate(self.lines,start):
+                    item=row["payload"].get("item",{})
+                    if item.get("id")=="command-item":
+                        projected={"type":"commandExecution","id":"command-item","pluginId":None,"scriptPath":None,
+                            "command":"true","cwd":self.workspace,"processId":None,"source":"agent","status":"completed",
+                            "commandActions":[{"type":"unknown","command":"true"}],"aggregatedOutput":None,"exitCode":0,"durationMs":12}
+                    elif item.get("id")=="mcp-item":
+                        projected={"type":"mcpToolCall","id":"mcp-item","server":"fixture","tool":"fixture_read",
+                            "environmentId":None,"status":"completed","arguments":{"key":"value"},"appContext":None,
+                            "mcpAppUi":None,"pluginId":None,"readOnlyHint":None,"result":{"content":[{"type":"text","text":"result"}],"structuredContent":None,"_meta":None},"error":None,"durationMs":None}
+                    else:
+                        continue
+                    db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?,?,?,?,?)",(A,TURN,item["id"],ordinal,projected["type"],json.dumps(projected),ordinal,1767225600000,None,None))
         snap = self.root/"projection-snapshot.sqlite"
         receipt = snapshot.snapshot(history,snap)
         self.args["history_digest"] = receipt["sha256"]
@@ -261,6 +283,39 @@ class RolloutTests(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.content[0].text','different') WHERE item_id='parent-item'")
         self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError,"projected text payload mismatch"):
+            self.check()
+
+    def test_tool_projection_and_independent_subset_reconstruction(self):
+        self.paginated(items=True,lineage=True,updates=True,tools=True)
+        self.compress(REL_A)
+        original=self.check()
+        self.assertEqual(original["local_mcp_items"],1)
+        self.assertEqual(original["local_command_items"],1)
+        source=self.stage/"thread-history.sqlite"
+        before=source.read_bytes()
+        target=self.root/"rebuilt.sqlite"
+        args=dict(self.args)
+        del args["history_digest"]
+        result=verify.verify(self.stage,rebuild_destination=target,**args)
+        self.assertFalse(result["projection_checkpoint_verified"])
+        self.assertFalse(result["resume_authorized"])
+        self.assertEqual(result["reconstructed_subset_sha256"],hashlib.sha256(target.read_bytes()).hexdigest())
+        self.assertEqual(source.read_bytes(),before)
+        with self.assertRaises(ValueError):
+            verify.verify(self.stage,rebuild_destination=target,**args)
+        with closing(sqlite3.connect(target)) as db:
+            self.assertEqual(db.execute("SELECT scope FROM box_projection_scope").fetchone(),("disposable-subset-not-native",))
+        write(source,target.read_bytes())
+        self.args["history_digest"]=result["reconstructed_subset_sha256"]
+        self.assertEqual(self.check()["local_command_items"],1)
+
+    def test_tool_projection_tampered_result(self):
+        self.paginated(items=True,tools=True)
+        path=self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db,db:
+            db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.exitCode',1) WHERE item_id='command-item'")
+        self.args["history_digest"]=hashlib.sha256(path.read_bytes()).hexdigest()
         with self.assertRaisesRegex(ValueError,"projected text payload mismatch"):
             self.check()
 

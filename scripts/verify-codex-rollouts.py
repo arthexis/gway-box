@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import stat
+import tempfile
 
 def load(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
@@ -86,6 +87,8 @@ def document(raw):
 def text_projection(item):
     """Pinned core TurnItem to v2 payload, simple text-only subset."""
     kind = item["type"]
+    if kind in ("CommandExecution","McpToolCall"):
+        return tool_projection(item)
     if kind == "FunctionCallOutput":
         output = item.get("output")
         if (set(item)-{"type","id","name","namespace","output"}
@@ -120,6 +123,69 @@ def text_projection(item):
     raise ValueError("unsupported item projection")
 
 
+def duration_ms(value):
+    if value is None:
+        return None
+    if (type(value) is not dict or set(value)!={"secs","nanos"}
+            or type(value["secs"]) is not int or not 0<=value["secs"]<=2**53
+            or type(value["nanos"]) is not int or not 0<=value["nanos"]<1000000000):
+        raise ValueError("unsupported duration")
+    return value["secs"]*1000+value["nanos"]//1000000
+
+
+def tool_projection(item):
+    """Narrow pinned upstream mapping; no command execution or redaction guess."""
+    kind=item["type"]
+    if kind=="CommandExecution":
+        optional={"plugin_id","script_path","process_id","interaction_input","aggregated_output","exit_code","duration"}
+        if (set(item)-({"type","id","command","cwd","parsed_cmd","source","status"}|optional)
+                or any(item.get(k) is not None for k in ("plugin_id","script_path","process_id","interaction_input"))
+                or item.get("command") not in (["true"],["false"])
+                or item.get("parsed_cmd") != [{"type":"unknown","cmd":item["command"][0]}]
+                or item.get("source")!="agent" or item.get("status") not in ("completed","failed","declined")):
+            raise ValueError("unsupported command presentation")
+        cwd=item.get("cwd")
+        if type(cwd) is not str or not re.fullmatch(r"file:///[A-Za-z0-9_./-]+",cwd):
+            raise ValueError("unsupported command cwd")
+        absolute(cwd[7:])
+        output=item.get("aggregated_output")
+        exit_code=item.get("exit_code")
+        if (output is not None and (type(output) is not str or len(output.encode("utf-8"))>1024)
+                or exit_code is not None and (type(exit_code) is not int or not -2**31<=exit_code<2**31)):
+            raise ValueError("unsupported command output")
+        return {"type":"commandExecution","id":item["id"],"pluginId":None,"scriptPath":None,
+                "command":item["command"][0],"cwd":cwd[7:],"processId":None,"source":"agent",
+                "status":item["status"],"commandActions":[{"type":"unknown","command":item["command"][0]}],
+                "aggregatedOutput":output or None,"exitCode":exit_code,"durationMs":duration_ms(item.get("duration"))}
+    optional={"environment_id","connector_id","mcp_app_resource_uri","mcp_app_ui","link_id","app_name",
+              "action_name","plugin_id","read_only_hint","result","error","duration"}
+    if (set(item)-({"type","id","server","tool","arguments","status"}|optional)
+            or any(item.get(k) is not None for k in optional-{"result","error","duration"})
+            or any(type(item.get(k)) is not str or not item[k] for k in ("server","tool"))
+            or type(item.get("arguments")) is not dict
+            or len(json.dumps(item["arguments"]).encode())>1024
+            or item.get("status") not in ("completed","failed")):
+        raise ValueError("unsupported MCP presentation")
+    result,error=item.get("result"),item.get("error")
+    if result is not None:
+        if (type(result) is not dict or set(result)-{"content","structuredContent","_meta","isError"}
+                or result.get("structuredContent") is not None or result.get("_meta") is not None
+                or result.get("isError") not in (None,True,False)
+                or type(result.get("content")) is not list
+                or any(type(p) is not dict or set(p)!={"type","text"} or p["type"]!="text"
+                       or type(p["text"]) is not str for p in result["content"])
+                or len(json.dumps(result).encode())>1024):
+            raise ValueError("unsupported MCP result")
+        result={"content":result["content"],"structuredContent":None,"_meta":None}
+    if error is not None and (type(error) is not dict or set(error)!={"message"}
+                              or type(error["message"]) is not str or len(error["message"].encode())>1024):
+        raise ValueError("unsupported MCP error")
+    return {"type":"mcpToolCall","id":item["id"],"server":item["server"],"tool":item["tool"],
+            "environmentId":None,"status":item["status"],"arguments":item["arguments"],
+            "appContext":None,"mcpAppUi":None,"pluginId":None,"readOnlyHint":None,
+            "result":result,"error":error,"durationMs":duration_ms(item.get("duration"))}
+
+
 def item_lifecycle(row, payload):
     started, completed = payload.get("started_at_ms"), payload.get("completed_at_ms")
     if any(value is not None and (type(value) is not int or not 0 <= value <= 2**63-1)
@@ -139,7 +205,7 @@ def item_lifecycle(row, payload):
 
 def verify(root, *, index_digest, recorded_home, recorded_workspace,
            issue, at, account_digest, policy_digest, journal_digest, rollout_digests,
-           history_digest=None, verify_item_inventory=False):
+           history_digest=None, verify_item_inventory=False, rebuild_destination=None):
     root = Path(root)
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError("canonical private stage required")
@@ -183,6 +249,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     item_versions = {}
     repeated_items = 0
     tool_items = 0
+    mcp_items = command_items = 0
     expected_turns = []
     compressed_count = 0
     total_decoded = 0
@@ -274,7 +341,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                     item = payload.get("item")
                     if (tid not in local_turns or local_turns[tid][2] is not None
                             or payload.get("thread_id") != identity or type(item) is not dict
-                            or item.get("type") not in ("UserMessage","AgentMessage","FunctionCallOutput")
+                            or item.get("type") not in ("UserMessage","AgentMessage","FunctionCallOutput","McpToolCall","CommandExecution")
                             or type(item.get("id")) is not str or not item["id"]):
                         raise ValueError("unsupported completed item")
                     projection = text_projection(item)
@@ -293,6 +360,10 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                         item_versions[key] = (sequence,sequence,created,started,completed)
                         if projection["type"] == "functionCallOutput":
                             tool_items += 1
+                        elif projection["type"] == "mcpToolCall":
+                            mcp_items += 1
+                        elif projection["type"] == "commandExecution":
+                            command_items += 1
                     expected_payloads[key] = projection
                 else:
                     raise ValueError("unsupported projection event")
@@ -369,7 +440,10 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     # A fully materialized projection must agree with the
     # actual JSONL byte offsets, ordinal, and exact completed dispatch turn.
     # Explicit staged filename is a mapping, not discovery of Codex storage.
-    if projected:
+    if rebuild_destination is not None:
+        if not projected or not verify_item_inventory or target_positions is None or history_digest is not None:
+            raise ValueError("strict rollout-only reconstruction required")
+    elif projected:
         if history_digest is None or target_positions is None:
             raise ValueError("paginated dispatch projection required")
         history = root / "thread-history.sqlite"
@@ -421,12 +495,18 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     read(root, "app-server/" + journal_key + ".json", journal_digest, 1024 * 1024)
     for path, digest in rollout_digests.items():
         read(root, path, digest, MAX_ROLLOUT)
+    rebuilt = None
+    if rebuild_destination is not None:
+        rebuilt = publish_projection(root, rebuild_destination, projected, expected_turns,
+                                     expected_items, expected_payloads, item_versions)
     return {"status": "staged-paginated-dispatch-binding-verified" if projected else "staged-legacy-rollout-binding-verified", "thread_count": len(rows),
             "matched_completed_turn": True, "session_rollouts_verified": True,
-            "account_digest_matched": True, "projection_checkpoint_verified": bool(projected),
+            "account_digest_matched": True, "projection_checkpoint_verified": bool(projected and rebuilt is None),
+            "reconstructed_subset_sha256": rebuilt,
+            "local_mcp_items": mcp_items, "local_command_items": command_items,
             "complete_history_projection_verified": False,
-            "local_item_turn_inventory_verified": bool(projected and verify_item_inventory),
-            "local_text_payloads_verified": bool(projected and verify_item_inventory),
+            "local_item_turn_inventory_verified": bool(projected and verify_item_inventory and rebuilt is None),
+            "local_text_payloads_verified": bool(projected and verify_item_inventory and rebuilt is None),
             "local_function_outputs_verified": tool_items, "repeated_item_updates_verified": repeated_items,
             "inherited_turn_count": inherited_turns, "inherited_item_count": inherited_items,
             "lineage_bookmarks_verified": len([1 for base,_,_ in lineage.values() if base is not None]),
@@ -449,3 +529,44 @@ def restore_bound_workspace(root, capture_root, destination, capture_digest, **b
             "dispatch": checked, "worktree": worktree,
             "resume_authorized": False, "lease_reconciled": False,
             "production_last_good": False, "backup_admitted": False}
+
+
+def publish_projection(source, destination, checkpoints, turns, items, payloads, versions):
+    """Publish a new private subset database, never a native Codex database."""
+    destination=Path(destination)
+    parent=destination.parent
+    if (not destination.is_absolute() or parent.resolve(strict=True)!=parent
+            or parent==source or source in parent.parents
+            or os.path.lexists(destination)):
+        raise ValueError("separate new reconstruction destination required")
+    info=parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+        raise ValueError("private reconstruction parent required")
+    if len(turns)>MAX_ROWS or len(items)>MAX_ROWS:
+        raise ValueError("reconstruction inventory bound")
+    with tempfile.TemporaryDirectory(dir=parent,prefix=".projection-") as tmp:
+        path=Path(tmp)/"subset.sqlite"
+        with closing(sqlite3.connect(path)) as db,db:
+            db.execute("CREATE TABLE box_projection_scope(scope TEXT NOT NULL)")
+            db.execute("INSERT INTO box_projection_scope VALUES ('disposable-subset-not-native')")
+            db.execute("CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER)")
+            db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,rollout_byte_offset INTEGER,rollout_end_ordinal INTEGER,rollout_end_byte_offset INTEGER,status TEXT,error_json TEXT,PRIMARY KEY(thread_id,turn_id))")
+            db.execute("CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_type TEXT,item_json TEXT,updated_at_ordinal INTEGER,created_at_ms INTEGER,started_at_ms INTEGER,completed_at_ms INTEGER,PRIMARY KEY(thread_id,turn_id,item_id))")
+            db.executemany("INSERT INTO thread_history_projection_state VALUES (?,?,?)",[(k,*v) for k,v in sorted(checkpoints.items())])
+            db.executemany("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)",sorted(turns))
+            db.executemany("INSERT INTO thread_items VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [(*row,json.dumps(payloads[row[:3]],sort_keys=True,separators=(",",":")),*versions[row[:3]][1:]) for row in sorted(items)])
+            if db.execute("PRAGMA integrity_check").fetchall()!=[("ok",)]:
+                raise ValueError("reconstructed subset integrity failed")
+        path.chmod(0o600)
+        with path.open("rb") as stream:
+            digest=hashlib.file_digest(stream,"sha256").hexdigest()
+            os.fsync(stream.fileno())
+        os.link(path,destination,follow_symlinks=False)
+        path.unlink()
+        fd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return digest

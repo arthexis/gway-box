@@ -37,3 +37,9 @@ rejected, and the unsealed partial capture is preserved. The disposable owner
 explicitly checks the retained gate and incomplete capture before using the
 existing exact-owner thaw. This is a real process exit, not proof of installed
 supervisor/cgroup cleanup or production recovery authority.
+
+After abrupt exit the disposable reconciliation test reacquires the existing
+owner contexts under the retained exact gate, rejects a newly held background
+registry lock, then checks the preserved unsealed snapshot and uses the
+existing exact-owner thaw while the contexts are held. No installed supervisor
+or real cgroup cleanup proof is inferred.
