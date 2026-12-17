@@ -89,3 +89,13 @@ owner-managed; the Box CLI cannot promote CI evidence, an observation,
 or a successful staging verifier into a production reservation. No owner
 main merge, live caller, new authority, permissions, or deployment is
 authorized by this CLI change.
+
+## Unambiguous schedule boundaries
+
+The existing schedule evaluator and CLI preview share the same local window
+resolver. Ambiguous or nonexistent local boundaries reject instead of silently
+choosing a DST fold or inventing a time in a gap. A valid window spanning an
+offset transition uses elapsed UTC seconds for the duration and retry checks.
+A next-day opening is likewise checked before it is returned. The reviewed
+Monterrey schedule remains unchanged. This is a conservative read-only policy
+check, not a timer, persisted attempt, or production admission authority.

@@ -105,6 +105,33 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(result["stale_last_good"])
         self.assertIsNone(result["next_opportunity"])
 
+    def test_dst_gap_and_fold_boundary_rejected(self):
+        self.policy["schedule"]["timezone"] = "America/New_York"
+        zone = ZoneInfo("America/New_York")
+        for month, day, start in ((3, 8, "02:00"), (11, 1, "01:00")):
+            self.policy["schedule"]["time"] = start
+            with self.subTest(month=month, day=day):
+                with self.assertRaisesRegex(ValueError, "ambiguous or nonexistent"):
+                    schedule.decision(self.policy, datetime(2026, month, day, 4, tzinfo=zone),
+                                      estimated_seconds=60)
+                # Do not advertise an invalid next-day opening either.
+                with self.assertRaisesRegex(ValueError, "ambiguous or nonexistent"):
+                    schedule.decision(self.policy, datetime(2026, month, day-1, 7, tzinfo=zone)
+                                      if day > 1 else datetime(2026, 10, 31, 7, tzinfo=zone),
+                                      estimated_seconds=60)
+
+    def test_dst_transition_inside_window_uses_elapsed_seconds(self):
+        self.policy["schedule"].update(timezone="America/New_York", time="00:00", window_end="04:00")
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 3, 8, 0, tzinfo=zone)
+        self.assertEqual(schedule.decision(self.policy, now, estimated_seconds=4*3600)["reason"],
+                         "insufficient-window")
+        self.assertEqual(schedule.decision(self.policy, now, estimated_seconds=3*3600)["reason"],
+                         "local-reservation-unavailable")
+        now = datetime(2026, 11, 1, 0, tzinfo=zone)
+        self.assertEqual(schedule.decision(self.policy, now, estimated_seconds=5*3600)["reason"],
+                         "local-reservation-unavailable")
+
     def test_invalid_duration_and_future_backup(self):
         with self.assertRaises(ValueError):
             schedule.decision(self.policy, self.at(2), estimated_seconds=True)
