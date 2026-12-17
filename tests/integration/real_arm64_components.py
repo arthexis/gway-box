@@ -30,7 +30,7 @@ PINS = {"ocpp-csms":"ed787d8908a3cb4c95e514aa974fecb3999dba4d",
         "ocpp-simulator":"eecf3e08306b27a73643d87d0a727c164ded7826"}
 
 
-def main(wheelhouse, acquisition_receipt):
+def main(wheelhouse, acquisition_receipt, evidence_output):
     assert os.geteuid() != 0
     assert platform.machine() == "aarch64"
     assert {name for _, name in socket.if_nameindex()} == {"lo"}
@@ -78,7 +78,7 @@ def main(wheelhouse, acquisition_receipt):
         tested_revision = subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, timeout=10).strip()
         subprocess.run([str(python), "-B", str(ROOT / "tests/integration/reports_replication_restore.py"),
-                        tested_revision, str(acquisition_receipt.resolve())],
+                        tested_revision, str(acquisition_receipt.resolve()), str(evidence_output.resolve())],
                        env=env, check=True, timeout=120)
         try:
             installer.install_wheels(staged,destination,digest,"arm64")
@@ -90,4 +90,4 @@ def main(wheelhouse, acquisition_receipt):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]),Path(sys.argv[2]))
+    main(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]))

@@ -142,3 +142,28 @@ and [recovery](https://github.com/arthexis/gway-agent-ops/blob/c3c5b28e3fd7aeb86
 are authoritative for dispatch evidence; copied history cannot release a
 reservation or resume an in-flight RPC. The owner draft maintenance boundary
 is still not wired to Box; live owner state and auth are excluded from tests.
+
+## Retained recovery fixture evidence and legacy Codex rollouts
+
+Reports native ARM64 CI now exports only the synthetic input generation and
+its detached exact receipt/digest after successful replay. A second independent
+import and index attachment must verify before upload via the pinned standard
+GitHub artifact action. Thirty-day retention, existing job permissions, no
+production data or keys. Verify the downloaded manifest and receipt against
+the separately recorded CI log digests; the artifact is not a signature or a
+production backup. No live media or new authority.
+
+Codex legacy plaintext JSONL binding uses the upstream [thread schema](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/state/migrations/0001_threads.sql),
+[rollout tests](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/rollout/src/recorder_tests.rs)
+and [event protocol](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/protocol/src/protocol.rs)
+at the rust-v0.177.3 commit. Exact recorded paths must be under the selected
+original home, but only private staged copies are opened. Match all indexed
+rollouts by explicit digest and session metadata, workspace and archived
+location; bind the owner App Server journal by exact issue/at filename and
+account/policy digests plus a uniquely started/completed turn. This is narrow
+synthetic fixture coverage, only legacy JSONL and completed/reaped journal
+records, not a general Codex parser. No compressed or paginated histories,
+failed/interrupted turns, current account authentication, actual cleanup,
+resume, release or dispatch authority. Historical workspace paths that changed
+are deferred rather than guessed. Independent owner boundary, real rollout
+inventory and remaining resource dependencies remain open.

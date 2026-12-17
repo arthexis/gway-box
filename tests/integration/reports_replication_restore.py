@@ -174,7 +174,7 @@ def stage_generation(root, snapshots, acquisition_receipt):
     return index, generation, digest, node, staged
 
 
-def main(source_revision, acquisition_receipt):
+def main(source_revision, acquisition_receipt, evidence_output):
     if os.geteuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("non-root isolated network namespace required")
     with tempfile.TemporaryDirectory(prefix="box-replication-") as tmp:
@@ -278,10 +278,29 @@ def main(source_revision, acquisition_receipt):
         assert result["fixture_evidence"] == [{"group_id": "reports-replay",
                   "fixture_id": "replication-replay", "evidence_sha256": evidence_sha}]
         assert not result["restore_verified"] and not result["production_last_good"]
+        # Keep the actual synthetic input bundle plus detached evidence for
+        # independently re-verifiable CI artifacts, never customer state.
+        evidence_output.mkdir(mode=0o700)
+        shutil.copytree(staged, evidence_output / "generation")
+        (evidence_output / "receipt.json").write_bytes(raw)
+        (evidence_output / "receipt.sha256").write_text(evidence_sha + "\n")
+        with tempfile.TemporaryDirectory(prefix="box-evidence-reimport-") as check:
+            check = Path(check)
+            for name in ("state", "staging"):
+                (check / name).mkdir(mode=0o700)
+            copied = check / "staging" / generation
+            importer.import_bundle(evidence_output / "generation", copied, digest, "recover", "arm64", node)
+            independent = generations.Index(check / "state", check / "staging")
+            independent.initialize()
+            independent.record(generation, digest, "recover", "arm64", node)
+            independent.attach_fixture_evidence(*args, (evidence_output / "receipt.json").read_bytes(),
+                                                (evidence_output / "receipt.sha256").read_text().strip())
+            assert independent.fixture_evidence(*args) == result
+        print("Independent exported fixture evidence reimport verified")
         # Only synthetic fixture identifiers and digests go into CI logs.
         print("Bound real restore fixture evidence:", raw.decode(), "sha256=" + evidence_sha)
         print("Real Reports restored queue/ACK/collector: lost ACK replay, immutable history, receipt freshness, two-source isolation and incompatible skew rejection passed")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]))
+    main(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))
