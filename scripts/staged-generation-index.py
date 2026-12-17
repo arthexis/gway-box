@@ -277,11 +277,27 @@ class Index:
                 "restore_verified": False, "owner_contracts_verified": False,
                 "production_last_good": False, "backup_admitted": False}
 
-    def history(self, limit=50):
+    def history(self, limit=50, *, mode=None, architecture=None, node=None):
+        """Historical receipt metadata, not a current integrity or restore check."""
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("invalid history limit")
+        scoped = any(value is not None for value in (mode, architecture, node))
+        identity = self.identity(mode, architecture, node) if scoped else None
         with self.transaction(readonly=True) as db:
-            rows = db.execute("""SELECT generation,digest,mode,architecture,node,verified_ns
-                                FROM generations ORDER BY seq DESC LIMIT ?""", (limit,)).fetchall()
+            if scoped:
+                rows = db.execute("""SELECT generation,digest,mode,architecture,node,verified_ns
+                                     FROM generations WHERE mode=? AND architecture=? AND node=?
+                                     ORDER BY seq DESC LIMIT ?""", (*identity, limit)).fetchall()
+            else:
+                rows = db.execute("""SELECT generation,digest,mode,architecture,node,verified_ns
+                                     FROM generations ORDER BY seq DESC LIMIT ?""", (limit,)).fetchall()
+        for generation, digest, stored_mode, arch, stored_node, verified_ns in rows:
+            self.generation_id(generation)
+            if (type(digest) is not str or not bundle.HEX.fullmatch(digest)
+                    or type(verified_ns) is not int or verified_ns <= 0
+                    or type(stored_node) is not str
+                    or self.identity(stored_mode, arch, stored_node or None) !=
+                       (stored_mode, arch, stored_node)):
+                raise ValueError("invalid historical receipt")
         return [dict(zip(("generation","manifest_sha256","mode","architecture","source_node","verified_ns"), row))
                 for row in rows]

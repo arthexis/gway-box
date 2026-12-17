@@ -196,3 +196,15 @@ including recovery graph preflight when selected. A corrupt existing generation
 or input rejects rather than reporting a successful dry run. This is a point-in-
 time staging integrity check only; it does not authorize writes, verify owner
 signatures, prove dependency closure or permit installation or boot.
+
+## Scoped historical staging receipts
+
+`gway-box backup staged-history --state-directory STATE --staging-directory STAGE --architecture arm64 --source-node gway-001 --limit 50`
+reads existing recovery staging receipts for exactly the selected node and architecture.
+The limit (1–200) applies after filtering; no bundle payload is read or rehashed,
+no earlier generation is selected, and no receipt is modified. This bounded
+metadata view is distinct from `backup verify-generation`, which requires an
+independently supplied digest and revalidates staged bytes. Historical entries
+may refer to damaged or missing data; the view explicitly reports false for
+current integrity, restoration, production last-good, admission and boot.
+No Watchtower publication or live state integration is enabled.

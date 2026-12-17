@@ -76,6 +76,29 @@ def main(argv=None):
         return 3
     if args[:2] == ["backup", "verify-contract"]:
         return load_script("verify-recovery-contract.py").main(args[2:])
+    if args[:2] == ["backup", "staged-history"]:
+        parser = argparse.ArgumentParser(prog="gway-box backup staged-history")
+        parser.add_argument("--state-directory", type=Path, required=True)
+        parser.add_argument("--staging-directory", type=Path, required=True)
+        parser.add_argument("--architecture", choices=("arm64", "amd64"), required=True)
+        parser.add_argument("--source-node", required=True)
+        parser.add_argument("--limit", type=int, default=50)
+        options = parser.parse_args(args[2:])
+        try:
+            index = load_script("staged-generation-index.py").Index(
+                options.state_directory, options.staging_directory)
+            receipts = index.history(options.limit, mode="recover",
+                                     architecture=options.architecture, node=options.source_node)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            print(json.dumps({"status": "rejected", "reason": "staged receipt history unavailable"}))
+            return 2
+        print(json.dumps({"status": "historical-staging-receipts",
+                          "source_node": options.source_node, "architecture": options.architecture,
+                          "receipts": receipts, "current_integrity_verified": False,
+                          "restore_verified": False, "production_last_good": False,
+                          "backup_admitted": False, "boot_tested": False,
+                          "install_authorized": False}, sort_keys=True))
+        return 0
     if args[:2] == ["backup", "verify-generation"]:
         parser = argparse.ArgumentParser(prog="gway-box backup verify-generation")
         parser.add_argument("--state-directory", type=Path, required=True)
@@ -128,7 +151,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (deferred only) | backup verify | backup verify-generation | backup verify-contract | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (deferred only) | backup verify | backup verify-generation | backup staged-history | backup verify-contract | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2
