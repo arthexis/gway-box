@@ -36,6 +36,13 @@ class PreviewTests(unittest.TestCase):
         self.policy["enabled"] = True
         self.assertEqual(cli.preview(self.policy, self.at(6))["reason"], "outside-window")
 
+    def test_preview_rejects_same_ambiguous_boundary_as_scheduler(self):
+        self.policy["enabled"] = True
+        self.policy["schedule"].update(timezone="America/New_York", time="01:00")
+        now = datetime(2026, 11, 1, 3, tzinfo=ZoneInfo("America/New_York"))
+        with self.assertRaisesRegex(ValueError, "ambiguous or nonexistent"):
+            cli.preview(self.policy, now)
+
     def test_catch_up_rejected(self):
         self.policy["schedule"]["catch_up"] = True
         with self.assertRaises(ValueError):

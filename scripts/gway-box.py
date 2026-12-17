@@ -1,6 +1,6 @@
 """Local GWay Box CLI (development: no live backup or provisioning runner)."""
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -10,11 +10,9 @@ import sqlite3
 
 def preview(policy, now=None):
     # Policy validation never grants admission; local reservation is required.
-    zone, start, end = load_script("recovery-policy.py").validate(policy)
-    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
-        raise ValueError("timezone-aware time required")
-    now = datetime.now(zone) if now is None else now.astimezone(zone)
-    in_window = start <= now.time() < end
+    now, opening, closing, _, _ = load_script("recovery-schedule.py").window(policy, now)
+    instant = now.astimezone(timezone.utc)
+    in_window = opening.astimezone(timezone.utc) <= instant < closing.astimezone(timezone.utc)
     reason = ("policy-disabled" if not policy["enabled"] else
               "outside-window" if not in_window else "local-reservation-unavailable")
     return {"status": "deferred", "reason": reason, "in_window": in_window,
