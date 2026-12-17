@@ -59,7 +59,8 @@ def document(raw):
 
 
 def verify(root, *, index_digest, recorded_home, recorded_workspace,
-           issue, at, account_digest, policy_digest, journal_digest, rollout_digests):
+           issue, at, account_digest, policy_digest, journal_digest, rollout_digests,
+           history_digest=None):
     root = Path(root)
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError("canonical private stage required")
@@ -96,6 +97,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
         raise ValueError("complete explicit rollout digests required")
     seen = set()
     bound = False
+    projected = {}
     for identity, cwd, rollout, archived in rows:
         original = absolute(rollout)
         absolute(cwd)
@@ -116,7 +118,12 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
         if not lines or len(lines) > MAX_ROWS:
             raise ValueError("rollout row bound")
         starts, completes = [], []
-        for ordinal, line in enumerate(lines):
+        positions = []
+        byte_offset = 0
+        mode = None
+        for ordinal, line in enumerate(raw.splitlines(keepends=True)):
+            positions.append((byte_offset, byte_offset + len(line)))
+            byte_offset += len(line)
             if len(line) > MAX_LINE:
                 raise ValueError("rollout line bound")
             row = document(line)
@@ -125,9 +132,14 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             payload = row["payload"]
             if ordinal == 0:
                 if (row["type"] != "session_meta" or payload.get("id") != identity
-                        or payload.get("cwd") != cwd or payload.get("history_mode", "legacy") != "legacy"):
+                        or payload.get("cwd") != cwd or payload.get("history_mode", "legacy") not in ("legacy", "paginated")
+                        or payload.get("forked_from_id") is not None
+                        or payload.get("history_base") is not None):
                     raise ValueError("rollout metadata mismatch or unsupported history mode")
-            elif row["type"] == "session_meta":
+                mode = payload.get("history_mode", "legacy")
+            if mode == "paginated" and (type(row.get("ordinal")) is not int or row["ordinal"] != ordinal):
+                raise ValueError("noncontiguous paginated rollout ordinal")
+            if ordinal != 0 and row["type"] == "session_meta":
                 raise ValueError("duplicate session metadata")
             if identity == thread and row["type"] == "event_msg" and payload.get("turn_id") == turn:
                 kind = payload.get("type")
@@ -139,19 +151,67 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                     completes.append(ordinal)
                 elif kind == "turn_aborted":
                     raise ValueError("terminal abort conflict")
+        if mode == "paginated":
+            projected[identity] = (len(raw), len(lines))
         if identity == thread:
             if cwd != str(workspace) or len(starts) != 1 or len(completes) != 1 or starts[0] >= completes[0]:
                 raise ValueError("exact completed turn/workspace not proven")
             bound = True
+            if mode == "paginated":
+                target_positions = (starts[0], positions[starts[0]][0], completes[0], positions[completes[0]][1])
+            else:
+                target_positions = None
     if not bound or seen != set(rollout_digests):
         raise ValueError("unresolved rollout or dispatch binding")
+    # A fully materialized, non-forked projection must agree with the
+    # actual JSONL byte offsets, ordinal, and exact completed dispatch turn.
+    # Explicit staged filename is a mapping, not discovery of Codex storage.
+    if projected:
+        if history_digest is None or target_positions is None:
+            raise ValueError("paginated dispatch projection required")
+        history = root / "thread-history.sqlite"
+        read(root, history.name, history_digest, 32 * 1024 * 1024)
+        if any(os.path.lexists(str(history) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError("standalone history snapshot required")
+        with closing(sqlite3.connect(history.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError("history integrity mismatch")
+            checkpoints = db.execute("SELECT thread_id,next_rollout_byte_offset,next_rollout_ordinal "
+                                     "FROM thread_history_projection_state LIMIT ?", (index.MAX_THREADS+1,)).fetchall()
+            if len(checkpoints) != len(projected) or dict((k, (b, o)) for k,b,o in checkpoints) != projected:
+                raise ValueError("projection checkpoint mismatch")
+            turns = db.execute("SELECT rollout_ordinal,rollout_byte_offset,rollout_end_ordinal,"
+                               "rollout_end_byte_offset,status,error_json FROM thread_turns "
+                               "WHERE thread_id=? AND turn_id=?", (thread, turn)).fetchall()
+            if turns != [(*target_positions, "completed", None)]:
+                raise ValueError("projection turn mismatch")
+        read(root, history.name, history_digest, 32 * 1024 * 1024)
+    elif history_digest is not None:
+        raise ValueError("unexpected history snapshot")
     # Recheck all selected bytes; no path or identity is emitted in result.
     index.verify(dbpath, index_digest)
     read(root, "app-server/" + journal_key + ".json", journal_digest, 1024 * 1024)
     for path, digest in rollout_digests.items():
         read(root, path, digest, MAX_ROLLOUT)
-    return {"status": "staged-legacy-rollout-binding-verified", "thread_count": len(rows),
+    return {"status": "staged-paginated-dispatch-binding-verified" if projected else "staged-legacy-rollout-binding-verified", "thread_count": len(rows),
             "matched_completed_turn": True, "session_rollouts_verified": True,
-            "account_digest_matched": True, "resume_authorized": False,
+            "account_digest_matched": True, "projection_checkpoint_verified": bool(projected),
+            "complete_history_projection_verified": False, "resume_authorized": False,
             "lease_reconciled": False, "original_process_cleanup_verified": False,
+            "production_last_good": False, "backup_admitted": False}
+
+
+def restore_bound_workspace(root, capture_root, destination, capture_digest, **bindings):
+    """Compose existing verification and capture restoration; not admission.
+
+    The caller supplies externally pinned inputs and a canonical original
+    workspace binding. No original path is opened or modified.
+    """
+    checked = verify(root, **bindings)
+    worktree = load("restore-worktree").restore(
+        capture_root, destination, capture_digest,
+        expected_workspace=bindings["recorded_workspace"])
+    return {"status": "staged-dispatch-and-workspace-restored",
+            "dispatch": checked, "worktree": worktree,
+            "resume_authorized": False, "lease_reconciled": False,
             "production_last_good": False, "backup_admitted": False}

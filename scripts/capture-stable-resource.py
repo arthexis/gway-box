@@ -250,6 +250,7 @@ def capture(source,destination, *, kind="tree",attempts=3,timeout=120,
                 observed=time.time_ns()
                 receipt={"schema_version":1,"scope":"private-resource-staging","kind":kind,
                          "method":"two-pass-content-and-metadata","attempt":attempt,
+                         "source_path":str(source),
                          "started_ns":started,"observed_ns":observed,"entries":rows,
                          "resource_stability_verified":True,"atomic_point_in_time":False,
                          "restore_verified":False,"production_last_good":False,
