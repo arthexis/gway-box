@@ -195,3 +195,24 @@ to a paginated dispatch, and rejects another valid worktree capture. Older
 receipts without source_path cannot be used for this binding. This is local
 fixture composition; an owner-held reservation and generation admission
 remain further P1/P2 gates. No resume authorization.
+
+## Compressed rollouts, lineage, local projected inventory and combined evidence
+
+For the pinned Codex 0.177.3 plain or single-frame Zstandard rollout format,
+verify the stored byte digest, then decode with bounded native libzstd output.
+Compare uncompressed byte offsets (as the upstream materialization tests do),
+including the exact ancestor history_base bookmark, contiguous ordinals and
+acyclic ancestry. Restrict lineage to indexed rollout IDs equal to thread IDs;
+reverted alternate rollout IDs and subagent visibility boundaries defer.
+Optional strict inventory covers all local completed turns and completed
+user/agent item IDs, types, ordinals and turn references in the supported
+fixture subset. Other event/projector semantics defer rather than silently
+claiming completeness. It does not verify full item payload projections,
+truncation transformations or inherited item materialization. No native
+Codex execution. A combined fixture packs the captured Git and Codex bytes
+(including zero-byte blobs) in manifest-bound synthetic metadata, imports
+and records the generation, restores from imported bytes, checks the real
+Git state and paginated compressed lineage, then attaches and reopens a
+developer-continuation fixture receipt using the existing index. The
+fixture encoding is not a production packaging format; CI logs retain
+only the receipt/digests, not private data. Owner integration remains pending.

@@ -1,5 +1,8 @@
 from contextlib import closing
 import hashlib
+import ctypes
+import base64
+import platform
 import importlib.util
 import json
 import os
@@ -128,9 +131,20 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
-    def paginated(self):
+    def paginated(self, items=False, lineage=False):
         self.lines[0]["payload"]["history_mode"] = "paginated"
-        for i, row in enumerate(self.lines):
+        start = 0
+        if lineage:
+            parent = [line("session_meta", {"id": B, "cwd": self.workspace, "history_mode":"paginated"})]
+            parent[0]["ordinal"] = 0
+            self.write_rollout(REL_B, parent)
+            parent_size = (self.stage/REL_B).stat().st_size
+            self.lines[0]["payload"]["history_base"] = {"thread_id": B, "end_ordinal_exclusive": 1, "end_byte_offset": parent_size}
+            start = 1
+        if items:
+            self.lines.insert(2,line("event_msg", {"type":"item_completed","thread_id":A,"turn_id":TURN,
+                              "item":{"type":"agentMessage","id":"fixture-item","content":[]}}))
+        for i, row in enumerate(self.lines, start):
             row["ordinal"] = i
         self.write_rollout(REL_A, self.lines)
         parts = (self.stage/REL_A).read_bytes().splitlines(keepends=True)
@@ -138,8 +152,14 @@ class RolloutTests(unittest.TestCase):
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER)")
             db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,rollout_byte_offset INTEGER,rollout_end_ordinal INTEGER,rollout_end_byte_offset INTEGER,status TEXT,error_json TEXT)")
-            db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (A, sum(map(len,parts)), 3))
-            db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, 1, len(parts[0]), 2, sum(map(len,parts)), "completed", None))
+            db.execute("CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_type TEXT)")
+            db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (A, sum(map(len,parts)), start+len(parts)))
+            if lineage:
+                db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (B,parent_size,1))
+            db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, start+1, len(parts[0]), start+len(parts)-1, sum(map(len,parts)), "completed", None))
+            if items:
+                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",(A,TURN,"fixture-item",start+2,"agentMessage"))
+                self.args["verify_item_inventory"] = True
         snap = self.root/"projection-snapshot.sqlite"
         receipt = snapshot.snapshot(history,snap)
         self.args["history_digest"] = receipt["sha256"]
@@ -151,6 +171,58 @@ class RolloutTests(unittest.TestCase):
         self.assertTrue(result["projection_checkpoint_verified"])
         self.assertFalse(result["complete_history_projection_verified"])
         self.assertFalse(result["resume_authorized"])
+
+    def compress(self, rel):
+        lib = ctypes.CDLL("libzstd.so.1")
+        n = ctypes.c_size_t
+        lib.ZSTD_compressBound.argtypes, lib.ZSTD_compressBound.restype = [n], n
+        lib.ZSTD_compress.argtypes, lib.ZSTD_compress.restype = [ctypes.c_void_p,n,ctypes.c_void_p,n,ctypes.c_int], n
+        plain = (self.stage/rel).read_bytes()
+        source = ctypes.create_string_buffer(plain)
+        capacity = lib.ZSTD_compressBound(len(plain))
+        output = ctypes.create_string_buffer(capacity)
+        size = lib.ZSTD_compress(output,capacity,source,len(plain),1)
+        self.assertLessEqual(size,capacity)
+        self.args["rollout_digests"][rel+".zst"] = write(self.stage/(rel+".zst"),output.raw[:size])
+        del self.args["rollout_digests"][rel]
+        (self.stage/rel).unlink()
+        return plain
+
+    def test_compressed_lineage_and_complete_local_inventory(self):
+        self.paginated(items=True,lineage=True)
+        self.compress(REL_A)
+        self.compress(REL_B)
+        result = self.check()
+        self.assertEqual(result["compressed_rollouts_verified"],2)
+        self.assertEqual(result["lineage_bookmarks_verified"],1)
+        self.assertTrue(result["local_item_turn_inventory_verified"])
+        self.assertFalse(result["complete_history_projection_verified"])
+
+    def test_bad_lineage_bookmark(self):
+        self.paginated(items=True,lineage=True)
+        self.lines[0]["payload"]["history_base"]["end_byte_offset"] -= 1
+        self.write_rollout(REL_A,self.lines)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_missing_projected_item(self):
+        self.paginated(items=True)
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM thread_items")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_compressed_trailing_frame_and_bound(self):
+        self.paginated()
+        plain = self.compress(REL_A)
+        path = self.stage/(REL_A+".zst")
+        raw = path.read_bytes()
+        with self.assertRaises(ValueError):
+            verify.decompress_zstd(raw,len(plain)-1)
+        with self.assertRaises(ValueError):
+            verify.decompress_zstd(raw+raw)
 
     def test_paginated_projection_skew(self):
         self.paginated()
@@ -171,7 +243,8 @@ class RolloutTests(unittest.TestCase):
             self.check()
 
     def test_combined_actual_git_workspace_and_paginated_dispatch(self):
-        self.paginated()
+        self.paginated(items=True,lineage=True)
+        self.compress(REL_A)
         workspace = Path(self.workspace)
         workspace.mkdir(mode=0o700)
         env = {"PATH":os.environ["PATH"],"HOME":str(self.root),"GIT_CONFIG_NOSYSTEM":"1",
@@ -198,8 +271,52 @@ class RolloutTests(unittest.TestCase):
             verify.restore_bound_workspace(self.stage,captured/"capture",target,
                                            result["receipt_sha256"],**wrong)
         self.assertFalse(target.exists())
-        bound = verify.restore_bound_workspace(self.stage,captured/"capture",target,
-                                               result["receipt_sha256"],**self.args)
+        # Seal exact synthetic files (including empty Git capture blobs) as
+        # one nonempty metadata document. This encoding is fixture-only.
+        source = self.root/"bundle-input"
+        source.mkdir(mode=0o700)
+        (source/"recovery").mkdir(mode=0o700)
+        node, generation = "gway-fixture", "codex-git-1"
+        for src,name in (("gway-001.resources.json","inventory.json"),("gway-001.dependencies.json","dependencies.json")):
+            doc = json.loads((ROOT/"docs/recovery"/src).read_bytes())
+            doc["box_id"] = node
+            (source/"recovery"/name).write_text(json.dumps(doc))
+        (source/"fixture.img").write_bytes(b"Fixture marker, not bootable")
+        (source/"plan.json").write_text(json.dumps({"fixture":"codex-git"}))
+        files = {}
+        for folder,prefix in ((self.stage,"codex"),(captured/"capture","worktree")):
+            for p in folder.rglob("*"):
+                if p.is_file():
+                    files[prefix+"/"+p.relative_to(folder).as_posix()] = base64.b64encode(p.read_bytes()).decode()
+        payload = {"files":files,"bindings":self.args,"capture_sha256":result["receipt_sha256"]}
+        (source/"combined.json").write_text(json.dumps(payload,sort_keys=True))
+        entries = [{"path":"fixture.img","role":"recovery-image"},{"path":"plan.json","role":"restore-plan"},
+                   *({"path":name,"role":"metadata"} for name in ("recovery/inventory.json","recovery/dependencies.json","combined.json"))]
+        arch = "arm64" if platform.machine()=="aarch64" else "amd64"
+        builder, importer, generations = (load(n) for n in ("build-offline-bundle","import-offline-bundle","staged-generation-index"))
+        built = self.root/"built"
+        digest = builder.build(source,built,{"schema_version":1,"mode":"recover","architecture":arch,
+                   "source_node":node,"artifacts":entries})["manifest_sha256"]
+        staging,state = self.root/"generations",self.root/"index"
+        staging.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        staged = staging/generation
+        importer.import_bundle(built,staged,digest,"recover",arch,node)
+        receipt_index = generations.Index(state,staging)
+        receipt_index.initialize()
+        receipt_index.record(generation,digest,"recover",arch,node)
+        decoded = json.loads((staged/"combined.json").read_bytes())
+        restored = self.root/"decoded"
+        restored.mkdir(mode=0o700)
+        for name in ("codex", "worktree"):
+            (restored/name).mkdir(mode=0o700)
+        # Paths are exact fixture inputs, no generic archive extractor.
+        self.assertEqual(set(decoded["files"]),set(files))
+        self.assertEqual(decoded["bindings"],self.args)
+        for name,data in decoded["files"].items():
+            write(restored/name,base64.b64decode(data,validate=True))
+        bound = verify.restore_bound_workspace(restored/"codex",restored/"worktree",target,
+                                               decoded["capture_sha256"],**decoded["bindings"])
         self.assertEqual(git(target,"status","--porcelain=v1"),expected)
         self.assertEqual((target/"work.txt").read_text(),"unfinished")
         self.assertTrue(bound["dispatch"]["projection_checkpoint_verified"])
@@ -216,6 +333,20 @@ class RolloutTests(unittest.TestCase):
             verify.restore_bound_workspace(self.stage,other_capture/"capture",rejected,
                                            second["receipt_sha256"],**self.args)
         self.assertFalse(rejected.exists())
+        # Only after successful restore and rejection checks attach evidence.
+        revision = subprocess.check_output(["git","-C",str(ROOT),"rev-parse","HEAD"],text=True,timeout=10).strip()
+        evidence = {"schema_version":1,"scope":"disposable-fixture","generation":generation,
+                    "manifest_sha256":digest,"source_node":node,"architecture":arch,
+                    "group_id":"developer-continuation","fixture_id":"codex-git-restore",
+                    "source_revision":revision,"outcome":"passed"}
+        raw = json.dumps(evidence,sort_keys=True,separators=(",",":")).encode()
+        sha = hashlib.sha256(raw).hexdigest()
+        self.assertTrue(receipt_index.attach_fixture_evidence(generation,digest,arch,node,raw,sha))
+        reopened = generations.Index(state,staging).fixture_evidence(generation,digest,arch,node)
+        self.assertEqual(reopened["fixture_evidence"],[{"group_id":"developer-continuation",
+                         "fixture_id":"codex-git-restore","evidence_sha256":sha}])
+        self.assertFalse(reopened["restore_verified"])
+        print("Combined Codex-Git imported generation evidence:",raw.decode(),"sha256="+sha)
 
     def test_wrong_digest(self):
         self.args["rollout_digests"][REL_A] = "0"*64
