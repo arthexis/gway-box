@@ -128,16 +128,10 @@ class Index:
                 "boot_tested": False, "production_last_good": False,
                 "install_authorized": False}
 
-    def attach_fixture_evidence(self, generation, digest, architecture, node,
-                                evidence_raw, expected_evidence_digest):
-        """Append independently digest-pinned fixture evidence to an existing generation.
-
-        The caller authenticates the detached digest externally. No signature,
-        owner approval or real restore is inferred from a JSON assertion.
-        Existing integrity receipts are never replaced or promoted.
-        """
+    def validate_fixture_evidence(self, source, generation, digest, architecture, node,
+                                  evidence_raw, expected_evidence_digest):
         self.generation_id(generation)
-        identity = self.identity("recover", architecture, node)
+        self.identity("recover", architecture, node)
         if (type(evidence_raw) is not bytes or not 0 < len(evidence_raw) <= 1024 * 1024
                 or not isinstance(expected_evidence_digest, str)
                 or not bundle.HEX.fullmatch(expected_evidence_digest)
@@ -158,9 +152,57 @@ class Index:
             raise ValueError("invalid fixture evidence identity")
         for key in ("group_id", "fixture_id"):
             contract.inventory.identifier(evidence[key])
-        checked = contract.verify(self.staging / generation, digest, architecture, node)
+        checked = contract.verify(source, digest, architecture, node)
         if evidence["group_id"] not in checked["declared_restore_order"]:
             raise ValueError("evidence group not in generation contract")
+        return evidence
+
+    def retain_fixture_export(self, source, generation, digest, architecture, node,
+                              expected_evidence_digest):
+        """Copy a verified detached fixture export into existing owner storage.
+
+        The independent manifest and receipt digests are mandatory. This is
+        durable local staging, not admission; no new store or retention timer.
+        """
+        source = Path(source)
+        if not source.is_absolute() or source.resolve(strict=True) != source or not source.is_dir():
+            raise ValueError("canonical fixture export required")
+        if {p.name for p in source.iterdir()} != {"generation","receipt.json","receipt.sha256"}:
+            raise ValueError("unexpected export entries")
+        raw = bundle.read_regular(source,"receipt.json",1024*1024)
+        side = bundle.read_regular(source,"receipt.sha256",65)
+        if not isinstance(expected_evidence_digest,str) or not bundle.HEX.fullmatch(expected_evidence_digest):
+            raise ValueError("independent receipt digest required")
+        if side != (expected_evidence_digest+"\n").encode("ascii"):
+            raise ValueError("export receipt digest mismatch")
+        self.validate_fixture_evidence(source/"generation",generation,digest,architecture,node,
+                                       raw,expected_evidence_digest)
+        # Reject an existing conflicting receipt before any new writes.
+        with self.transaction(readonly=True) as db:
+            previous = db.execute("SELECT digest,mode,architecture,node FROM generations WHERE generation=?",
+                                  (generation,)).fetchone()
+            if previous is not None and previous != (digest,*self.identity("recover",architecture,node)):
+                raise ValueError("existing generation identity conflict")
+        spec = importlib.util.spec_from_file_location("importer", Path(__file__).with_name("import-offline-bundle.py"))
+        importer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(importer)
+        importer.import_bundle(source/"generation",self.staging/generation,digest,"recover",architecture,node)
+        self.record(generation,digest,"recover",architecture,node)
+        self.attach_fixture_evidence(generation,digest,architecture,node,raw,expected_evidence_digest)
+        return self.fixture_evidence(generation,digest,architecture,node)
+
+    def attach_fixture_evidence(self, generation, digest, architecture, node,
+                                evidence_raw, expected_evidence_digest):
+        """Append independently digest-pinned fixture evidence to an existing generation.
+
+        The caller authenticates the detached digest externally. No signature,
+        owner approval or real restore is inferred from a JSON assertion.
+        Existing integrity receipts are never replaced or promoted.
+        """
+        self.generation_id(generation)
+        identity = self.identity("recover", architecture, node)
+        evidence = self.validate_fixture_evidence(self.staging / generation, generation, digest,
+                                                  architecture, node, evidence_raw, expected_evidence_digest)
         with self.transaction() as db:
             row = db.execute("SELECT digest,mode,architecture,node FROM generations WHERE generation=?",
                              (generation,)).fetchone()

@@ -395,10 +395,9 @@ class RolloutTests(unittest.TestCase):
             for name in ("state","staging","decoded"):
                 (fresh/name).mkdir(mode=0o700)
             again = fresh/"staging"/generation
-            importer.import_bundle(export/"generation",again,digest,"recover",arch,node)
             independent = generations.Index(fresh/"state",fresh/"staging")
             independent.initialize()
-            independent.record(generation,digest,"recover",arch,node)
+            self.assertEqual(independent.retain_fixture_export(export,generation,digest,arch,node,sha),reopened)
             decoded_again = json.loads((again/"combined.json").read_bytes())
             self.assertEqual(decoded_again,decoded)
             for name in ("codex","worktree"):

@@ -231,3 +231,42 @@ jobs:
       - name: Verify real Bastion staging without service or credential access
         run: |
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$RUNNER_TEMP/box-bastion-tools/bin/python" -B tests/integration/bastion_arm64_staging.py "$PWD/acquisition/gway-bastion"
+
+  owner-boundary-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-remote
+          ref: a7f7a038314e78be6371b43290d66d2d6015cc16
+          path: acquisition/remote-boundary
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-agent-ops
+          ref: c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c
+          path: acquisition/agent-boundary
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/ocpp-csms
+          ref: 819a5313b146b935cc6a9c11d87eba399b730d0c
+          path: acquisition/csms-boundary
+          persist-credentials: false
+      - name: Acquire exact public owner dependencies
+        run: |
+          test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = a7f7a038314e78be6371b43290d66d2d6015cc16
+          test "$(git -C acquisition/agent-boundary rev-parse HEAD)" = c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c
+          test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 819a5313b146b935cc6a9c11d87eba399b730d0c
+          mkdir -m 700 "$RUNNER_TEMP/box-boundary-wheels"
+          python3 -m pip wheel --disable-pip-version-check --no-cache-dir --wheel-dir "$RUNNER_TEMP/box-boundary-wheels" ./acquisition/csms-boundary
+          python3 -m venv "$RUNNER_TEMP/box-boundary-venv"
+      - name: Install offline and compose existing owner boundaries
+        run: |
+          PYTHON="$RUNNER_TEMP/box-boundary-venv/bin/python"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -m pip install --no-index --find-links "$RUNNER_TEMP/box-boundary-wheels" ocpp-csms
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PYTHONPATH=$PWD/acquisition/remote-boundary:$PWD/acquisition/agent-boundary:$PWD/acquisition/csms-boundary/src" "$PYTHON" -B tests/integration/owner_boundary.py

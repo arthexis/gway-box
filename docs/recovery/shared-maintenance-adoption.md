@@ -14,3 +14,18 @@ an incompatible operation or required capture still defers; the Box adapter
 never grants admission by itself.
 
 Tests use only disposable state directories. No node, media, timer or production lock has been accessed.
+
+## Exact owner integration in Box CI
+
+The new disposable Box acceptance imports the reviewed Remote #1085, AgentOps
+#227 and CSMS #418 source revisions, not local duplicate lock implementations.
+It holds the existing Remote SQLite admission gate and owner dispatch/background
+contexts through a real Box coupled SQLite capture/restore, verifies that the
+cooperating workspace and background entrypoints cannot enter, and checks the
+existing CSMS active-schema snapshot adapter. A fresh owner scope observation
+before the context exits is required before the Box fixture receipt is sealed.
+A deliberately changed observation leaves no receipt. Runtime manager/process
+observations are simulated, no owner executor runs, and no global writer fence
+or production admission is claimed. Owner candidates remain unmerged; exact
+same-owner live adoption, abnormal-exit reconciliation and runtime acceptance
+are separate. No new permissions or locks are introduced.
