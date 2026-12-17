@@ -43,3 +43,8 @@ owner contexts under the retained exact gate, rejects a newly held background
 registry lock, then checks the preserved unsealed snapshot and uses the
 existing exact-owner thaw while the contexts are held. No installed supervisor
 or real cgroup cleanup proof is inferred.
+
+The disposable owner fixture also denies a fresh exact-token reconciliation
+when the existing supervisor observation returns not drained. It retains the
+owned gate and retries only after the fixture observation is restored. This
+is a hermetic negative-path check, not real installed cgroup acceptance.

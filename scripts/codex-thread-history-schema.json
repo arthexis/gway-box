@@ -1,0 +1,56 @@
+{
+  "upstream": "openai/codex",
+  "revision": "58a34cdec07973026e933ce8ee6d436df11d22b9",
+  "migrations": [
+    {
+      "path": "0001_thread_history.sql",
+      "git_blob_sha1": "8de55dde198160542ca3133649d2dbea647b5e4c",
+      "sql": "CREATE TABLE thread_turns (\n    thread_id TEXT NOT NULL,\n    turn_id TEXT NOT NULL,\n    rollout_ordinal INTEGER NOT NULL,\n    status TEXT NOT NULL,\n    error_json TEXT,\n    started_at INTEGER,\n    completed_at INTEGER,\n    duration_ms INTEGER,\n    first_user_item_id TEXT,\n    final_agent_item_id TEXT,\n    PRIMARY KEY (thread_id, turn_id)\n);\n\nCREATE UNIQUE INDEX idx_thread_turns_page\n    ON thread_turns(thread_id, rollout_ordinal);\n\nCREATE TABLE thread_items (\n    thread_id TEXT NOT NULL,\n    turn_id TEXT NOT NULL,\n    item_id TEXT NOT NULL,\n    rollout_ordinal INTEGER NOT NULL,\n    created_at_ms INTEGER NOT NULL,\n    item_json TEXT NOT NULL,\n    PRIMARY KEY (thread_id, turn_id, item_id)\n);\n\nCREATE UNIQUE INDEX idx_thread_items_page\n    ON thread_items(thread_id, rollout_ordinal);\n\nCREATE INDEX idx_thread_items_by_turn_page\n    ON thread_items(thread_id, turn_id, rollout_ordinal);\n\nCREATE TABLE thread_history_projection_state (\n    thread_id TEXT PRIMARY KEY,\n    next_rollout_byte_offset INTEGER NOT NULL,\n    next_rollout_ordinal INTEGER NOT NULL\n);\n"
+    },
+    {
+      "path": "0002_thread_items_item_type.sql",
+      "git_blob_sha1": "b29b90bdc3323efba2a1408e1377fd81f4812880",
+      "sql": "ALTER TABLE thread_items ADD COLUMN item_type TEXT NOT NULL DEFAULT '';\n\nUPDATE thread_items\nSET item_type = json_extract(item_json, '$.type')\nWHERE item_type = '';\n\nCREATE INDEX idx_thread_items_user_messages\n    ON thread_items(thread_id, rollout_ordinal)\n    WHERE item_type = 'userMessage';\n"
+    },
+    {
+      "path": "0003_turn_rollout_positions.sql",
+      "git_blob_sha1": "3cab073486f1c2dfbe88556c1992b122dbe4644c",
+      "sql": "ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset INTEGER;\nALTER TABLE thread_turns ADD COLUMN rollout_end_ordinal INTEGER;\nALTER TABLE thread_turns ADD COLUMN rollout_end_byte_offset INTEGER;\n"
+    },
+    {
+      "path": "0004_thread_items_updated_at_ordinal.sql",
+      "git_blob_sha1": "30629325f8aac21c0998868a3863e3a8729d2df3",
+      "sql": "ALTER TABLE thread_items ADD COLUMN updated_at_ordinal INTEGER NOT NULL DEFAULT 0;\n\n-- As of this migration, existing projected items originate from exactly one ItemCompleted rollout\n-- event, so their creation ordinal is also their update ordinal.\nUPDATE thread_items\nSET updated_at_ordinal = rollout_ordinal;\n\n-- Older writers can still append items with the zero default after this migration. Incremental\n-- replay excludes those items until a newer writer projects an update for them.\n-- Keep this index non-unique so mixed-version writers can continue to persist history.\nCREATE INDEX idx_thread_items_updated_page\n    ON thread_items(thread_id, updated_at_ordinal);\n\nCREATE INDEX idx_thread_items_by_turn_updated_page\n    ON thread_items(thread_id, turn_id, updated_at_ordinal);\n"
+    },
+    {
+      "path": "0005_thread_realtime_items.sql",
+      "git_blob_sha1": "9c850436517d8f5cb1d179e8bd53d1e941ed42a6",
+      "sql": "CREATE TABLE thread_realtime_items (\n    thread_id TEXT NOT NULL,\n    item_id TEXT NOT NULL,\n    rollout_ordinal INTEGER NOT NULL,\n    created_at_ms INTEGER NOT NULL,\n    item_type TEXT NOT NULL,\n    item_json TEXT NOT NULL,\n    PRIMARY KEY (thread_id, item_id)\n);\n\nCREATE UNIQUE INDEX idx_thread_realtime_items_page\n    ON thread_realtime_items(thread_id, rollout_ordinal);\n\nCREATE INDEX idx_thread_realtime_items_boundary\n    ON thread_realtime_items(thread_id, rollout_ordinal)\n    WHERE item_type IN ('realtime_session_started', 'realtime_session_closed');\n\nCREATE TRIGGER thread_realtime_items_projection_cleanup\n    AFTER DELETE ON thread_history_projection_state\nBEGIN\n    DELETE FROM thread_realtime_items WHERE thread_id = OLD.thread_id;\nEND;\n"
+    },
+    {
+      "path": "0006_thread_turn_ends.sql",
+      "git_blob_sha1": "b6c6ddd738d5818c4b3bc890f9c1b8aa20468dca",
+      "sql": "CREATE INDEX idx_thread_turns_end_page\n    ON thread_turns(thread_id, rollout_end_ordinal, turn_id)\n    WHERE rollout_end_ordinal IS NOT NULL;\n"
+    },
+    {
+      "path": "0007_thread_item_lifecycle_timestamps.sql",
+      "git_blob_sha1": "6fe293575b3102a2950c084e6ff561e81dafd67b",
+      "sql": "ALTER TABLE thread_items ADD COLUMN started_at_ms INTEGER;\nALTER TABLE thread_items ADD COLUMN completed_at_ms INTEGER;\n"
+    },
+    {
+      "path": "0008_thread_turn_root.sql",
+      "git_blob_sha1": "55304755c42bd87b363657170bf68c04d72f3f8e",
+      "sql": "ALTER TABLE thread_turns ADD COLUMN root_turn_id TEXT;\n"
+    },
+    {
+      "path": "0009_realtime_observation_indexes.sql",
+      "git_blob_sha1": "882fe923222d146a279ceb913b675b07778f9463",
+      "sql": "-- Support time ranges and position catch-up directly on the realtime projection.\nCREATE INDEX idx_thread_realtime_observed\n    ON thread_realtime_items(thread_id, json_extract(item_json, '$.observed_at_ms'), rollout_ordinal, item_id)\n    WHERE json_extract(item_json, '$.observed_at_ms') IS NOT NULL;\n\nCREATE INDEX idx_thread_realtime_session_observed\n    ON thread_realtime_items(thread_id, json_extract(item_json, '$.realtime_session_id'), json_extract(item_json, '$.observed_at_ms'), rollout_ordinal, item_id)\n    WHERE json_extract(item_json, '$.observed_at_ms') IS NOT NULL;\n\nCREATE INDEX idx_thread_realtime_session_position\n    ON thread_realtime_items(thread_id, json_extract(item_json, '$.realtime_session_id'), rollout_ordinal, item_id)\n    WHERE json_extract(item_json, '$.observed_at_ms') IS NOT NULL;\n"
+    },
+    {
+      "path": "0010_thread_turn_client_id.sql",
+      "git_blob_sha1": "47f9dcb78c628e2f29417ea585d47ad5f5027083",
+      "sql": "ALTER TABLE thread_turns ADD COLUMN client_turn_id TEXT;\n"
+    }
+  ]
+}

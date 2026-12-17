@@ -310,6 +310,41 @@ class RolloutTests(unittest.TestCase):
         self.args["history_digest"]=result["reconstructed_subset_sha256"]
         self.assertEqual(self.check()["local_command_items"],1)
 
+    def test_native_schema_and_persisted_large_outputs(self):
+        self.paginated(items=True,lineage=True,updates=True,tools=True)
+        for row in self.lines:
+            item=row["payload"].get("item",{})
+            if item.get("id")=="command-item":
+                item["aggregated_output"]="a"*32740+"\n... command output truncated for persistence ...\n"+"b"*32740
+                self.assertLessEqual(len(item["aggregated_output"].encode()),65536)
+            if item.get("id")=="mcp-item":
+                item["result"]["content"][0]["text"]="head"+"x"*60000+"…100000 chars truncated…tail"
+        self.write_rollout(REL_A,self.lines)
+        args=dict(self.args)
+        del args["history_digest"]
+        target=self.root/"native-layout.sqlite"
+        result=verify.verify(self.stage,rebuild_destination=target,**args)
+        self.assertFalse(result["resume_authorized"])
+        with closing(sqlite3.connect(target)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM thread_realtime_items").fetchone(),(0,))
+            self.assertEqual(db.execute("SELECT first_user_item_id FROM thread_turns WHERE turn_id='parent-turn'").fetchone(),("parent-item",))
+            self.assertEqual(db.execute("SELECT final_agent_item_id FROM thread_turns WHERE turn_id=?",(TURN,)).fetchone(),("fixture-item",))
+            self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master WHERE name='idx_thread_items_updated_page'").fetchone(),(1,))
+            self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master WHERE name='_sqlx_migrations'").fetchone(),(0,))
+            command=json.loads(db.execute("SELECT item_json FROM thread_items WHERE item_id='command-item'").fetchone()[0])
+            mcp=json.loads(db.execute("SELECT item_json FROM thread_items WHERE item_id='mcp-item'").fetchone()[0])
+            self.assertIn("command output truncated for persistence",command["aggregatedOutput"])
+            self.assertTrue(mcp["result"]["content"][0]["text"].endswith("tail"))
+        self.assertTrue((self.stage/"thread-history.sqlite").exists())
+
+    def test_persisted_tool_bounds_and_plan(self):
+        item={"type":"McpToolCall","id":"fixture","server":"fixture","tool":"read","arguments":{},"status":"completed",
+              "result":{"content":[{"type":"text","text":"x"*65536}]}}
+        with self.assertRaises(ValueError):
+            verify.tool_projection(item)
+        self.assertEqual(verify.text_projection({"type":"Plan","id":"p","text":"fixture plan"}),
+                         {"type":"plan","id":"p","text":"fixture plan"})
+
     def test_tool_projection_tampered_result(self):
         self.paginated(items=True,tools=True)
         path=self.stage/"thread-history.sqlite"
