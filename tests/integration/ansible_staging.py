@@ -40,8 +40,19 @@ def main():
         def run(*extra, check=True):
             return subprocess.run([*cmd,*extra], env=env, check=check,
                                   timeout=90, capture_output=True, text=True)
-        run("--check")
+        assert "changed=0" in run("--check").stdout
         assert not target.exists()
+        original = (source/"image.bin").read_bytes()
+        (source/"image.bin").write_bytes(b"corrupt input")
+        assert run("--check", check=False).returncode != 0
+        assert not target.exists()
+        (source/"image.bin").write_bytes(original)
+        # A destination nested inside its source must also reject before writes.
+        nested = {**vars, "box_stage_destination": str(source/"nested")}
+        nested_result = subprocess.run(
+            [*cmd[:-1], json.dumps(nested), "--check"], env=env, check=False,
+            timeout=90, capture_output=True, text=True)
+        assert nested_result.returncode != 0 and not (source/"nested").exists()
         first = run()
         assert "changed=1" in first.stdout, first.stdout
         builder.bundle.verify(target,digest,"provision","arm64")
@@ -49,10 +60,12 @@ def main():
         inode = (target/"image.bin").stat().st_ino
         second = run()
         assert "changed=0" in second.stdout, second.stdout
+        assert "changed=0" in run("--check").stdout
         assert (target/"image.bin").stat().st_ino == inode
         (target/"image.bin").write_bytes(b"corrupted")
         failed = run(check=False)
         assert failed.returncode != 0
+        assert run("--check", check=False).returncode != 0
         assert (target/"image.bin").read_bytes() == b"corrupted"
         assert (source/"image.bin").read_bytes() == b"fixture image"
         print("Ansible offline staging, check mode, idempotence and no-overwrite passed")
@@ -98,6 +111,10 @@ def main():
         for name in ("manifest.json", "recovery/inventory.json", "recovery/dependencies.json"):
             assert (source / name).read_bytes() == (target / name).read_bytes()
         assert "changed=0" in recovery_run(command).stdout
+        assert "changed=0" in recovery_run(command, "--check").stdout
+        (target/"image.bin").write_bytes(b"corrupt recovery")
+        assert recovery_run(command, "--check", check=False).returncode != 0
+        assert (target/"image.bin").read_bytes() == b"corrupt recovery"
         _, bad_target, bad_command = recovery_fixture("invalid-graph", False)
         for extra in (("--check",), ()):
             assert recovery_run(bad_command, *extra, check=False).returncode != 0
