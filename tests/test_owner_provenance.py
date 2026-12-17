@@ -80,6 +80,50 @@ class OwnerSignatureTests(unittest.TestCase):
         self.assertFalse(result["source_provenance_verified"])
         self.assertFalse(result["install_authorized"])
 
+    def seal_plan(self, *, wrong_revision=False, omit_owner=False):
+        packages = []
+        for name, entry in sorted(self.data["private_components"].items()):
+            if omit_owner and name == "gway-guide":
+                continue
+            pin = "c"*40 if wrong_revision and name == "gway-guide" else entry["revision"]
+            packages.append({"id":name,"path":entry["path"],"pin":pin,"requires":[]})
+        raw = json.dumps({"schema_version":1,"mode":"provision","architecture":"arm64",
+                          "source_node":None,"packages":packages,"roots":[p["id"] for p in packages]}).encode()
+        (self.bundle/"plan.json").write_bytes(raw)
+        record = next(p for p in self.artifacts if p["role"]=="install-plan")
+        record.update(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+        raw = json.dumps({"schema_version":1,"mode":"provision","architecture":"arm64",
+                          "source_node":None,"artifacts":self.artifacts}).encode()
+        (self.bundle/"manifest.json").write_bytes(raw)
+        self.bd=hashlib.sha256(raw).hexdigest()
+
+    def check_plan(self):
+        return module.verify_provenance(self.bundle,self.bd,self.catalog,self.cd,
+                                        self.index,self.td,self.signatures,require_declared_plan=True)
+
+    def test_signed_plan_revisions_bound(self):
+        self.seal_plan()
+        proof=self.check_plan()
+        self.assertTrue(proof["signed_private_plan_revisions_verified"])
+        self.assertTrue(proof["declared_graph_verified"])
+        self.assertFalse(proof["dependency_closure_verified"])
+        self.assertFalse(proof["install_authorized"])
+
+    def test_signed_plan_revision_mismatch(self):
+        self.seal_plan(wrong_revision=True)
+        self.assertTrue(self.check()["owner_signatures_verified"])
+        with self.assertRaisesRegex(ValueError,"independent component revision mismatch"):
+            self.check_plan()
+
+    def test_signed_plan_missing_owner(self):
+        self.seal_plan(omit_owner=True)
+        with self.assertRaisesRegex(ValueError,"independent component missing from plan"):
+            self.check_plan()
+
+    def test_signed_plan_requires_valid_graph(self):
+        with self.assertRaises(ValueError):
+            self.check_plan()
+
     def test_signature_substitution(self):
         path=self.signatures/"gway-guide.sig"
         path.write_bytes((self.signatures/"gway-rpi-ops.sig").read_bytes())
