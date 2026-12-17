@@ -20,7 +20,7 @@ REV = re.compile(r"[0-9a-f]{40}\Z")
 PAYLOAD_ROLES = {"component", "os-package", "python-wheel", "configuration"}
 
 
-def preflight(root, expected_digest, mode, architecture, node=None):
+def preflight(root, expected_digest, mode, architecture, node=None, *, component_pins=None):
     root = Path(root)
     result = bundle.verify(root, expected_digest, mode, architecture, node)
     raw = bundle.read_regular(root, "manifest.json", bundle.MAX_MANIFEST)
@@ -44,6 +44,11 @@ def preflight(root, expected_digest, mode, architecture, node=None):
     bundle.require(type(packages) is list and 0 < len(packages) <= 10000
                    and type(roots) is list and bool(roots), "invalid package graph")
     by_id, paths = {}, set()
+    matched_pins = set()
+    if component_pins is not None:
+        bundle.require(type(component_pins) is dict and bool(component_pins)
+                       and all(type(p) is str and type(v) is str and REV.fullmatch(v)
+                               for p,v in component_pins.items()), "invalid independent component pins")
     for item in packages:
         bundle.require(type(item) is dict and set(item) ==
                        {"id", "path", "pin", "requires"}, "invalid package entry")
@@ -56,10 +61,16 @@ def preflight(root, expected_digest, mode, architecture, node=None):
         bundle.require(type(pin) is str and (
             REV.fullmatch(pin) if role == "component" else pin == artifacts[path]["sha256"]),
             "invalid exact pin")
+        if component_pins is not None and path in component_pins:
+            bundle.require(role == "component" and pin == component_pins[path],
+                           "independent component revision mismatch")
+            matched_pins.add(path)
         bundle.require(type(requires) is list and all(type(x) is str and ID.fullmatch(x) for x in requires)
                        and len(set(requires)) == len(requires), "invalid dependency list")
         by_id[key] = requires
         paths.add(path)
+    if component_pins is not None:
+        bundle.require(matched_pins == set(component_pins), "independent component missing from plan")
     bundle.require(paths == {p for p,a in artifacts.items() if a["role"] in PAYLOAD_ROLES},
                    "unplanned payload")
     bundle.require(all(type(x) is str and x in by_id for x in roots)
