@@ -187,7 +187,7 @@ class RolloutTests(unittest.TestCase):
                 db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (B,parent_size,len(parent_parts)))
                 for tid,begin,end in (("parent-turn",1,3),("excluded-turn",4,6)):
                     db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)",(B,tid,begin,sum(map(len,parent_parts[:begin])),end,sum(map(len,parent_parts[:end+1])),"completed",None))
-                db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","textElements":[]}]})))
+                db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","text_elements":[]}]})))
                 db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"excluded-turn","excluded-item",5,"agentMessage",json.dumps({"type":"agentMessage","id":"excluded-item","text":"excluded suffix","moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None})))
             db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, start+1, len(parts[0]), start+len(parts)-1, sum(map(len,parts)), "completed", None))
             if items:
@@ -336,6 +336,13 @@ class RolloutTests(unittest.TestCase):
             self.assertIn("command output truncated for persistence",command["aggregatedOutput"])
             self.assertTrue(mcp["result"]["content"][0]["text"].endswith("tail"))
         self.assertTrue((self.stage/"thread-history.sqlite").exists())
+
+    def test_reasoning_and_structured_mcp(self):
+        self.assertEqual(verify.text_projection({"type":"Reasoning","id":"r","summary_text":["summary"],"raw_content":["synthetic"]}),
+                         {"type":"reasoning","id":"r","summary":["summary"],"content":["synthetic"]})
+        item={"type":"McpToolCall","id":"m","server":"fixture","tool":"read","arguments":{},"status":"completed",
+              "result":{"content":[],"structuredContent":{"fixture":True}}}
+        self.assertEqual(verify.tool_projection(item)["result"]["structuredContent"],{"fixture":True})
 
     def test_persisted_tool_bounds_and_plan(self):
         item={"type":"McpToolCall","id":"fixture","server":"fixture","tool":"read","arguments":{},"status":"completed",

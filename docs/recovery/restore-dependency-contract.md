@@ -274,3 +274,28 @@ items have direct text mapping. Complex command redaction and structured MCP
 remain deferred. The SQL migrations originate from openai/codex (Apache-2.0),
 see the upstream source and license at the pinned revision. No production
 history or original bytes modified.
+
+## Native library acceptance
+
+The separate CI job acquires pinned Codex source and its locked dependencies
+before network isolation. A synthetic Box reconstruction is imported into a
+fresh database created by the native codex_state opener; SQLx alone writes
+its ten migration receipts. Reopen through the same native library and compare
+persisted item payloads using native serde and CoreTurnItem conversion. Native
+acceptance concerns only the supported fixture subset, not a live session or
+complete history. Structured MCP content without app context/metadata and
+Reasoning records have direct bounded projection. No Codex agent or tool is run.
+
+The upstream 0.177.3 release manifest declares its release version while the
+committed Cargo.lock retains 0.0.0 for its 180 source-less packages. CI fixes
+only those local version fields in its disposable checkout, checks that all
+other parsed lock fields (including external checksums, sources, revisions and
+dependency lists) remain identical, and still requires cargo fetch and test
+with --locked. If any other resolution change is required, acceptance fails.
+This is a release-metadata reconciliation, not a dependency update.
+
+Native serde acceptance exposed the actual nested UserInput text field as
+`text_elements`, not `textElements`. Both reconstruction and independent
+fixture expectations use the pinned native spelling. The native test now
+compares every reconstructed item, including both ancestor items, directly
+against its original CoreTurnItem as well as the native serde round trip.
