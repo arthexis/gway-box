@@ -34,7 +34,7 @@ def statement(name,catalog,catalog_digest):
     return (json.dumps(record,sort_keys=True,separators=(",",":"),ensure_ascii=True)+"\n").encode("ascii")
 
 
-def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_digest,signatures):
+def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_digest,signatures, *, require_declared_plan=False):
     proof=owner.verify_contract(root,bundle_digest,catalog,catalog_digest)
     require(proof["raw_image_pins_present"],"owner catalog v2 required")
     root,catalog,trust,signatures=map(Path,(root,catalog,trust,signatures))
@@ -94,7 +94,18 @@ def verify_provenance(root,bundle_digest,catalog,catalog_digest,trust,trust_dige
                 check=True,timeout=10)
     # Reverify payloads after checking signatures; caller keeps staging immutable.
     owner.verify_contract(root,bundle_digest,catalog,catalog_digest)
-    return {**proof,"status":"owner-attestations-verified","owner_signatures_verified":True,
+    plan_proof = {}
+    if require_declared_plan:
+        # Reuse the existing graph verifier with the same signed catalog.
+        spec = importlib.util.spec_from_file_location("offline_plan", Path(__file__).with_name("preflight-offline-plan.py"))
+        plan = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plan)
+        pins = {entry["path"]: entry["revision"] for entry in data["private_components"].values()}
+        verified = plan.preflight(root, bundle_digest, "provision", "arm64", component_pins=pins)
+        require(verified["declared_graph_verified"] is True, "declared plan unavailable")
+        plan_proof = {"declared_graph_verified": True, "declared_package_count": verified["declared_package_count"],
+                      "signed_private_plan_revisions_verified": True, "dependency_closure_verified": False}
+    return {**proof,**plan_proof,"status":"owner-attestations-verified","owner_signatures_verified":True,
             "trust_index_sha256":trust_digest,"signed_owner_count":len(names),
             "source_provenance_verified":False,"reproducible_build_verified":False,
             "install_authorized":False,"boot_tested":False}
@@ -182,10 +193,11 @@ def main(argv=None):
     p.add_argument("--trust",type=Path,required=True)
     p.add_argument("--trust-sha256",required=True)
     p.add_argument("--signatures",type=Path,required=True)
+    p.add_argument("--require-declared-plan",action="store_true",help="Bind verified owner revisions to the offline plan")
     a=p.parse_args(argv)
     try:
         result=verify_provenance(a.directory,a.manifest_sha256,a.catalog,a.catalog_sha256,
-                                 a.trust,a.trust_sha256,a.signatures)
+                                 a.trust,a.trust_sha256,a.signatures,require_declared_plan=a.require_declared_plan)
     except (OSError,ValueError,TypeError,KeyError,RecursionError,binascii.Error,subprocess.SubprocessError):
         print(json.dumps({"status":"rejected","reason":"owner attestation verification failed"}))
         return 2
