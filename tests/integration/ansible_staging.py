@@ -37,9 +37,14 @@ def main():
                "--extra-vars",json.dumps(vars)]
         env = dict(os.environ)
         env.update(ANSIBLE_NOCOLOR="1", ANSIBLE_LOCAL_TEMP=str(temp/"ansible-local"))
+        def recovery_run(command, *extra, check=True):
+            result = subprocess.run([*command, *extra], env=env, check=False,
+                                    timeout=90, capture_output=True, text=True)
+            if check and result.returncode:
+                raise AssertionError("Ansible fixture failed:\n" + result.stdout + "\n" + result.stderr)
+            return result
         def run(*extra, check=True):
-            return subprocess.run([*cmd,*extra], env=env, check=check,
-                                  timeout=90, capture_output=True, text=True)
+            return recovery_run(cmd, *extra, check=check)
         assert "changed=0" in run("--check").stdout
         assert not target.exists()
         original = (source/"image.bin").read_bytes()
@@ -101,9 +106,6 @@ def main():
             return source, target, command
 
         source, target, command = recovery_fixture("recovery", True)
-        def recovery_run(command, *extra, check=True):
-            return subprocess.run([*command, *extra], env=env, check=check,
-                                  timeout=90, capture_output=True, text=True)
         recovery_run(command, "--check")
         assert not target.exists()
         first = recovery_run(command)
@@ -120,6 +122,62 @@ def main():
             assert recovery_run(bad_command, *extra, check=False).returncode != 0
             assert not bad_target.exists()
         print("Ansible recovery graph preflight, check mode, idempotence and fail-before-write passed")
+
+        # Reuse the existing ephemeral Ed25519 fixture; never obtain private
+        # owner artifacts, real signing keys, or trust from the candidate bundle.
+        spec = importlib.util.spec_from_file_location(
+            "owner_provenance_fixture", root/"tests/test_owner_provenance.py")
+        owner_fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owner_fixture)
+        fixture = owner_fixture.OwnerSignatureTests()
+        try:
+            fixture.setUp()
+            fixture.seal_plan()
+            target = fixture.root/"signed-target"
+            strict = {**vars, "box_stage_source":str(fixture.bundle),
+                      "box_stage_destination":str(target), "box_stage_digest":fixture.bd,
+                      "box_stage_require_owner_plan":True,
+                      "box_stage_owner_catalog":str(fixture.catalog),
+                      "box_stage_owner_catalog_digest":fixture.cd,
+                      "box_stage_owner_trust":str(fixture.index),
+                      "box_stage_owner_trust_digest":fixture.td,
+                      "box_stage_owner_signatures":str(fixture.signatures)}
+            def strict_run(variables, *extra, check=True):
+                return recovery_run([*cmd[:-1], json.dumps(variables)], *extra, check=check)
+            assert "changed=0" in strict_run(strict, "--check").stdout
+            assert not target.exists()
+            assert "changed=1" in strict_run(strict).stdout
+            builder.bundle.verify(target,fixture.bd,"provision","arm64")
+            inode = (target/"manifest.json").stat().st_ino
+            original = (target/"manifest.json").read_bytes()
+            assert "changed=0" in strict_run(strict).stdout
+            assert "changed=0" in strict_run(strict, "--check").stdout
+            assert (target/"manifest.json").stat().st_ino == inode
+            invalid = {**strict, "box_stage_destination":str(fixture.root/"invalid-target")}
+            absent = dict(invalid)
+            del absent["box_stage_owner_trust_digest"]
+            assert strict_run(absent, "--check", check=False).returncode != 0
+            assert not Path(invalid["box_stage_destination"]).exists()
+            signature = fixture.signatures/"gway-guide.sig"
+            saved = signature.read_bytes()
+            signature.write_bytes(bytes(64))
+            for extra in (("--check",), ()):
+                assert strict_run(invalid, *extra, check=False).returncode != 0
+                assert not Path(invalid["box_stage_destination"]).exists()
+            assert strict_run(strict, check=False).returncode != 0
+            assert (target/"manifest.json").read_bytes() == original
+            signature.write_bytes(saved)
+            fixture.seal_plan(wrong_revision=True)
+            # The updated manifest is trusted for this synthetic test and
+            # owner signatures are valid, but the declared revision differs.
+            invalid["box_stage_digest"] = fixture.bd
+            for extra in (("--check",), ()):
+                assert strict_run(invalid, *extra, check=False).returncode != 0
+                assert not Path(invalid["box_stage_destination"]).exists()
+            assert (target/"manifest.json").read_bytes() == original
+        finally:
+            fixture.doCleanups()
+        print("Ansible signed owner plan, check mode, idempotence and fail-before-write passed")
 
 
 if __name__ == "__main__":

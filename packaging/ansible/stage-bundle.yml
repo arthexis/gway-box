@@ -21,6 +21,28 @@
           - box_stage_destination is match('^/')
           - (box_stage_mode == 'recover' and box_stage_node is defined) or (box_stage_mode == 'provision' and box_stage_node is not defined)
           - not (box_stage_require_recovery_contract | default(false) | bool) or box_stage_mode == 'recover'
+    - name: Require independent owner proof for strict provision staging
+      ansible.builtin.assert:
+        that:
+          - box_stage_mode == 'provision'
+          - box_stage_architecture == 'arm64'
+          - box_stage_owner_catalog is defined
+          - box_stage_owner_catalog_digest is defined
+          - box_stage_owner_trust is defined
+          - box_stage_owner_trust_digest is defined
+          - box_stage_owner_signatures is defined
+          - box_stage_owner_catalog is match('^/')
+          - box_stage_owner_trust is match('^/')
+          - box_stage_owner_signatures is match('^/')
+          - box_stage_owner_catalog_digest is match('^[0-9a-f]{64}$')
+          - box_stage_owner_trust_digest is match('^[0-9a-f]{64}$')
+      when: box_stage_require_owner_plan | default(false) | bool
+    - name: Verify signed owner plan before any staging write
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/verify-owner-provenance.py', box_stage_source, '--manifest-sha256', box_stage_digest, '--catalog', box_stage_owner_catalog, '--catalog-sha256', box_stage_owner_catalog_digest, '--trust', box_stage_owner_trust, '--trust-sha256', box_stage_owner_trust_digest, '--signatures', box_stage_owner_signatures, '--require-declared-plan'] }}"
+      changed_when: false
+      check_mode: false
+      when: box_stage_require_owner_plan | default(false) | bool
     - name: Preflight required recovery contract before any staging write
       ansible.builtin.command:
         argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/verify-recovery-contract.py', box_stage_source, '--manifest-sha256', box_stage_digest, '--architecture', box_stage_architecture, '--source-node', box_stage_node] }}"
@@ -45,4 +67,11 @@
       changed_when: false
       when:
         - box_stage_require_recovery_contract | default(false) | bool
+        - not ansible_check_mode
+    - name: Reverify staged signed owner plan
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/verify-owner-provenance.py', box_stage_destination, '--manifest-sha256', box_stage_digest, '--catalog', box_stage_owner_catalog, '--catalog-sha256', box_stage_owner_catalog_digest, '--trust', box_stage_owner_trust, '--trust-sha256', box_stage_owner_trust_digest, '--signatures', box_stage_owner_signatures, '--require-declared-plan'] }}"
+      changed_when: false
+      when:
+        - box_stage_require_owner_plan | default(false) | bool
         - not ansible_check_mode
