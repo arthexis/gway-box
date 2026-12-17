@@ -3,6 +3,7 @@ import hashlib
 import ctypes
 import base64
 import platform
+import shutil
 import importlib.util
 import json
 import os
@@ -136,14 +137,24 @@ class RolloutTests(unittest.TestCase):
         start = 0
         if lineage:
             parent = [line("session_meta", {"id": B, "cwd": self.workspace, "history_mode":"paginated"})]
-            parent[0]["ordinal"] = 0
+            parent += [line("event_msg",{"type":"task_started","turn_id":"parent-turn"}),
+                       line("event_msg",{"type":"item_completed","thread_id":B,"turn_id":"parent-turn",
+                             "item":{"type":"UserMessage","id":"parent-item","content":[{"type":"text","text":"inherited request","text_elements":[]}]}}),
+                       line("event_msg",{"type":"task_complete","turn_id":"parent-turn"}),
+                       line("event_msg",{"type":"task_started","turn_id":"excluded-turn"}),
+                       line("event_msg",{"type":"item_completed","thread_id":B,"turn_id":"excluded-turn",
+                             "item":{"type":"AgentMessage","id":"excluded-item","content":[{"type":"Text","text":"excluded suffix"}]}}),
+                       line("event_msg",{"type":"task_complete","turn_id":"excluded-turn"})]
+            for ordinal,row in enumerate(parent):
+                row["ordinal"]=ordinal
             self.write_rollout(REL_B, parent)
-            parent_size = (self.stage/REL_B).stat().st_size
-            self.lines[0]["payload"]["history_base"] = {"thread_id": B, "end_ordinal_exclusive": 1, "end_byte_offset": parent_size}
-            start = 1
+            parent_parts = (self.stage/REL_B).read_bytes().splitlines(keepends=True)
+            parent_size = sum(map(len,parent_parts))
+            self.lines[0]["payload"]["history_base"] = {"thread_id": B, "end_ordinal_exclusive": 4, "end_byte_offset": sum(map(len,parent_parts[:4]))}
+            start = 4
         if items:
             self.lines.insert(2,line("event_msg", {"type":"item_completed","thread_id":A,"turn_id":TURN,
-                              "item":{"type":"agentMessage","id":"fixture-item","content":[]}}))
+                              "item":{"type":"AgentMessage","id":"fixture-item","content":[{"type":"Text","text":"fixture "},{"type":"Text","text":"response"}]}}))
         for i, row in enumerate(self.lines, start):
             row["ordinal"] = i
         self.write_rollout(REL_A, self.lines)
@@ -152,13 +163,17 @@ class RolloutTests(unittest.TestCase):
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER)")
             db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,rollout_byte_offset INTEGER,rollout_end_ordinal INTEGER,rollout_end_byte_offset INTEGER,status TEXT,error_json TEXT)")
-            db.execute("CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_type TEXT)")
+            db.execute("CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_type TEXT,item_json TEXT)")
             db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (A, sum(map(len,parts)), start+len(parts)))
             if lineage:
-                db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (B,parent_size,1))
+                db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (B,parent_size,len(parent_parts)))
+                for tid,begin,end in (("parent-turn",1,3),("excluded-turn",4,6)):
+                    db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)",(B,tid,begin,sum(map(len,parent_parts[:begin])),end,sum(map(len,parent_parts[:end+1])),"completed",None))
+                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","textElements":[]}]})))
+                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?)",(B,"excluded-turn","excluded-item",5,"agentMessage",json.dumps({"type":"agentMessage","id":"excluded-item","text":"excluded suffix","moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None})))
             db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, start+1, len(parts[0]), start+len(parts)-1, sum(map(len,parts)), "completed", None))
             if items:
-                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",(A,TURN,"fixture-item",start+2,"agentMessage"))
+                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?)",(A,TURN,"fixture-item",start+2,"agentMessage",json.dumps({"type":"agentMessage","id":"fixture-item","text":"fixture response","moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None})))
                 self.args["verify_item_inventory"] = True
         snap = self.root/"projection-snapshot.sqlite"
         receipt = snapshot.snapshot(history,snap)
@@ -196,6 +211,9 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(result["compressed_rollouts_verified"],2)
         self.assertEqual(result["lineage_bookmarks_verified"],1)
         self.assertTrue(result["local_item_turn_inventory_verified"])
+        self.assertTrue(result["local_text_payloads_verified"])
+        self.assertEqual(result["inherited_turn_count"],1)
+        self.assertEqual(result["inherited_item_count"],1)
         self.assertFalse(result["complete_history_projection_verified"])
 
     def test_bad_lineage_bookmark(self):
@@ -212,6 +230,24 @@ class RolloutTests(unittest.TestCase):
             db.execute("DELETE FROM thread_items")
         self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
         with self.assertRaises(ValueError):
+            self.check()
+
+    def test_changed_projected_content_with_valid_digest(self):
+        self.paginated(items=True,lineage=True)
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.text','different') WHERE item_id='fixture-item'")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError,"projected text payload mismatch"):
+            self.check()
+
+    def test_ancestor_payload_mismatch(self):
+        self.paginated(items=True,lineage=True)
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.content[0].text','different') WHERE item_id='parent-item'")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError,"projected text payload mismatch"):
             self.check()
 
     def test_compressed_trailing_frame_and_bound(self):
@@ -347,6 +383,36 @@ class RolloutTests(unittest.TestCase):
                          "fixture_id":"codex-git-restore","evidence_sha256":sha}])
         self.assertFalse(reopened["restore_verified"])
         print("Combined Codex-Git imported generation evidence:",raw.decode(),"sha256="+sha)
+        output = os.environ.get("BOX_CODEX_FIXTURE_OUTPUT")
+        if output:
+            export = Path(output)
+            export.mkdir(mode=0o700)
+            shutil.copytree(staged,export/"generation")
+            (export/"receipt.json").write_bytes(raw)
+            (export/"receipt.sha256").write_text(sha+"\n")
+            fresh = self.root/"independent"
+            fresh.mkdir(mode=0o700)
+            for name in ("state","staging","decoded"):
+                (fresh/name).mkdir(mode=0o700)
+            again = fresh/"staging"/generation
+            importer.import_bundle(export/"generation",again,digest,"recover",arch,node)
+            independent = generations.Index(fresh/"state",fresh/"staging")
+            independent.initialize()
+            independent.record(generation,digest,"recover",arch,node)
+            decoded_again = json.loads((again/"combined.json").read_bytes())
+            self.assertEqual(decoded_again,decoded)
+            for name in ("codex","worktree"):
+                (fresh/"decoded"/name).mkdir(mode=0o700)
+            for name,data in decoded_again["files"].items():
+                write(fresh/"decoded"/name,base64.b64decode(data,validate=True))
+            second_target = fresh/"restored"
+            second_result = verify.restore_bound_workspace(fresh/"decoded/codex",fresh/"decoded/worktree",second_target,
+                                         decoded_again["capture_sha256"],**decoded_again["bindings"])
+            self.assertEqual(second_result,bound)
+            self.assertEqual(git(second_target,"status","--porcelain=v1"),expected)
+            independent.attach_fixture_evidence(generation,digest,arch,node,(export/"receipt.json").read_bytes(),(export/"receipt.sha256").read_text().strip())
+            self.assertEqual(independent.fixture_evidence(generation,digest,arch,node),reopened)
+            print("Independent exported Codex-Git generation restore and receipt verified")
 
     def test_wrong_digest(self):
         self.args["rollout_digests"][REL_A] = "0"*64

@@ -11,7 +11,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Run standard-library tests
+        env:
+          BOX_CODEX_FIXTURE_OUTPUT: ${{ runner.temp }}/box-codex-fixture-evidence
         run: python3 -B -m unittest discover -s tests -v
+      - name: Retain verified synthetic Codex-Git recovery evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codex-git-recovery-fixture-evidence
+          path: ${{ runner.temp }}/box-codex-fixture-evidence/
+          if-no-files-found: error
+          retention-days: 30
   offline-integrity:
     runs-on: ubuntu-latest
     steps:
