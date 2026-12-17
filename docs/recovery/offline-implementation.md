@@ -185,3 +185,14 @@ The read-only operation rejects missing receipts, identity or digest mismatches
 and corrupted payloads; it neither changes the latest receipt nor authorizes
 restore, installation, backup, rollback, or boot. No new index, media
 operations, automatic fallback, scheduler or recovery authority is introduced.
+
+## Offline import check mode
+
+The existing bundle importer accepts `--check-only` to verify the source,
+independent manifest pin, private destination parent, path separation and any
+existing destination generation without creating or modifying staging. Ansible
+check mode uses this same importer contract in both provision and recover modes,
+including recovery graph preflight when selected. A corrupt existing generation
+or input rejects rather than reporting a successful dry run. This is a point-in-
+time staging integrity check only; it does not authorize writes, verify owner
+signatures, prove dependency closure or permit installation or boot.
