@@ -257,3 +257,20 @@ with a Box scope marker and exact checkpoint, turn and item rows. Original
 history files remain unchanged; the fixture independently verifies the new
 subset against the original rollout pins. Not a native Codex schema or
 replacement database; no complete history, resume or admission claim.
+
+## Native schema layout and persisted output limits
+
+The offline schema bundle contains the ten SQL migrations from Codex 0.177.3,
+revision 58a34cdec07973026e933ce8ee6d436df11d22b9, with their Git blob identities. The reconstruction applies
+those migrations and fills the supported turn metadata, summary item IDs and
+item rows. The Box scope marker remains, no SQLx migration ledger is forged,
+and neither native Rust opening nor resumption is established. The exact
+upstream persistence policy truncates command output and MCP result/error
+*before* writing the rollout. Consequently restoration must preserve the
+stored preview byte-for-byte, not truncate it again or claim to recover lost
+bytes. Accept bounded persisted text command/MCP output (64 KiB) and MCP
+arguments (256 KiB) in the supported shapes; reject oversize inputs. Plan
+items have direct text mapping. Complex command redaction and structured MCP
+remain deferred. The SQL migrations originate from openai/codex (Apache-2.0),
+see the upstream source and license at the pinned revision. No production
+history or original bytes modified.

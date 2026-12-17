@@ -178,6 +178,23 @@ def main():
                 reopened.thaw_admission(crash_token)
         assert (partial/"codex.snapshot").read_bytes()==prior
         assert not (partial/"receipt.json").exists()
+        # Recheck manager evidence through the existing owner gate: a
+        # negative observation must not permit reconciliation or capture.
+        final_token="e"*32
+        assert reopened.try_freeze_idle_for_maintenance(final_token)
+        with patch.object(gate,"units_drained",return_value=False),patch.object(gate,"legacy_dispatchers_drained",return_value=True):
+            try:
+                with gate.owner_scope_fixture(final_token,jobs=reopened,dispatch_root=dispatch,
+                                background_root=tasks,broker_state_dir=broker):
+                    raise AssertionError("unverified supervisor cleanup accepted")
+            except ValueError:
+                pass
+        assert reopened.maintenance_gate_idle(final_token)
+        with patch.object(gate,"units_drained",return_value=True),patch.object(gate,"legacy_dispatchers_drained",return_value=True):
+            with gate.owner_scope_fixture(final_token,jobs=reopened,dispatch_root=dispatch,
+                            background_root=tasks,broker_state_dir=broker):
+                reopened.thaw_admission(final_token)
+        print("Unverified supervisor cleanup defers exact-owner reconciliation")
         print("Abrupt fixture owner exit: durable gate preserved, wrong-owner thaw rejected, incomplete snapshot retained")
         print("Box exact owner gate: real scoped capture/restore, CSMS handoff, conflict and final-recheck deferral passed")
 
