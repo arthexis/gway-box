@@ -160,7 +160,22 @@ def main():
         # Fixture owner explicitly checks the exact surviving gate and
         # incomplete staging. No inference from lock release alone.
         assert reopened.maintenance_gate_idle(crash_token)
-        reopened.thaw_admission(crash_token)
+        # Reacquire existing owner scope; new incompatible work defers thaw.
+        with patch.object(gate,"units_drained",return_value=True),patch.object(gate,"legacy_dispatchers_drained",return_value=True):
+            with background._lock(tasks/"registry.lock",nonblocking=True):
+                try:
+                    with gate.owner_scope_fixture(crash_token,jobs=reopened,dispatch_root=dispatch,
+                                    background_root=tasks,broker_state_dir=broker):
+                        raise AssertionError("reconciliation crossed held owner lock")
+                except BlockingIOError:
+                    pass
+            assert reopened.maintenance_gate_idle(crash_token)
+            with gate.owner_scope_fixture(crash_token,jobs=reopened,dispatch_root=dispatch,
+                            background_root=tasks,broker_state_dir=broker) as proof:
+                assert proof["owner_background_scope_held"] and not proof["backup_admitted"]
+                assert (partial/"codex.snapshot").read_bytes()==prior
+                assert not (partial/"receipt.json").exists()
+                reopened.thaw_admission(crash_token)
         assert (partial/"codex.snapshot").read_bytes()==prior
         assert not (partial/"receipt.json").exists()
         print("Abrupt fixture owner exit: durable gate preserved, wrong-owner thaw rejected, incomplete snapshot retained")

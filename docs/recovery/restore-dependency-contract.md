@@ -243,3 +243,17 @@ Reject stale latest ordinals or rewritten creation/lifecycle evidence. A
 whole-turn inherited prefix remains the only supported lineage view. Native
 MCP, command output truncation, rich media, other events and full projection
 rebuild remain deferred; no source repair or native execution.
+
+## Bounded MCP/command projection and separate reconstruction
+
+The pinned upstream mapping supports an intentionally narrow command subset
+(literal true/false, one unknown parsed action, local canonical file URI,
+small output, no plugin/process or interaction fields) and MCP text results
+without application context, structured content or metadata. Compare full
+projected JSON including duration and status; native redaction, truncation,
+rich content and other command presentations defer. Nothing is executed.
+An explicit rollout-only reconstruction produces a new private SQLite subset
+with a Box scope marker and exact checkpoint, turn and item rows. Original
+history files remain unchanged; the fixture independently verifies the new
+subset against the original rollout pins. Not a native Codex schema or
+replacement database; no complete history, resume or admission claim.
