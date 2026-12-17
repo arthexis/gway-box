@@ -61,3 +61,16 @@ defer while the existing exact owner gate remains held. No real systemd service,
 installed cgroup or production supervisor is tested or changed. A positive
 fixture observation is not production admission. The existing owner release
 path remains unchanged.
+
+## Reconciled Remote owner candidate
+
+The disposable owner boundary now pins Remote #1085 at `652a482b84e59675c94eb0c17b67d2462db480e7`,
+reconciled with owner main `dc1f96e011c225a0fae8ed5e8f2c24e92b985132`.
+Owner [CI 49983921930](https://github.com/arthexis/gway-remote/actions/runs/49983921930)
+passed all 14 jobs, including the isolated exact-owner integration. The prior
+pin `a7f7a038314e78be6371b43290d66d2d6015cc16` and its historical evidence remain in Git.
+AgentOps #227 and CSMS #418 pins are unchanged. The Box workflow independently
+checks the exact new checkout and exercises the existing owner contracts without
+network or execution of AgentOps tasks. This is a draft source candidate, not an
+installed revision, production authority, or approval to merge/deploy any owner
+repository. Live supervisor and private inputs remain separate acceptance gaps.
