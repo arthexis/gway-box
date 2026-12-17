@@ -29,3 +29,11 @@ observations are simulated, no owner executor runs, and no global writer fence
 or production admission is claimed. Owner candidates remain unmerged; exact
 same-owner live adoption, abnormal-exit reconciliation and runtime acceptance
 are separate. No new permissions or locks are introduced.
+
+The exact owner fixture now exits abruptly in a child process during a private
+capture. On reopening the existing Jobs ledger, the owned admission gate
+survives despite process-scoped lock release, takeover and foreign thaw are
+rejected, and the unsealed partial capture is preserved. The disposable owner
+explicitly checks the retained gate and incomplete capture before using the
+existing exact-owner thaw. This is a real process exit, not proof of installed
+supervisor/cgroup cleanup or production recovery authority.

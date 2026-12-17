@@ -184,6 +184,10 @@ class GenerationTests(unittest.TestCase):
             retained.retain_fixture_export(export,"one",digest,"arm64","gway-001","0"*64)
         self.assertEqual(retained.history(),[])
         self.assertFalse((stage/"one").exists())
+        # Simulate interruption after integrity receipt but before detached evidence attachment.
+        shutil.copytree(export/"generation",stage/"one")
+        retained.record("one",digest,"recover","arm64","gway-001")
+        self.assertEqual(retained.fixture_evidence("one",digest,"arm64","gway-001")["fixture_evidence"],[])
         result = retained.retain_fixture_export(export,"one",digest,"arm64","gway-001",sha)
         self.assertEqual(retained.retain_fixture_export(export,"one",digest,"arm64","gway-001",sha),result)
         shutil.rmtree(export)

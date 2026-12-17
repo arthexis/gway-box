@@ -264,9 +264,11 @@ jobs:
           test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 819a5313b146b935cc6a9c11d87eba399b730d0c
           mkdir -m 700 "$RUNNER_TEMP/box-boundary-wheels"
           python3 -m pip wheel --disable-pip-version-check --no-cache-dir --wheel-dir "$RUNNER_TEMP/box-boundary-wheels" ./acquisition/csms-boundary
+          (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum -- *.whl > SHA256SUMS)
           python3 -m venv "$RUNNER_TEMP/box-boundary-venv"
       - name: Install offline and compose existing owner boundaries
         run: |
           PYTHON="$RUNNER_TEMP/box-boundary-venv/bin/python"
+          (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum --strict -c SHA256SUMS)
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -m pip install --no-index --find-links "$RUNNER_TEMP/box-boundary-wheels" ocpp-csms
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PYTHONPATH=$PWD/acquisition/remote-boundary:$PWD/acquisition/agent-boundary:$PWD/acquisition/csms-boundary/src" "$PYTHON" -B tests/integration/owner_boundary.py
