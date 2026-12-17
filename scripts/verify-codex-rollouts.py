@@ -82,6 +82,34 @@ def document(raw):
         raise ValueError("invalid staged JSON") from None
 
 
+def text_projection(item):
+    """Pinned core TurnItem to v2 payload, simple text-only subset."""
+    kind = item["type"]
+    content = item.get("content")
+    if type(content) is not list:
+        raise ValueError("unsupported item content")
+    if kind == "AgentMessage":
+        extras = ("moderation","phase","memory_citation","delivery","questions")
+        if (set(item) - {"type","id","content",*extras}
+                or any(item.get(key) is not None for key in extras)
+                or any(type(part) is not dict or set(part) != {"type","text"}
+                       or part["type"] != "Text" or type(part["text"]) is not str for part in content)):
+            raise ValueError("unsupported agent message projection")
+        return {"type":"agentMessage","id":item["id"],
+                "text":"".join(part["text"] for part in content),
+                "moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None}
+    if kind == "UserMessage":
+        if (set(item) - {"type","id","content","client_id"}
+                or item.get("client_id") is not None and type(item["client_id"]) is not str
+                or any(type(part) is not dict or set(part) - {"type","text","text_elements"}
+                       or part.get("type") != "text" or type(part.get("text")) is not str
+                       or part.get("text_elements",[]) != [] for part in content)):
+            raise ValueError("unsupported user message projection")
+        return {"type":"userMessage","id":item["id"],"clientId":item.get("client_id"),
+                "content":[{"type":"text","text":part["text"],"textElements":[]} for part in content]}
+    raise ValueError("unsupported item projection")
+
+
 def verify(root, *, index_digest, recorded_home, recorded_workspace,
            issue, at, account_digest, policy_digest, journal_digest, rollout_digests,
            history_digest=None, verify_item_inventory=False):
@@ -124,6 +152,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     projected = {}
     lineage = {}
     expected_items = []
+    expected_payloads = {}
     expected_turns = []
     compressed_count = 0
     total_decoded = 0
@@ -174,7 +203,9 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             if ordinal == 0:
                 if (row["type"] != "session_meta" or payload.get("id") != identity
                         or payload.get("cwd") != cwd or payload.get("history_mode", "legacy") not in ("legacy", "paginated")
-                        or payload.get("subagent_history_start_ordinal") is not None):
+                        or payload.get("subagent_history_start_ordinal") is not None
+                        or payload.get("inherited_history_visibility") not in (None,"all")
+                        or payload.get("forked_from_ordinal_exclusive") is not None):
                     raise ValueError("rollout metadata mismatch or unsupported history mode")
                 mode = payload.get("history_mode", "legacy")
                 base = payload.get("history_base")
@@ -213,10 +244,15 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                     item = payload.get("item")
                     if (tid not in local_turns or local_turns[tid][2] is not None
                             or payload.get("thread_id") != identity or type(item) is not dict
-                            or item.get("type") not in ("userMessage","agentMessage")
+                            or item.get("type") not in ("UserMessage","AgentMessage")
                             or type(item.get("id")) is not str or not item["id"]):
                         raise ValueError("unsupported completed item")
-                    expected_items.append((identity, tid, item["id"], first_ordinal + ordinal, item["type"]))
+                    projection = text_projection(item)
+                    key = (identity, tid, item["id"])
+                    if key in expected_payloads:
+                        raise ValueError("repeated item snapshots unsupported")
+                    expected_payloads[key] = projection
+                    expected_items.append((*key, first_ordinal + ordinal, projection["type"]))
                 else:
                     raise ValueError("unsupported projection event")
             if identity == thread and row["type"] == "event_msg" and payload.get("turn_id") == turn:
@@ -261,6 +297,32 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             if not 0 <= offset < len(ends) or ends[offset] != base["end_byte_offset"]:
                 raise ValueError("ancestor bookmark mismatch")
             base = ancestor
+    # Verify visible inherited prefix, excluding later ancestor suffix.
+    segments = []
+    inherited_turns = inherited_items = 0
+    if verify_item_inventory and thread in lineage:
+        current, cutoff = thread, None
+        while True:
+            ancestor, start, ends = lineage[current]
+            end = start + len(ends) if cutoff is None else cutoff
+            segments.append((current, start, end))
+            if ancestor is None:
+                break
+            current, cutoff = ancestor["thread_id"], ancestor["end_ordinal_exclusive"]
+        segments.reverse()
+        visible = set()
+        for owner, start, end in segments:
+            local = [row for row in expected_turns if row[0]==owner and start<=row[2]<end]
+            if any(row[4]>=end or row[1] in visible for row in local):
+                raise ValueError("ambiguous or partial inherited turn")
+            ids = {row[1] for row in local}
+            visible.update(ids)
+            items = [row for row in expected_items if row[0]==owner and start<=row[3]<end]
+            if any(row[1] not in ids for row in items):
+                raise ValueError("inherited item without visible complete turn")
+            if owner != thread:
+                inherited_turns += len(local)
+                inherited_items += len(items)
     # A fully materialized projection must agree with the
     # actual JSONL byte offsets, ordinal, and exact completed dispatch turn.
     # Explicit staged filename is a mapping, not discovery of Codex storage.
@@ -287,13 +349,24 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                 actual_turns = db.execute("SELECT thread_id,turn_id,rollout_ordinal,rollout_byte_offset,"
                     "rollout_end_ordinal,rollout_end_byte_offset,status,error_json FROM thread_turns LIMIT ?",
                     (MAX_ROWS+1,)).fetchall()
-                actual_items = db.execute("SELECT thread_id,turn_id,item_id,rollout_ordinal,item_type FROM thread_items LIMIT ?",
+                actual_items = db.execute("SELECT thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json FROM thread_items LIMIT ?",
                     (MAX_ROWS+1,)).fetchall()
                 if (len(expected_turns) > MAX_ROWS or len(expected_items) > MAX_ROWS
                         or sorted(actual_turns) != sorted(expected_turns)
-                        or sorted(actual_items) != sorted(expected_items)
+                        or sorted(row[:5] for row in actual_items) != sorted(expected_items)
                         or len(set(expected_items)) != len(expected_items)):
                     raise ValueError("projected inventory mismatch")
+                for row in actual_items:
+                    if type(row[5]) is not str or document(row[5]) != expected_payloads[row[:3]]:
+                        raise ValueError("projected text payload mismatch")
+                for owner,start,end in segments:
+                    actual = db.execute("SELECT turn_id,item_id,rollout_ordinal FROM thread_items "
+                        "WHERE thread_id=? AND rollout_ordinal>=? AND rollout_ordinal<?",
+                        (owner,start,end)).fetchall()
+                    expected = sorted((row[1],row[2],row[3]) for row in expected_items
+                                      if row[0]==owner and start<=row[3]<end)
+                    if sorted(actual) != expected:
+                        raise ValueError("visible inherited item mismatch")
         read(root, history.name, history_digest, 32 * 1024 * 1024)
     elif history_digest is not None:
         raise ValueError("unexpected history snapshot")
@@ -307,6 +380,8 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             "account_digest_matched": True, "projection_checkpoint_verified": bool(projected),
             "complete_history_projection_verified": False,
             "local_item_turn_inventory_verified": bool(projected and verify_item_inventory),
+            "local_text_payloads_verified": bool(projected and verify_item_inventory),
+            "inherited_turn_count": inherited_turns, "inherited_item_count": inherited_items,
             "lineage_bookmarks_verified": len([1 for base,_,_ in lineage.values() if base is not None]),
             "compressed_rollouts_verified": compressed_count, "resume_authorized": False,
             "lease_reconciled": False, "original_process_cleanup_verified": False,

@@ -216,3 +216,17 @@ Git state and paginated compressed lineage, then attaches and reopens a
 developer-continuation fixture receipt using the existing index. The
 fixture encoding is not a production packaging format; CI logs retain
 only the receipt/digests, not private data. Owner integration remains pending.
+
+## Text payload and inherited segment checks; independent fixture retention
+
+Pinned upstream core TurnItem variants are PascalCase, unlike projected v2
+ThreadItemPayload variants. Validate the actual text-only transformation from
+[upstream item.rs](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/app-server-protocol/src/protocol/v2/item.rs)
+for simple UserMessage and AgentMessage, including concatenation and empty text spans.
+Compare projected JSON objects, not just IDs. Rich metadata, repeated updates,
+other item types and mid-turn forks defer. Ancestor ranges use the exact
+bookmark and local projection rows, with whole completed turns only. The fixture
+includes a visible parent prefix and excluded suffix. No full projector claim.
+Retain the combined synthetic bundle and detached receipt for 30 days after
+independent reimport and second workspace restoration; no live session data,
+new grants, production image, reservation mutation or resume.
