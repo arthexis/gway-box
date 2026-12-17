@@ -110,6 +110,30 @@ class Index:
                           VALUES (?,?,?,?,?,?)""", (generation, digest, *identity, time.time_ns()))
         return True
 
+    def verify_generation(self, generation, digest, mode, architecture, node=None):
+        """Reverify an explicitly named retained receipt, not a fallback selection.
+
+        The expected digest is independently supplied by the caller. The
+        historical receipt, identity and current staged bytes must all match.
+        Never alter receipts, select another generation, or authorize recovery.
+        """
+        self.generation_id(generation)
+        identity = self.identity(mode, architecture, node)
+        if type(digest) is not str or not bundle.HEX.fullmatch(digest):
+            raise ValueError("independent manifest digest required")
+        with self.transaction(readonly=True) as db:
+            row = db.execute(
+                "SELECT digest,mode,architecture,node,verified_ns FROM generations WHERE generation=?",
+                (generation,)).fetchone()
+        if row is None or row[:4] != (digest, *identity):
+            raise ValueError("matching historical receipt required")
+        bundle.verify(self.staging / generation, digest, mode, architecture, node)
+        return {"generation": generation, "manifest_sha256": digest,
+                "verified_ns": row[4], "status": "staged-integrity-verified",
+                "selection": "explicit", "boot_tested": False,
+                "production_last_good": False, "restore_verified": False,
+                "backup_admitted": False, "install_authorized": False}
+
     def latest(self, mode, architecture, node=None):
         identity = self.identity(mode, architecture, node)
         with self.transaction(readonly=True) as db:
