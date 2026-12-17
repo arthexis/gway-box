@@ -75,7 +75,10 @@ def main(wheelhouse, acquisition_receipt):
                            timeout=30,stdout=subprocess.DEVNULL)
         subprocess.run([str(python), "-B", str(ROOT / "tests/integration/csms_reports_restore_replay.py")],
                        env=env, check=True, timeout=120)
-        subprocess.run([str(python), "-B", str(ROOT / "tests/integration/reports_replication_restore.py")],
+        tested_revision = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, timeout=10).strip()
+        subprocess.run([str(python), "-B", str(ROOT / "tests/integration/reports_replication_restore.py"),
+                        tested_revision, str(acquisition_receipt.resolve())],
                        env=env, check=True, timeout=120)
         try:
             installer.install_wheels(staged,destination,digest,"arm64")

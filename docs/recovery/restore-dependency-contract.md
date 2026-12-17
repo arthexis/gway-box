@@ -110,3 +110,35 @@ receipts; automatic attachment of actual integration evidence to an actual
 recovery generation remains a separate gate.
 
 The real wheelset acquisition explicitly requests the pinned Reports `web` extra for Collector imports. All resulting wheels are included in the existing hashed acquisition receipt; offline installation does not download dependencies. The initial missing-FastAPI CI failure is retained as historical evidence.
+
+## Binding actual replay evidence to an exact disposable generation
+
+The ARM64 Reports fixture now builds and independently imports a recovery
+bundle containing the actual warehouse, forwarder and Collector snapshots,
+the existing inventory and graph, and the wheel acquisition receipt. It
+uses a fixture-only node ID and an explicitly nonbootable marker. The three
+restores read the imported payloads, not the original snapshots. Only after
+all replay and rejection assertions does it attach the detached receipt to
+the existing generation index and reverify after reopen. CI logs the exact
+receipt and SHA-256 with the tested Git checkout revision (which can be the
+PR merge checkout rather than the PR head). The wheel receipt is manifest-bound.
+No independent signature, production restore, actual node, media or admission
+is implied. CI fixture files are temporary; the log is retained under normal
+CI retention, not an independently durable production archive.
+
+## Codex/AgentOps dependent state (source-only P1/P2)
+
+The pinned owner [session inventory](https://github.com/arthexis/gway-agent-ops/blob/c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c/scripts/review_agent_sessions.py)
+reads state_5.sqlite thread IDs, parent IDs and archived state. Box now
+verifies that limited topology against the exact digest of a private restored
+standalone snapshot, using native SQLite capture and restore fixtures. It
+rejects missing parents, duplicates, cycles, wrong digest and sidecars;
+never reads prompts, resumes a thread, starts Codex or changes any lease.
+No claim of compatibility with all Codex database versions or session
+rollout formats. Primary and AgentOps CODEX_HOME require independent owner
+inventory, exact account/workspace/rollout binding and known writer boundary.
+The owner [App Server journal](https://github.com/arthexis/gway-agent-ops/blob/c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c/gway_agent_ops/app_server_journal.py)
+and [recovery](https://github.com/arthexis/gway-agent-ops/blob/c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c/gway_agent_ops/app_server_recovery.py)
+are authoritative for dispatch evidence; copied history cannot release a
+reservation or resume an in-flight RPC. The owner draft maintenance boundary
+is still not wired to Box; live owner state and auth are excluded from tests.

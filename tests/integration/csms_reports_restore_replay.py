@@ -10,10 +10,12 @@ from pathlib import Path
 import socket
 import sqlite3
 import tempfile
+from unittest.mock import patch
 
 from ocpp_csms.evidence.store import EventStore
 from ocpp_csms.export_contract import export_contract
 from ocpp_csms.schema import DATABASE_FILENAME, source_id
+from ocpp_csms.node_identity import configured_node_id
 from ocpp_reports.follow import follow, source_cursor
 from ocpp_reports.ingest import ingest_page
 from ocpp_reports.transaction_projection import current_transactions
@@ -170,7 +172,11 @@ def main():
         assert ahead.read_bytes() == before
         # Identity mismatch and missing evidence must also fail before replay.
         other = root / "other"
-        EventStore(other)
+        config = root / "other-node.toml"
+        config.write_text('[node]\nid = "fixture-other"\n')
+        with patch("ocpp_csms.schema.configured_node_id", lambda: configured_node_id(config)):
+            EventStore(other)
+        assert source_id(other) != identity
         try:
             validate_replay_prefix(other, ahead, identity)
         except ValueError:

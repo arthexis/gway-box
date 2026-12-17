@@ -2,6 +2,9 @@
 from contextlib import closing
 import importlib.util
 import json
+import hashlib
+import shutil
+import sys
 import os
 from pathlib import Path
 import socket
@@ -31,6 +34,9 @@ def load(name):
 
 snapshot = load("snapshot-sqlite")
 restore = load("restore-sqlite")
+builder = load("build-offline-bundle")
+importer = load("import-offline-bundle")
+generations = load("staged-generation-index")
 ENDPOINT = "https://collector.invalid/api/replication"
 
 
@@ -131,7 +137,44 @@ def rejected(callback):
     raise AssertionError("incompatible recovery accepted")
 
 
-def main():
+def stage_generation(root, snapshots, acquisition_receipt):
+    """Seal the exact disposable snapshots that will be restored, not a marker alone."""
+    source, staging, index_state = (root / name for name in
+                                    ("bundle-input", "generations", "index-state"))
+    for directory in (source, staging, index_state):
+        directory.mkdir(mode=0o700)
+    node = "gway-fixture"
+    generation = "reports-replay-1"
+    data = json.loads((ROOT / "docs/recovery/gway-001.resources.json").read_bytes())
+    plan = json.loads((ROOT / "docs/recovery/gway-001.dependencies.json").read_bytes())
+    data["box_id"] = plan["box_id"] = node
+    (source / "recovery").mkdir(mode=0o700)
+    (source / "recovery/inventory.json").write_text(json.dumps(data))
+    (source / "recovery/dependencies.json").write_text(json.dumps(plan))
+    (source / "fixture.img").write_bytes(b"Disposable marker only; not a boot image")
+    (source / "plan.json").write_text(json.dumps({"fixture": "reports-replay"}))
+    shutil.copyfile(acquisition_receipt, source / "acquisition.json")
+    entries = [{"path": "fixture.img", "role": "recovery-image"},
+               {"path": "plan.json", "role": "restore-plan"},
+               *({"path": name, "role": "metadata"} for name in
+                 ("recovery/inventory.json", "recovery/dependencies.json", "acquisition.json"))]
+    for name, (path, expected_digest) in snapshots.items():
+        shutil.copyfile(path, source / name)
+        assert hashlib.sha256((source / name).read_bytes()).hexdigest() == expected_digest
+        entries.append({"path": name, "role": "metadata"})
+    built = root / "built-generation"
+    digest = builder.build(source, built, {"schema_version": 1, "mode": "recover",
+                "architecture": "arm64", "source_node": node, "artifacts": entries})["manifest_sha256"]
+    staged = staging / generation
+    assert importer.import_bundle(built, staged, digest, "recover", "arm64", node)["status"] == "bundle-imported"
+    index = generations.Index(index_state, staging)
+    index.initialize()
+    assert index.record(generation, digest, "recover", "arm64", node)
+    assert not index.fixture_evidence(generation, digest, "arm64", node)["fixture_evidence"]
+    return index, generation, digest, node, staged
+
+
+def main(source_revision, acquisition_receipt):
     if os.geteuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("non-root isolated network namespace required")
     with tempfile.TemporaryDirectory(prefix="box-replication-") as tmp:
@@ -180,12 +223,16 @@ def main():
         fd = take(collector, final_collector)
         receipt_before = rows(collector, "SELECT * FROM collector_receipts ORDER BY source_id")
 
+        # Bind the exact captured inputs to an independently imported generation.
+        index, generation, digest, node, staged = stage_generation(root, {
+            "warehouse.sqlite": (late_warehouse, ld), "forwarder.sqlite": (old_state, sd),
+            "collector.sqlite": (final_collector, fd)}, acquisition_receipt)
         # Restore sender queue, earlier ACK and newer collector independently.
         rw, rs, rc = (root / name for name in ("restored-warehouse.sqlite",
                      "restored-state.sqlite", "restored-collector.sqlite"))
-        restore.restore(late_warehouse, rw, ld)
-        restore.restore(old_state, rs, sd)
-        restore.restore(final_collector, rc, fd)
+        restore.restore(staged / "warehouse.sqlite", rw, ld)
+        restore.restore(staged / "forwarder.sqlite", rs, sd)
+        restore.restore(staged / "collector.sqlite", rc, fd)
         assert validate_pair(rw, rs, rc, "node-a") == last
         # Retry the exact outstanding batch: owner ACK advances, collector
         # immutable rows and receipt freshness are unchanged.
@@ -215,8 +262,26 @@ def main():
         follow(rw, data_b, once=True)
         rejected(lambda: local_evidence_source(rw))
         assert collector_prefix(rc, "node-b") == other
+        # Publish only after every positive and negative fixture assertion.
+        evidence = {"schema_version": 1, "scope": "disposable-fixture",
+                    "generation": generation, "manifest_sha256": digest,
+                    "source_node": node, "architecture": "arm64",
+                    "group_id": "reports-replay", "fixture_id": "replication-replay",
+                    "source_revision": source_revision, "outcome": "passed"}
+        raw = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+        evidence_sha = hashlib.sha256(raw).hexdigest()
+        args = (generation, digest, "arm64", node)
+        assert index.attach_fixture_evidence(*args, raw, evidence_sha)
+        assert not index.attach_fixture_evidence(*args, raw, evidence_sha)
+        reopened = generations.Index(index.state, index.staging)
+        result = reopened.fixture_evidence(*args)
+        assert result["fixture_evidence"] == [{"group_id": "reports-replay",
+                  "fixture_id": "replication-replay", "evidence_sha256": evidence_sha}]
+        assert not result["restore_verified"] and not result["production_last_good"]
+        # Only synthetic fixture identifiers and digests go into CI logs.
+        print("Bound real restore fixture evidence:", raw.decode(), "sha256=" + evidence_sha)
         print("Real Reports restored queue/ACK/collector: lost ACK replay, immutable history, receipt freshness, two-source isolation and incompatible skew rejection passed")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1], Path(sys.argv[2]))
