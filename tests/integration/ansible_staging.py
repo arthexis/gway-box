@@ -158,7 +158,7 @@ def main():
             assert not Path(invalid["box_stage_destination"]).exists()
             signature = fixture.signatures/"gway-guide.sig"
             saved = signature.read_bytes()
-            signature.write_bytes(b"\\x00"*64)
+            signature.write_bytes(bytes(64))
             for extra in (("--check",), ()):
                 assert strict_run(invalid, *extra, check=False).returncode != 0
                 assert not Path(invalid["box_stage_destination"]).exists()
