@@ -308,6 +308,8 @@ class RolloutTests(unittest.TestCase):
         decoded = json.loads((staged/"combined.json").read_bytes())
         restored = self.root/"decoded"
         restored.mkdir(mode=0o700)
+        for name in ("codex", "worktree"):
+            (restored/name).mkdir(mode=0o700)
         # Paths are exact fixture inputs, no generic archive extractor.
         self.assertEqual(set(decoded["files"]),set(files))
         self.assertEqual(decoded["bindings"],self.args)
