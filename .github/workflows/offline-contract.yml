@@ -291,7 +291,9 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = 58a34cdec07973026e933ce8ee6d436df11d22b9
           rustup show
-          cargo fetch --locked
+          python3 -B "$GITHUB_WORKSPACE/tests/integration/normalize_codex_release_lock.py" "$PWD"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          git diff --stat -- Cargo.lock
           mkdir -p thread-store/tests
           cp "$GITHUB_WORKSPACE/tests/integration/box_native_history.rs" thread-store/tests/box_native_history.rs
       - name: Generate private synthetic recovery subset

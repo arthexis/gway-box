@@ -285,3 +285,11 @@ persisted item payloads using native serde and CoreTurnItem conversion. Native
 acceptance concerns only the supported fixture subset, not a live session or
 complete history. Structured MCP content without app context/metadata and
 Reasoning records have direct bounded projection. No Codex agent or tool is run.
+
+The upstream 0.177.3 release manifest declares its release version while the
+committed Cargo.lock retains 0.0.0 for its 180 source-less packages. CI fixes
+only those local version fields in its disposable checkout, checks that all
+other parsed lock fields (including external checksums, sources, revisions and
+dependency lists) remain identical, and still requires cargo fetch and test
+with --locked. If any other resolution change is required, acceptance fails.
+This is a release-metadata reconciliation, not a dependency update.
