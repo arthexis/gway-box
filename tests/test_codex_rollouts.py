@@ -187,7 +187,7 @@ class RolloutTests(unittest.TestCase):
                 db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (B,parent_size,len(parent_parts)))
                 for tid,begin,end in (("parent-turn",1,3),("excluded-turn",4,6)):
                     db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)",(B,tid,begin,sum(map(len,parent_parts[:begin])),end,sum(map(len,parent_parts[:end+1])),"completed",None))
-                db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","textElements":[]}]})))
+                db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","text_elements":[]}]})))
                 db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"excluded-turn","excluded-item",5,"agentMessage",json.dumps({"type":"agentMessage","id":"excluded-item","text":"excluded suffix","moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None})))
             db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, start+1, len(parts[0]), start+len(parts)-1, sum(map(len,parts)), "completed", None))
             if items:

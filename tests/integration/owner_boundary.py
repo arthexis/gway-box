@@ -194,6 +194,67 @@ def main():
             with gate.owner_scope_fixture(final_token,jobs=reopened,dispatch_root=dispatch,
                             background_root=tasks,broker_state_dir=broker):
                 reopened.thaw_admission(final_token)
+        # Exercise the existing owner parser against disposable OS evidence.
+        observation_token="f"*32
+        assert reopened.try_freeze_idle_for_maintenance(observation_token)
+        cgroups=root/"fixture-cgroups"
+        uid=os.geteuid()
+        manager=cgroups/"user.slice"/("user-%d.slice"%uid)/("user@%d.service"%uid)
+        unit=manager/"app.slice"/("gway-exec-"+"1"*32+".service")
+        unit.mkdir(parents=True,mode=0o700)
+        events=unit/"cgroup.events"
+        observations={"manager":"","legacy":"","failure":None}
+        actual_run=subprocess.run
+        def observe(command,*args,**kwargs):
+            if command[:3]==["systemctl","--user","list-units"]:
+                assert command[-1]=="gway-exec-*.service" and kwargs["timeout"]==5
+                if observations["failure"]=="manager":
+                    raise subprocess.TimeoutExpired(command,5)
+                return subprocess.CompletedProcess(command,0,observations["manager"],"")
+            if command==["ps","-u",str(uid),"-o","args="]:
+                if observations["failure"]=="legacy":
+                    raise subprocess.CalledProcessError(1,command)
+                return subprocess.CompletedProcess(command,0,observations["legacy"],"")
+            return actual_run(command,*args,**kwargs)
+        with (patch.object(gate.w,"CGROUP_ROOT",cgroups),
+              patch.object(gate.w,"_cgroup_identity",return_value=("fixture-boot","fixture-ns")),
+              patch.object(gate.w,"user_manager_env",return_value={"PATH":"/usr/bin"}),
+              patch.object(gate.subprocess,"run",side_effect=observe)):
+            def status():
+                result=gate.maintenance_scope_status(observation_token,jobs=reopened,broker_state_dir=broker)
+                assert not result["backup_admitted"]
+                assert reopened.maintenance_gate_idle(observation_token)
+                return result
+            # Empty manager output cannot override residual kernel work.
+            for content in ("populated 1\n","frozen 0\n","populated 0\npopulated 1\n"):
+                events.write_text(content)
+                assert not status()["remote_scope_ready"]
+                try:
+                    with gate.owner_scope_fixture(observation_token,jobs=reopened,dispatch_root=dispatch,
+                                    background_root=tasks,broker_state_dir=broker):
+                        raise AssertionError("unproven cgroup cleanup accepted")
+                except ValueError:
+                    pass
+            events.unlink()
+            assert not status()["remote_scope_ready"]
+            events.write_text("populated 0\n")
+            observations["manager"]=unit.name+" loaded active running fixture"
+            assert not status()["remote_scope_ready"]
+            observations["manager"]=""
+            observations["legacy"]="python -m gway_remote.node_exec_protocol"
+            assert not status()["remote_scope_ready"]
+            observations["legacy"]=""
+            for failure in ("manager","legacy"):
+                observations["failure"]=failure
+                assert not status()["remote_scope_ready"]
+            observations["failure"]=None
+            assert status()["remote_scope_ready"]
+        # Fixture-only exact-owner release, not production authorization.
+        with patch.object(gate,"units_drained",return_value=True),patch.object(gate,"legacy_dispatchers_drained",return_value=True):
+            with gate.owner_scope_fixture(observation_token,jobs=reopened,dispatch_root=dispatch,
+                            background_root=tasks,broker_state_dir=broker):
+                reopened.thaw_admission(observation_token)
+        print("Actual owner observation parser: manager/cgroup disagreement, missing and malformed events, legacy process and unavailable observations defer")
         print("Unverified supervisor cleanup defers exact-owner reconciliation")
         print("Abrupt fixture owner exit: durable gate preserved, wrong-owner thaw rejected, incomplete snapshot retained")
         print("Box exact owner gate: real scoped capture/restore, CSMS handoff, conflict and final-recheck deferral passed")

@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from test_codex_rollouts import RolloutTests, verify, line, A, TURN, REL_A
+from test_codex_rollouts import RolloutTests, verify, line, A, TURN, REL_A, REL_B
 
 def main():
     out=Path(sys.argv[1]).resolve()
@@ -29,7 +29,8 @@ def main():
         fixture.write_rollout(REL_A,fixture.lines)
         # Export core items for independent native serde/projection comparison.
         core={}
-        for row in fixture.lines:
+        ancestor_rows = [json.loads(line) for line in (fixture.stage/REL_B).read_bytes().splitlines()]
+        for row in ancestor_rows + fixture.lines:
             item=row["payload"].get("item")
             if item:
                 core[item["id"]]=item

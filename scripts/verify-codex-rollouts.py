@@ -134,7 +134,7 @@ def text_projection(item):
                        or part.get("text_elements",[]) != [] for part in content)):
             raise ValueError("unsupported user message projection")
         return {"type":"userMessage","id":item["id"],"clientId":item.get("client_id"),
-                "content":[{"type":"text","text":part["text"],"textElements":[]} for part in content]}
+                "content":[{"type":"text","text":part["text"],"text_elements":[]} for part in content]}
     raise ValueError("unsupported item projection")
 
 

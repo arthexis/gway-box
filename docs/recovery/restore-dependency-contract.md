@@ -293,3 +293,9 @@ other parsed lock fields (including external checksums, sources, revisions and
 dependency lists) remain identical, and still requires cargo fetch and test
 with --locked. If any other resolution change is required, acceptance fails.
 This is a release-metadata reconciliation, not a dependency update.
+
+Native serde acceptance exposed the actual nested UserInput text field as
+`text_elements`, not `textElements`. Both reconstruction and independent
+fixture expectations use the pinned native spelling. The native test now
+compares every reconstructed item, including both ancestor items, directly
+against its original CoreTurnItem as well as the native serde round trip.

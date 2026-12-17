@@ -44,15 +44,14 @@ async fn box_native_reconstructed_subset() {
         let raw: String = row.get("item_json");
         let payload: ThreadItemPayload = serde_json::from_str(&raw).unwrap();
         let value: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(serde_json::to_value(payload).unwrap(), value);
-        if let Some(item) = core.get(&id) {
-            let native: TurnItem = serde_json::from_value(item.clone()).unwrap();
-            let projected = ThreadItemPayload::from(native);
-            assert_eq!(serde_json::to_value(projected).unwrap(), value);
-            compared += 1;
-        }
+        assert_eq!(serde_json::to_value(payload).unwrap(), value, "native serde: {id}");
+        let item = core.get(&id).expect("each reconstructed item has a source");
+        let native: TurnItem = serde_json::from_value(item.clone()).unwrap();
+        let projected = ThreadItemPayload::from(native);
+        assert_eq!(serde_json::to_value(projected).unwrap(), value, "native projection: {id}");
+        compared += 1;
     }
-    assert_eq!(compared, 5);
+    assert_eq!(compared, 7);
     let ok = sqlx::query_scalar::<_, String>("PRAGMA integrity_check").fetch_one(&pool).await.unwrap();
     assert_eq!(ok,"ok");
     let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success=1 ORDER BY version")
