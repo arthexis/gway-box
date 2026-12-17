@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 import hashlib
+import io
 import importlib.util
 import json
 from pathlib import Path
@@ -72,6 +74,45 @@ class GenerationTests(unittest.TestCase):
         (self.staging/"two"/"image.bin").write_bytes(b"corrupt")
         with self.assertRaises(ValueError):
             self.index.latest("provision","arm64")
+
+    def test_explicit_older_generation_no_automatic_fallback(self):
+        node = "gway-001"
+        first = self.create("one", data=b"first", node=node)
+        second = self.create("two", data=b"second", node=node)
+        for generation, digest in (("one", first), ("two", second)):
+            self.index.record(generation, digest, "recover", "arm64", node)
+        (self.staging/"two"/"image.bin").write_bytes(b"corrupt")
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with self.assertRaises(ValueError):
+            self.index.latest("recover", "arm64", node)
+        result = self.index.verify_generation("one", first, "recover", "arm64", node)
+        self.assertEqual(result["selection"], "explicit")
+        self.assertEqual(result["generation"], "one")
+        for flag in ("boot_tested", "production_last_good", "restore_verified",
+                     "backup_admitted", "install_authorized"):
+            self.assertFalse(result[flag])
+        for args in (("one", second, "recover", "arm64", node),
+                     ("one", first, "recover", "arm64", "gway-003"),
+                     ("one", first, "recover", "amd64", node),
+                     ("one", first, "provision", "arm64", None),
+                     ("missing", first, "recover", "arm64", node),
+                     ("two", second, "recover", "arm64", node)):
+            with self.assertRaises(ValueError):
+                self.index.verify_generation(*args)
+        cli_spec = importlib.util.spec_from_file_location("box_cli", root/"scripts/gway-box.py")
+        cli = importlib.util.module_from_spec(cli_spec)
+        cli_spec.loader.exec_module(cli)
+        argv = ["backup", "verify-generation", "--state-directory", str(self.state),
+                "--staging-directory", str(self.staging), "--generation", "one",
+                "--manifest-sha256", first, "--architecture", "arm64", "--source-node", node]
+        for expected, args in ((0, argv), (2, argv[:-1]+["gway-003"])):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cli.main(args), expected)
+            self.assertEqual(json.loads(out.getvalue())["status"],
+                             "staged-integrity-verified" if expected == 0 else "rejected")
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+        self.assertEqual(self.index.history()[0]["generation"], "two")
 
     def test_recovery_scope(self):
         self.index.record("one",self.create("one",node="gway-001"),"recover","arm64","gway-001")

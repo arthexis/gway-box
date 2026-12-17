@@ -166,3 +166,22 @@ no new store, scheduler, signature, production admission or retention guarantee
 on any installed node. CI exercises a disposable store only. The owner boundary
 CI also acquires CSMS wheels before network isolation and installs offline;
 private signed owner archives/base image are still required for P4.
+
+## Explicit retained-generation verification
+
+If the newest staged generation fails integrity verification, the existing
+index continues to fail closed rather than silently selecting an older one.
+An operator may independently authenticate the older manifest digest and
+explicitly reverify its existing receipt and staged bytes:
+
+```sh
+python3 -B scripts/gway-box.py backup verify-generation \\
+  --state-directory /private/state --staging-directory /private/staging \\
+  --generation REVIEWED_ID --manifest-sha256 TRUSTED_SHA256 \\
+  --architecture arm64 --source-node gway-001
+```
+
+The read-only operation rejects missing receipts, identity or digest mismatches
+and corrupted payloads; it neither changes the latest receipt nor authorizes
+restore, installation, backup, rollback, or boot. No new index, media
+operations, automatic fallback, scheduler or recovery authority is introduced.
