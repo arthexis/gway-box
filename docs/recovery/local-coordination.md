@@ -89,3 +89,14 @@ owner-managed; the Box CLI cannot promote CI evidence, an observation,
 or a successful staging verifier into a production reservation. No owner
 main merge, live caller, new authority, permissions, or deployment is
 authorized by this CLI change.
+
+## Durable redacted deferral reasons
+
+New disposable reference journals use schema v2, adding an optional enumerated
+reason to deferred/skipped maintenance receipts. An identical request/outcome/
+reason is idempotent; changing any of them is rejected. History reports only
+allowlisted reason codes or null, never free-form diagnostics. Existing v1
+journals remain readable and retain legacy reasonless operations; no implicit
+migration or retrospective reason inference is permitted. This is the existing
+reference journal, not an additional owner reservation or live scheduler.
+No CLI write operation, timer or installed-state migration is introduced.
