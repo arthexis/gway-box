@@ -156,6 +156,14 @@ class Index:
                                   evidence_raw, expected_evidence_digest):
         self.generation_id(generation)
         self.identity("recover", architecture, node)
+        checked = contract.verify(source, digest, architecture, node)
+        return self._validate_fixture_payload(generation, digest, architecture, node,
+                                              evidence_raw, expected_evidence_digest,
+                                              checked["declared_restore_order"])
+
+    @staticmethod
+    def _validate_fixture_payload(generation, digest, architecture, node,
+                                  evidence_raw, expected_evidence_digest, restore_order):
         if (type(evidence_raw) is not bytes or not 0 < len(evidence_raw) <= 1024 * 1024
                 or not isinstance(expected_evidence_digest, str)
                 or not bundle.HEX.fullmatch(expected_evidence_digest)
@@ -176,8 +184,7 @@ class Index:
             raise ValueError("invalid fixture evidence identity")
         for key in ("group_id", "fixture_id"):
             contract.inventory.identifier(evidence[key])
-        checked = contract.verify(source, digest, architecture, node)
-        if evidence["group_id"] not in checked["declared_restore_order"]:
+        if evidence["group_id"] not in restore_order:
             raise ValueError("evidence group not in generation contract")
         return evidence
 
@@ -262,15 +269,16 @@ class Index:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fixture_evidence'").fetchone():
                 entries = []
             else:
-                entries = db.execute("SELECT group_id,fixture_id,evidence_digest,raw FROM fixture_evidence "
-                                     "WHERE generation=? ORDER BY group_id,fixture_id", (generation,)).fetchall()
+                entries = db.execute(
+                    "SELECT group_id,fixture_id,evidence_digest,"
+                    "CASE WHEN typeof(raw)='blob' AND length(raw)<=1048576 THEN raw END "
+                    "FROM fixture_evidence WHERE generation=? ORDER BY group_id,fixture_id",
+                    (generation,)).fetchall()
         refs = []
         for group, fixture, sha, raw in entries:
-            if hashlib.sha256(raw).hexdigest() != sha or group not in checked["declared_restore_order"]:
-                raise ValueError("stored evidence changed")
-            data = json.loads(raw, object_pairs_hook=bundle.unique_object)
-            if (data["generation"], data["manifest_sha256"], data["group_id"], data["fixture_id"],
-                    data["source_node"], data["architecture"]) != (generation, digest, group, fixture, node, architecture):
+            data = self._validate_fixture_payload(generation, digest, architecture, node,
+                                                  raw, sha, checked["declared_restore_order"])
+            if (data["group_id"], data["fixture_id"]) != (group, fixture):
                 raise ValueError("stored evidence identity mismatch")
             refs.append({"group_id": group, "fixture_id": fixture, "evidence_sha256": sha})
         return {"generation": generation, "manifest_sha256": digest, "fixture_evidence": refs,

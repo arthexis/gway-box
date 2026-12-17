@@ -243,6 +243,32 @@ class GenerationTests(unittest.TestCase):
             self.index.attach_fixture_evidence(*args, changed, new_sha)
         self.assertEqual(self.index.fixture_evidence(*args)["fixture_evidence"][0]["evidence_sha256"], sha)
 
+    def test_evidence_read_revalidates_complete_schema_and_digest(self):
+        digest = self.create_recovery_contract("one")
+        self.index.record("one", digest, "recover", "arm64", "gway-001")
+        args = ("one", digest, "arm64", "gway-001")
+        raw, sha = self.evidence("one", digest)
+        self.index.attach_fixture_evidence(*args, raw, sha)
+        for overrides in ({"scope":"production"}, {"outcome":"failed"},
+                          {"schema_version":2}, {"source_revision":"invalid"},
+                          {"unexpected":"field"}, {"fixture_id":"another"}):
+            changed, new_sha = self.evidence("one", digest, **overrides)
+            with self.index.transaction() as db:
+                db.execute("UPDATE fixture_evidence SET raw=?, evidence_digest=?", (changed, new_sha))
+            before = self.index.path.read_bytes()
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.index.fixture_evidence(*args)
+            self.assertEqual(self.index.path.read_bytes(), before)
+        for changed in ("not a blob", b"x"*(1024*1024+1), b"{}"):
+            with self.index.transaction() as db:
+                db.execute("UPDATE fixture_evidence SET raw=?, evidence_digest=?", 
+                           (changed, hashlib.sha256(changed.encode() if isinstance(changed,str) else changed).hexdigest()))
+            with self.assertRaises(ValueError):
+                self.index.fixture_evidence(*args)
+        with self.index.transaction() as db:
+            db.execute("UPDATE fixture_evidence SET raw=?, evidence_digest=?", (raw, sha))
+        self.assertEqual(self.index.fixture_evidence(*args)["fixture_evidence"][0]["evidence_sha256"], sha)
+
     def test_evidence_read_rejects_corrupted_generation(self):
         digest = self.create_recovery_contract("one")
         self.index.record("one", digest, "recover", "arm64", "gway-001")

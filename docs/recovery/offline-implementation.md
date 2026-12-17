@@ -208,3 +208,10 @@ independently supplied digest and revalidates staged bytes. Historical entries
 may refer to damaged or missing data; the view explicitly reports false for
 current integrity, restoration, production last-good, admission and boot.
 No Watchtower publication or live state integration is enabled.
+
+Retained disposable fixture evidence now uses the same complete schema validator
+on read as on attachment. Invalid scope, outcome, revision, extra fields, index
+key mismatch and oversized/non-blob payloads reject even if their local digest
+was recomputed. This detects malformed local records, not authenticated tamper
+resistance against an actor who can replace valid data and its digest. No
+additional store, signature authority or production promotion is introduced.
