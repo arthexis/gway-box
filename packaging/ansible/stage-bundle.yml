@@ -27,6 +27,12 @@
       changed_when: false
       check_mode: false
       when: box_stage_require_recovery_contract | default(false) | bool
+    - name: Verify import contract without writes in check mode
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/import-offline-bundle.py', box_stage_source, box_stage_destination, '--manifest-sha256', box_stage_digest, '--mode', box_stage_mode, '--architecture', box_stage_architecture, '--check-only'] + (['--source-node', box_stage_node] if box_stage_mode == 'recover' else []) }}"
+      changed_when: false
+      check_mode: false
+      when: ansible_check_mode
     - name: Import or reverify an independent local staging generation
       ansible.builtin.command:
         argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/import-offline-bundle.py', box_stage_source, box_stage_destination, '--manifest-sha256', box_stage_digest, '--mode', box_stage_mode, '--architecture', box_stage_architecture] + (['--source-node', box_stage_node] if box_stage_mode == 'recover' else []) }}"

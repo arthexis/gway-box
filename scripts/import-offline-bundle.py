@@ -19,7 +19,7 @@ spec.loader.exec_module(builder)
 bundle = builder.bundle
 
 
-def import_bundle(source, destination, digest, mode, architecture, node=None):
+def import_bundle(source, destination, digest, mode, architecture, node=None, *, check_only=False):
     source, destination = Path(source), Path(destination)
     if source.is_symlink() or not source.is_dir():
         raise ValueError("invalid source")
@@ -31,12 +31,14 @@ def import_bundle(source, destination, digest, mode, architecture, node=None):
     if (source == destination or source in destination.parents
             or destination in source.parents):
         raise ValueError("source and destination must be separate")
-    bundle.verify(source, digest, mode, architecture, node)
+    proof = bundle.verify(source, digest, mode, architecture, node)
     if os.path.lexists(destination):
         if destination.is_symlink():
             raise ValueError("unsafe existing generation")
         result = bundle.verify(destination, digest, mode, architecture, node)
         return {**result, "status": "bundle-already-imported", "production_activated": False}
+    if check_only:
+        return {**proof, "status": "bundle-import-preflight-verified", "production_activated": False}
     raw = bundle.read_regular(source, "manifest.json", bundle.MAX_MANIFEST)
     bundle.require(hashlib.sha256(raw).hexdigest() == digest, "manifest changed")
     manifest = json.loads(raw, object_pairs_hook=bundle.unique_object)
@@ -70,9 +72,11 @@ def main(argv=None):
     parser.add_argument("--mode", choices=["provision","recover"], required=True)
     parser.add_argument("--architecture", choices=["amd64","arm64"], required=True)
     parser.add_argument("--source-node")
+    parser.add_argument("--check-only", action="store_true", help="Verify source and destination without staging writes")
     a = parser.parse_args(argv)
     try:
-        result = import_bundle(a.source,a.destination,a.manifest_sha256,a.mode,a.architecture,a.source_node)
+        result = import_bundle(a.source,a.destination,a.manifest_sha256,a.mode,a.architecture,a.source_node,
+                               check_only=a.check_only)
     except (OSError, ValueError, TypeError, RecursionError):
         print(json.dumps({"status":"rejected","reason":"offline import failed"}))
         return 2
