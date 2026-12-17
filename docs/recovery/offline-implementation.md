@@ -175,9 +175,9 @@ An operator may independently authenticate the older manifest digest and
 explicitly reverify its existing receipt and staged bytes:
 
 ```sh
-python3 -B scripts/gway-box.py backup verify-generation \\
-  --state-directory /private/state --staging-directory /private/staging \\
-  --generation REVIEWED_ID --manifest-sha256 TRUSTED_SHA256 \\
+python3 -B scripts/gway-box.py backup verify-generation \
+  --state-directory /private/state --staging-directory /private/staging \
+  --generation REVIEWED_ID --manifest-sha256 TRUSTED_SHA256 \
   --architecture arm64 --source-node gway-001
 ```
 
