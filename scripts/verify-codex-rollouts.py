@@ -4,6 +4,7 @@ Inputs are explicitly selected, private staged copies and independently pinned
 digests. No live path access, auth lookup, subprocess, or lease mutation.
 """
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import ctypes
 import importlib.util
@@ -85,6 +86,15 @@ def document(raw):
 def text_projection(item):
     """Pinned core TurnItem to v2 payload, simple text-only subset."""
     kind = item["type"]
+    if kind == "FunctionCallOutput":
+        output = item.get("output")
+        if (set(item)-{"type","id","name","namespace","output"}
+                or type(item.get("name")) is not str or not item["name"]
+                or item.get("namespace") is not None and type(item["namespace"]) is not str
+                or type(output) is not str or len(output.encode("utf-8")) > 1024):
+            raise ValueError("unsupported function output projection")
+        return {"type":"functionCallOutput","id":item["id"],"name":item["name"],
+                "namespace":item.get("namespace"),"output":output}
     content = item.get("content")
     if type(content) is not list:
         raise ValueError("unsupported item content")
@@ -108,6 +118,23 @@ def text_projection(item):
         return {"type":"userMessage","id":item["id"],"clientId":item.get("client_id"),
                 "content":[{"type":"text","text":part["text"],"textElements":[]} for part in content]}
     raise ValueError("unsupported item projection")
+
+
+def item_lifecycle(row, payload):
+    started, completed = payload.get("started_at_ms"), payload.get("completed_at_ms")
+    if any(value is not None and (type(value) is not int or not 0 <= value <= 2**63-1)
+           for value in (started,completed)):
+        raise ValueError("invalid item lifecycle")
+    try:
+        timestamp = row["timestamp"]
+        if type(timestamp) is not str or not timestamp.endswith("Z"):
+            raise ValueError("unsupported timestamp")
+        date = datetime.fromisoformat(timestamp[:-1]+"+00:00")
+        delta = date-datetime(1970,1,1,tzinfo=timezone.utc)
+        fallback = delta.days*86400000+delta.seconds*1000+delta.microseconds//1000
+    except (KeyError,TypeError,ValueError,OverflowError):
+        raise ValueError("invalid rollout timestamp") from None
+    return started if started is not None else fallback, started, completed
 
 
 def verify(root, *, index_digest, recorded_home, recorded_workspace,
@@ -153,6 +180,9 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
     lineage = {}
     expected_items = []
     expected_payloads = {}
+    item_versions = {}
+    repeated_items = 0
+    tool_items = 0
     expected_turns = []
     compressed_count = 0
     total_decoded = 0
@@ -244,15 +274,26 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                     item = payload.get("item")
                     if (tid not in local_turns or local_turns[tid][2] is not None
                             or payload.get("thread_id") != identity or type(item) is not dict
-                            or item.get("type") not in ("UserMessage","AgentMessage")
+                            or item.get("type") not in ("UserMessage","AgentMessage","FunctionCallOutput")
                             or type(item.get("id")) is not str or not item["id"]):
                         raise ValueError("unsupported completed item")
                     projection = text_projection(item)
                     key = (identity, tid, item["id"])
-                    if key in expected_payloads:
-                        raise ValueError("repeated item snapshots unsupported")
+                    sequence = first_ordinal + ordinal
+                    created, started, completed = item_lifecycle(row,payload)
+                    if key in item_versions:
+                        first, _, old_created, old_started, old_completed = item_versions[key]
+                        if expected_payloads[key]["type"] != projection["type"]:
+                            raise ValueError("item type change unsupported")
+                        item_versions[key] = (first,sequence,old_created,
+                                              old_started if old_started is not None else started,
+                                              old_completed if old_completed is not None else completed)
+                        repeated_items += 1
+                    else:
+                        item_versions[key] = (sequence,sequence,created,started,completed)
+                        if projection["type"] == "functionCallOutput":
+                            tool_items += 1
                     expected_payloads[key] = projection
-                    expected_items.append((*key, first_ordinal + ordinal, projection["type"]))
                 else:
                     raise ValueError("unsupported projection event")
             if identity == thread and row["type"] == "event_msg" and payload.get("turn_id") == turn:
@@ -283,6 +324,8 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                 target_positions = None
     if not bound or seen != set(rollout_digests):
         raise ValueError("unresolved rollout or dispatch binding")
+    expected_items = [(*key,version[0],expected_payloads[key]["type"])
+                      for key,version in item_versions.items()]
     # Validate each exact ancestor bookmark against the ancestor's own
     # logical uncompressed byte boundary; no inferred ancestry or replay.
     for identity, (base, _, _) in lineage.items():
@@ -349,7 +392,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                 actual_turns = db.execute("SELECT thread_id,turn_id,rollout_ordinal,rollout_byte_offset,"
                     "rollout_end_ordinal,rollout_end_byte_offset,status,error_json FROM thread_turns LIMIT ?",
                     (MAX_ROWS+1,)).fetchall()
-                actual_items = db.execute("SELECT thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json FROM thread_items LIMIT ?",
+                actual_items = db.execute("SELECT thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json,updated_at_ordinal,created_at_ms,started_at_ms,completed_at_ms FROM thread_items LIMIT ?",
                     (MAX_ROWS+1,)).fetchall()
                 if (len(expected_turns) > MAX_ROWS or len(expected_items) > MAX_ROWS
                         or sorted(actual_turns) != sorted(expected_turns)
@@ -359,6 +402,9 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
                 for row in actual_items:
                     if type(row[5]) is not str or document(row[5]) != expected_payloads[row[:3]]:
                         raise ValueError("projected text payload mismatch")
+                    version = item_versions[row[:3]]
+                    if tuple(row[6:]) != version[1:]:
+                        raise ValueError("projected item lifecycle mismatch")
                 for owner,start,end in segments:
                     actual = db.execute("SELECT turn_id,item_id,rollout_ordinal FROM thread_items "
                         "WHERE thread_id=? AND rollout_ordinal>=? AND rollout_ordinal<?",
@@ -381,6 +427,7 @@ def verify(root, *, index_digest, recorded_home, recorded_workspace,
             "complete_history_projection_verified": False,
             "local_item_turn_inventory_verified": bool(projected and verify_item_inventory),
             "local_text_payloads_verified": bool(projected and verify_item_inventory),
+            "local_function_outputs_verified": tool_items, "repeated_item_updates_verified": repeated_items,
             "inherited_turn_count": inherited_turns, "inherited_item_count": inherited_items,
             "lineage_bookmarks_verified": len([1 for base,_,_ in lineage.values() if base is not None]),
             "compressed_rollouts_verified": compressed_count, "resume_authorized": False,

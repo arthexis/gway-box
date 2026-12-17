@@ -132,7 +132,7 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
-    def paginated(self, items=False, lineage=False):
+    def paginated(self, items=False, lineage=False, updates=False):
         self.lines[0]["payload"]["history_mode"] = "paginated"
         start = 0
         if lineage:
@@ -155,6 +155,16 @@ class RolloutTests(unittest.TestCase):
         if items:
             self.lines.insert(2,line("event_msg", {"type":"item_completed","thread_id":A,"turn_id":TURN,
                               "item":{"type":"AgentMessage","id":"fixture-item","content":[{"type":"Text","text":"fixture "},{"type":"Text","text":"response"}]}}))
+        if updates:
+            self.lines.insert(3,line("event_msg",{"type":"item_completed","thread_id":A,"turn_id":TURN,
+                "started_at_ms":123,"completed_at_ms":456,
+                "item":{"type":"AgentMessage","id":"fixture-item","content":[{"type":"Text","text":"corrected response"}]}}))
+            self.lines.insert(4,line("event_msg",{"type":"item_completed","thread_id":A,"turn_id":TURN,
+                "started_at_ms":200,"completed_at_ms":300,
+                "item":{"type":"FunctionCallOutput","id":"tool-item","name":"fixture_tool","namespace":"fixture","output":"result"}}))
+            self.lines.insert(5,line("event_msg",{"type":"item_completed","thread_id":A,"turn_id":TURN,
+                "started_at_ms":999,"completed_at_ms":888,
+                "item":{"type":"FunctionCallOutput","id":"tool-item","name":"fixture_tool","namespace":"fixture","output":"corrected result"}}))
         for i, row in enumerate(self.lines, start):
             row["ordinal"] = i
         self.write_rollout(REL_A, self.lines)
@@ -163,18 +173,22 @@ class RolloutTests(unittest.TestCase):
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER)")
             db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,rollout_byte_offset INTEGER,rollout_end_ordinal INTEGER,rollout_end_byte_offset INTEGER,status TEXT,error_json TEXT)")
-            db.execute("CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_type TEXT,item_json TEXT)")
+            db.execute("CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_type TEXT,item_json TEXT,updated_at_ordinal INTEGER,created_at_ms INTEGER,started_at_ms INTEGER,completed_at_ms INTEGER)")
             db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (A, sum(map(len,parts)), start+len(parts)))
             if lineage:
                 db.execute("INSERT INTO thread_history_projection_state VALUES (?,?,?)", (B,parent_size,len(parent_parts)))
                 for tid,begin,end in (("parent-turn",1,3),("excluded-turn",4,6)):
                     db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)",(B,tid,begin,sum(map(len,parent_parts[:begin])),end,sum(map(len,parent_parts[:end+1])),"completed",None))
-                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","textElements":[]}]})))
+                db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,item_type,item_json) VALUES (?,?,?,?,?,?)",(B,"parent-turn","parent-item",2,"userMessage",json.dumps({"type":"userMessage","id":"parent-item","clientId":None,"content":[{"type":"text","text":"inherited request","textElements":[]}]})))
                 db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?)",(B,"excluded-turn","excluded-item",5,"agentMessage",json.dumps({"type":"agentMessage","id":"excluded-item","text":"excluded suffix","moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None})))
             db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?)", (A, TURN, start+1, len(parts[0]), start+len(parts)-1, sum(map(len,parts)), "completed", None))
             if items:
                 db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?)",(A,TURN,"fixture-item",start+2,"agentMessage",json.dumps({"type":"agentMessage","id":"fixture-item","text":"fixture response","moderation":None,"phase":None,"memoryCitation":None,"delivery":None,"questions":None})))
                 self.args["verify_item_inventory"] = True
+            db.execute("UPDATE thread_items SET updated_at_ordinal=rollout_ordinal,created_at_ms=1767225600000")
+            if updates:
+                db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.text','corrected response'),updated_at_ordinal=?,started_at_ms=123,completed_at_ms=456 WHERE item_id='fixture-item'",(start+3,))
+                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?,?,?,?,?,?)",(A,TURN,"tool-item",start+4,"functionCallOutput",json.dumps({"type":"functionCallOutput","id":"tool-item","name":"fixture_tool","namespace":"fixture","output":"corrected result"}),start+5,200,200,300))
         snap = self.root/"projection-snapshot.sqlite"
         receipt = snapshot.snapshot(history,snap)
         self.args["history_digest"] = receipt["sha256"]
@@ -250,6 +264,31 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"projected text payload mismatch"):
             self.check()
 
+    def test_repeated_items_and_function_output(self):
+        self.paginated(items=True,lineage=True,updates=True)
+        result = self.check()
+        self.assertEqual(result["repeated_item_updates_verified"],2)
+        self.assertEqual(result["local_function_outputs_verified"],1)
+        self.assertFalse(result["resume_authorized"])
+
+    def test_repeated_update_stale_projection(self):
+        self.paginated(items=True,updates=True)
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE thread_items SET updated_at_ordinal=rollout_ordinal WHERE item_id='tool-item'")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError,"projected item lifecycle mismatch"):
+            self.check()
+
+    def test_repeated_update_lifecycle_not_rewritten(self):
+        self.paginated(items=True,updates=True)
+        path = self.stage/"thread-history.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE thread_items SET created_at_ms=999,started_at_ms=999 WHERE item_id='tool-item'")
+        self.args["history_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError,"projected item lifecycle mismatch"):
+            self.check()
+
     def test_compressed_trailing_frame_and_bound(self):
         self.paginated()
         plain = self.compress(REL_A)
@@ -279,7 +318,7 @@ class RolloutTests(unittest.TestCase):
             self.check()
 
     def test_combined_actual_git_workspace_and_paginated_dispatch(self):
-        self.paginated(items=True,lineage=True)
+        self.paginated(items=True,lineage=True,updates=True)
         self.compress(REL_A)
         workspace = Path(self.workspace)
         workspace.mkdir(mode=0o700)

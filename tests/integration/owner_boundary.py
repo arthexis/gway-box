@@ -122,6 +122,48 @@ def main():
             jobs.thaw_admission(token)
         with background._lock(tasks/"registry.lock",nonblocking=True):
             pass
+        # Abrupt child exit while holding the original owner context. The
+        # durable Remote gate must survive the loss of process-scoped flocks.
+        crash_token="c"*32
+        pid=os.fork()
+        if pid==0:
+            try:
+                child_jobs=Jobs(root/"jobs.sqlite3",max_active=1)
+                assert child_jobs.try_freeze_idle_for_maintenance(crash_token)
+                with patch.object(gate,"units_drained",return_value=True),patch.object(gate,"legacy_dispatchers_drained",return_value=True):
+                    with gate.owner_scope_fixture(crash_token,jobs=child_jobs,dispatch_root=dispatch,
+                                    background_root=tasks,broker_state_dir=broker):
+                        partial=root/"interrupted"
+                        partial.mkdir(mode=0o700)
+                        snapshot.snapshot(source["codex"],partial/"codex.snapshot")
+                        os._exit(73)
+            except BaseException:
+                os._exit(74)
+            os._exit(75)
+        _,status=os.waitpid(pid,0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status)==73
+        reopened=Jobs(root/"jobs.sqlite3",max_active=1)
+        assert reopened.maintenance_gate_idle(crash_token)
+        assert not reopened.try_freeze_idle_for_maintenance(crash_token)
+        assert not reopened.try_freeze_idle_for_maintenance("d"*32)
+        try:
+            reopened.thaw_admission("d"*32)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("foreign owner thawed interrupted gate")
+        partial=root/"interrupted"
+        assert (partial/"codex.snapshot").is_file() and not (partial/"receipt.json").exists()
+        prior=(partial/"codex.snapshot").read_bytes()
+        with background._lock(tasks/"registry.lock",nonblocking=True):
+            pass
+        # Fixture owner explicitly checks the exact surviving gate and
+        # incomplete staging. No inference from lock release alone.
+        assert reopened.maintenance_gate_idle(crash_token)
+        reopened.thaw_admission(crash_token)
+        assert (partial/"codex.snapshot").read_bytes()==prior
+        assert not (partial/"receipt.json").exists()
+        print("Abrupt fixture owner exit: durable gate preserved, wrong-owner thaw rejected, incomplete snapshot retained")
         print("Box exact owner gate: real scoped capture/restore, CSMS handoff, conflict and final-recheck deferral passed")
 
 if __name__=="__main__":

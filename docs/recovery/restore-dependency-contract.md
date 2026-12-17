@@ -230,3 +230,16 @@ includes a visible parent prefix and excluded suffix. No full projector claim.
 Retain the combined synthetic bundle and detached receipt for 30 days after
 independent reimport and second workspace restoration; no live session data,
 new grants, production image, reservation mutation or resume.
+
+## Repeated item snapshots and bounded function outputs
+
+The pinned upstream thread_history.rs upsert preserves the first rollout
+ordinal and created_at_ms; latest item JSON and updated_at_ordinal replace the
+snapshot, while started_at_ms and completed_at_ms retain their first non-null
+values. Verify these fields for all supported local items, using the first
+rollout timestamp as fallback. FunctionCallOutput supports the direct v2
+mapping of plain string results up to 1024 UTF-8 bytes only. No tool is invoked.
+Reject stale latest ordinals or rewritten creation/lifecycle evidence. A
+whole-turn inherited prefix remains the only supported lineage view. Native
+MCP, command output truncation, rich media, other events and full projection
+rebuild remain deferred; no source repair or native execution.
