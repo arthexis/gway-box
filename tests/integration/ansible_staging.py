@@ -37,9 +37,14 @@ def main():
                "--extra-vars",json.dumps(vars)]
         env = dict(os.environ)
         env.update(ANSIBLE_NOCOLOR="1", ANSIBLE_LOCAL_TEMP=str(temp/"ansible-local"))
+        def recovery_run(command, *extra, check=True):
+            result = subprocess.run([*command, *extra], env=env, check=False,
+                                    timeout=90, capture_output=True, text=True)
+            if check and result.returncode:
+                raise AssertionError("Ansible fixture failed:\n" + result.stdout + "\n" + result.stderr)
+            return result
         def run(*extra, check=True):
-            return subprocess.run([*cmd,*extra], env=env, check=check,
-                                  timeout=90, capture_output=True, text=True)
+            return recovery_run(cmd, *extra, check=check)
         assert "changed=0" in run("--check").stdout
         assert not target.exists()
         original = (source/"image.bin").read_bytes()
@@ -101,9 +106,6 @@ def main():
             return source, target, command
 
         source, target, command = recovery_fixture("recovery", True)
-        def recovery_run(command, *extra, check=True):
-            return subprocess.run([*command, *extra], env=env, check=check,
-                                  timeout=90, capture_output=True, text=True)
         recovery_run(command, "--check")
         assert not target.exists()
         first = recovery_run(command)
