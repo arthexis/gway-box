@@ -1,0 +1,145 @@
+from contextlib import closing
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+snapshot, restore, verify = (load(n) for n in ("snapshot-sqlite", "restore-sqlite", "verify-codex-rollouts"))
+A = "11111111-1111-1111-1111-111111111111"
+B = "22222222-2222-2222-2222-222222222222"
+TURN = "33333333-3333-3333-3333-333333333333"
+HOME, WORK = "/fixture/original/codex", "/fixture/original/workspace"
+ISSUE, AT = "fixture/repo#1", "2026-01-01T00:00:00Z"
+REL_A, REL_B = "sessions/2026/01/01/rollout-a.jsonl", "archived_sessions/rollout-b.jsonl"
+
+def write(path, raw):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return hashlib.sha256(raw).hexdigest()
+
+def line(kind, payload):
+    return {"timestamp": AT, "type": kind, "payload": payload}
+
+class RolloutTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.stage = self.root / "stage"
+        self.stage.mkdir(mode=0o700)
+        self.args = {"recorded_home": HOME, "recorded_workspace": WORK, "issue": ISSUE, "at": AT,
+                     "account_digest": "a"*64, "policy_digest": "b"*64}
+        self.journal = {"schema": 1, "issue": ISSUE, "at": AT, "workspace": WORK, "codex_home": HOME,
+                        "account": "a"*64, "policy": "b"*64, "phase": "process_reaped",
+                        "thread_id": A, "turn_id": TURN, "prior_thread_id": None,
+                        "terminal_status": "completed", "error_code": None}
+        self.journal_path = self.stage / "app-server" / (hashlib.sha256((ISSUE+"\n"+AT).encode()).hexdigest()+".json")
+        self.lines = [line("session_meta", {"id": A, "cwd": WORK}),
+                      line("event_msg", {"type": "task_started", "turn_id": TURN}),
+                      line("event_msg", {"type": "task_complete", "turn_id": TURN})]
+        self.args["rollout_digests"] = {}
+        self.write_rollout(REL_A, self.lines)
+        self.write_rollout(REL_B, [line("session_meta", {"id": B, "cwd": WORK})])
+        self.write_journal()
+        source = self.root / "source.sqlite"
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT, attached_thread_parent_id TEXT, archived INTEGER, cwd TEXT, rollout_path TEXT)")
+            db.executemany("INSERT INTO threads VALUES (?,?,?,?,?)",
+                           [(A, B, 0, WORK, HOME+"/"+REL_A), (B, None, 1, WORK, HOME+"/"+REL_B)])
+        snap = self.root / "snapshot.sqlite"
+        receipt = snapshot.snapshot(source, snap)
+        self.args["index_digest"] = receipt["sha256"]
+        restore.restore(snap, self.stage/"state_5.sqlite", receipt["sha256"])
+
+    def write_rollout(self, rel, lines):
+        raw = b"".join(json.dumps(x).encode()+b"\n" for x in lines)
+        # Copy actual fixture bytes into stage rather than interpreting actions.
+        source = self.root / ("source-" + Path(rel).name)
+        digest = write(source, raw)
+        self.args["rollout_digests"][rel] = write(self.stage/rel, source.read_bytes())
+        self.assertEqual(digest, self.args["rollout_digests"][rel])
+
+    def write_journal(self):
+        self.args["journal_digest"] = write(self.journal_path, json.dumps(self.journal).encode())
+
+    def check(self):
+        return verify.verify(self.stage, **self.args)
+
+    def test_restored_exact_completed_turn(self):
+        before = {p: p.read_bytes() for p in self.stage.rglob("*") if p.is_file()}
+        result = self.check()
+        self.assertTrue(result["matched_completed_turn"])
+        self.assertFalse(result["resume_authorized"])
+        self.assertFalse(result["lease_reconciled"])
+        self.assertNotIn(A, str(result))
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def test_mismatched_thread(self):
+        self.lines[0]["payload"]["id"] = B
+        self.write_rollout(REL_A, self.lines)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_wrong_workspace(self):
+        self.lines[0]["payload"]["cwd"] = "/wrong"
+        self.write_rollout(REL_A, self.lines)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_duplicate_terminal(self):
+        self.write_rollout(REL_A, self.lines + [self.lines[-1]])
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_wrong_account_or_policy(self):
+        for key in ("account", "policy"):
+            old = self.journal[key]
+            self.journal[key] = "c"*64
+            self.write_journal()
+            with self.assertRaises(ValueError):
+                self.check()
+            self.journal[key] = old
+        self.write_journal()
+
+    def test_unconfirmed_journal(self):
+        self.journal["phase"] = "acknowledged"
+        self.write_journal()
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_paginated_mode_deferred(self):
+        self.lines[0]["payload"]["history_mode"] = "paginated"
+        self.write_rollout(REL_A, self.lines)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_wrong_digest(self):
+        self.args["rollout_digests"][REL_A] = "0"*64
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_missing_rollout(self):
+        del self.args["rollout_digests"][REL_B]
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_truncated_tail(self):
+        path = self.stage/REL_A
+        self.args["rollout_digests"][REL_A] = write(path, path.read_bytes()[:-1])
+        with self.assertRaises(ValueError):
+            self.check()
+
+if __name__ == "__main__":
+    unittest.main()

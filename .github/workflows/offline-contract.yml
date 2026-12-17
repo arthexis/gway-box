@@ -123,7 +123,14 @@ jobs:
       - name: Offline real ARM64 component install and local entrypoint acceptance
         run: |
           PYTHON="$(command -v python3)"
-          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/real_arm64_components.py "$RUNNER_TEMP/box-wheelhouse" "$RUNNER_TEMP/box-acquisition.json"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/real_arm64_components.py "$RUNNER_TEMP/box-wheelhouse" "$RUNNER_TEMP/box-acquisition.json" "$RUNNER_TEMP/box-fixture-evidence"
+      - name: Retain verified synthetic recovery evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reports-recovery-fixture-evidence
+          path: ${{ runner.temp }}/box-fixture-evidence/
+          if-no-files-found: error
+          retention-days: 30
   owner-components-arm64-offline:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
