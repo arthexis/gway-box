@@ -114,6 +114,51 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
         self.assertEqual(self.index.history()[0]["generation"], "two")
 
+    def test_scoped_history_is_bounded_and_does_not_reverify_or_select(self):
+        for name, node in (("first", "gway-001"), ("other", "gway-003"),
+                           ("latest", "gway-001"), ("fresh", None)):
+            digest = self.create(name, node=node)
+            self.index.record(name, digest, "recover" if node else "provision", "arm64", node)
+        (self.staging/"latest"/"image.bin").write_bytes(b"corrupt")
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        rows = self.index.history(2, mode="recover", architecture="arm64", node="gway-001")
+        self.assertEqual([r["generation"] for r in rows], ["latest", "first"])
+        self.assertEqual(self.index.history(1, mode="recover", architecture="arm64",
+                                            node="gway-001"), rows[:1])
+        self.assertEqual(self.index.history(mode="recover", architecture="amd64",
+                                            node="gway-001"), [])
+        for kwargs in ({"mode":"recover"}, {"node":"gway-001"},
+                       {"mode":"provision","architecture":"arm64","node":"gway-001"}):
+            with self.assertRaises(ValueError):
+                self.index.history(**kwargs)
+        with self.assertRaises(ValueError):
+            self.index.latest("recover", "arm64", "gway-001")
+        cli_spec = importlib.util.spec_from_file_location("box_cli", root/"scripts/gway-box.py")
+        cli = importlib.util.module_from_spec(cli_spec)
+        cli_spec.loader.exec_module(cli)
+        argv = ["backup", "staged-history", "--state-directory", str(self.state),
+                "--staging-directory", str(self.staging), "--architecture", "arm64",
+                "--source-node", "gway-001", "--limit", "2"]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(argv), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["receipts"], rows)
+        for flag in ("current_integrity_verified", "restore_verified", "production_last_good",
+                     "backup_admitted", "boot_tested", "install_authorized"):
+            self.assertFalse(result[flag])
+        for bad in (argv[:-1]+["201"], argv[:-1]+["0"]):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(bad), 2)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_scoped_history_rejects_invalid_receipt_metadata(self):
+        self.index.record("one", self.create("one", node="gway-001"), "recover", "arm64", "gway-001")
+        with self.index.transaction() as db:
+            db.execute("UPDATE generations SET digest='untrusted diagnostic text'")
+        with self.assertRaises(ValueError):
+            self.index.history(mode="recover", architecture="arm64", node="gway-001")
+
     def test_recovery_scope(self):
         self.index.record("one",self.create("one",node="gway-001"),"recover","arm64","gway-001")
         self.assertIsNone(self.index.latest("recover","arm64","gway-003"))
@@ -196,6 +241,32 @@ class GenerationTests(unittest.TestCase):
         changed, new_sha = self.evidence("one", first, source_revision="b"*40)
         with self.assertRaises(ValueError):
             self.index.attach_fixture_evidence(*args, changed, new_sha)
+        self.assertEqual(self.index.fixture_evidence(*args)["fixture_evidence"][0]["evidence_sha256"], sha)
+
+    def test_evidence_read_revalidates_complete_schema_and_digest(self):
+        digest = self.create_recovery_contract("one")
+        self.index.record("one", digest, "recover", "arm64", "gway-001")
+        args = ("one", digest, "arm64", "gway-001")
+        raw, sha = self.evidence("one", digest)
+        self.index.attach_fixture_evidence(*args, raw, sha)
+        for overrides in ({"scope":"production"}, {"outcome":"failed"},
+                          {"schema_version":2}, {"source_revision":"invalid"},
+                          {"unexpected":"field"}, {"fixture_id":"another"}):
+            changed, new_sha = self.evidence("one", digest, **overrides)
+            with self.index.transaction() as db:
+                db.execute("UPDATE fixture_evidence SET raw=?, evidence_digest=?", (changed, new_sha))
+            before = self.index.path.read_bytes()
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.index.fixture_evidence(*args)
+            self.assertEqual(self.index.path.read_bytes(), before)
+        for changed in ("not a blob", b"x"*(1024*1024+1), b"{}"):
+            with self.index.transaction() as db:
+                db.execute("UPDATE fixture_evidence SET raw=?, evidence_digest=?", 
+                           (changed, hashlib.sha256(changed.encode() if isinstance(changed,str) else changed).hexdigest()))
+            with self.assertRaises(ValueError):
+                self.index.fixture_evidence(*args)
+        with self.index.transaction() as db:
+            db.execute("UPDATE fixture_evidence SET raw=?, evidence_digest=?", (raw, sha))
         self.assertEqual(self.index.fixture_evidence(*args)["fixture_evidence"][0]["evidence_sha256"], sha)
 
     def test_evidence_read_rejects_corrupted_generation(self):

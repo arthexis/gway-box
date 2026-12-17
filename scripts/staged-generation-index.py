@@ -156,6 +156,14 @@ class Index:
                                   evidence_raw, expected_evidence_digest):
         self.generation_id(generation)
         self.identity("recover", architecture, node)
+        checked = contract.verify(source, digest, architecture, node)
+        return self._validate_fixture_payload(generation, digest, architecture, node,
+                                              evidence_raw, expected_evidence_digest,
+                                              checked["declared_restore_order"])
+
+    @staticmethod
+    def _validate_fixture_payload(generation, digest, architecture, node,
+                                  evidence_raw, expected_evidence_digest, restore_order):
         if (type(evidence_raw) is not bytes or not 0 < len(evidence_raw) <= 1024 * 1024
                 or not isinstance(expected_evidence_digest, str)
                 or not bundle.HEX.fullmatch(expected_evidence_digest)
@@ -176,8 +184,7 @@ class Index:
             raise ValueError("invalid fixture evidence identity")
         for key in ("group_id", "fixture_id"):
             contract.inventory.identifier(evidence[key])
-        checked = contract.verify(source, digest, architecture, node)
-        if evidence["group_id"] not in checked["declared_restore_order"]:
+        if evidence["group_id"] not in restore_order:
             raise ValueError("evidence group not in generation contract")
         return evidence
 
@@ -262,26 +269,43 @@ class Index:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fixture_evidence'").fetchone():
                 entries = []
             else:
-                entries = db.execute("SELECT group_id,fixture_id,evidence_digest,raw FROM fixture_evidence "
-                                     "WHERE generation=? ORDER BY group_id,fixture_id", (generation,)).fetchall()
+                entries = db.execute(
+                    "SELECT group_id,fixture_id,evidence_digest,"
+                    "CASE WHEN typeof(raw)='blob' AND length(raw)<=1048576 THEN raw END "
+                    "FROM fixture_evidence WHERE generation=? ORDER BY group_id,fixture_id",
+                    (generation,)).fetchall()
         refs = []
         for group, fixture, sha, raw in entries:
-            if hashlib.sha256(raw).hexdigest() != sha or group not in checked["declared_restore_order"]:
-                raise ValueError("stored evidence changed")
-            data = json.loads(raw, object_pairs_hook=bundle.unique_object)
-            if (data["generation"], data["manifest_sha256"], data["group_id"], data["fixture_id"],
-                    data["source_node"], data["architecture"]) != (generation, digest, group, fixture, node, architecture):
+            data = self._validate_fixture_payload(generation, digest, architecture, node,
+                                                  raw, sha, checked["declared_restore_order"])
+            if (data["group_id"], data["fixture_id"]) != (group, fixture):
                 raise ValueError("stored evidence identity mismatch")
             refs.append({"group_id": group, "fixture_id": fixture, "evidence_sha256": sha})
         return {"generation": generation, "manifest_sha256": digest, "fixture_evidence": refs,
                 "restore_verified": False, "owner_contracts_verified": False,
                 "production_last_good": False, "backup_admitted": False}
 
-    def history(self, limit=50):
+    def history(self, limit=50, *, mode=None, architecture=None, node=None):
+        """Historical receipt metadata, not a current integrity or restore check."""
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("invalid history limit")
+        scoped = any(value is not None for value in (mode, architecture, node))
+        identity = self.identity(mode, architecture, node) if scoped else None
         with self.transaction(readonly=True) as db:
-            rows = db.execute("""SELECT generation,digest,mode,architecture,node,verified_ns
-                                FROM generations ORDER BY seq DESC LIMIT ?""", (limit,)).fetchall()
+            if scoped:
+                rows = db.execute("""SELECT generation,digest,mode,architecture,node,verified_ns
+                                     FROM generations WHERE mode=? AND architecture=? AND node=?
+                                     ORDER BY seq DESC LIMIT ?""", (*identity, limit)).fetchall()
+            else:
+                rows = db.execute("""SELECT generation,digest,mode,architecture,node,verified_ns
+                                     FROM generations ORDER BY seq DESC LIMIT ?""", (limit,)).fetchall()
+        for generation, digest, stored_mode, arch, stored_node, verified_ns in rows:
+            self.generation_id(generation)
+            if (type(digest) is not str or not bundle.HEX.fullmatch(digest)
+                    or type(verified_ns) is not int or verified_ns <= 0
+                    or type(stored_node) is not str
+                    or self.identity(stored_mode, arch, stored_node or None) !=
+                       (stored_mode, arch, stored_node)):
+                raise ValueError("invalid historical receipt")
         return [dict(zip(("generation","manifest_sha256","mode","architecture","source_node","verified_ns"), row))
                 for row in rows]
