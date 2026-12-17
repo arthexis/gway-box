@@ -48,3 +48,16 @@ The disposable owner fixture also denies a fresh exact-token reconciliation
 when the existing supervisor observation returns not drained. It retains the
 owned gate and retries only after the fixture observation is restored. This
 is a hermetic negative-path check, not real installed cgroup acceptance.
+
+## Supervisor observation parser acceptance
+
+The disposable owner-boundary job exercises the actual Remote maintenance_scope_status,
+units_drained and legacy_dispatchers_drained implementations. Only the manager
+command responses, cgroup-root/identity and user-bus environment are substituted;
+a private filesystem represents the cgroup event files. An empty manager listing
+cannot override populated, missing or malformed kernel event evidence. Active
+units, legacy processes, manager timeout and failed process enumeration also
+defer while the existing exact owner gate remains held. No real systemd service,
+installed cgroup or production supervisor is tested or changed. A positive
+fixture observation is not production admission. The existing owner release
+path remains unchanged.
