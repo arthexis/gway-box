@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import shutil
 import unittest
 
 root = Path(__file__).resolve().parents[1]
@@ -165,6 +166,29 @@ class GenerationTests(unittest.TestCase):
         (self.staging / "one/image.bin").write_bytes(b"changed")
         with self.assertRaises(ValueError):
             self.index.fixture_evidence(*args)
+
+    def test_retain_export_independent_storage(self):
+        digest = self.create_recovery_contract("one")
+        raw, sha = self.evidence("one",digest)
+        export = self.root/"export"
+        export.mkdir(mode=0o700)
+        shutil.copytree(self.staging/"one",export/"generation")
+        (export/"receipt.json").write_bytes(raw)
+        (export/"receipt.sha256").write_text(sha+"\n")
+        state,stage = self.root/"retained-state",self.root/"retained-stage"
+        state.mkdir(mode=0o700)
+        stage.mkdir(mode=0o700)
+        retained = module.Index(state,stage)
+        retained.initialize()
+        with self.assertRaises(ValueError):
+            retained.retain_fixture_export(export,"one",digest,"arm64","gway-001","0"*64)
+        self.assertEqual(retained.history(),[])
+        self.assertFalse((stage/"one").exists())
+        result = retained.retain_fixture_export(export,"one",digest,"arm64","gway-001",sha)
+        self.assertEqual(retained.retain_fixture_export(export,"one",digest,"arm64","gway-001",sha),result)
+        shutil.rmtree(export)
+        self.assertEqual(module.Index(state,stage).fixture_evidence("one",digest,"arm64","gway-001"),result)
+        self.assertFalse(result["production_last_good"])
 
     def test_no_reinitialize(self):
         self.index.record("one",self.create("one"),"provision","arm64")

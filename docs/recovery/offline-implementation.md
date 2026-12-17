@@ -151,3 +151,18 @@ Owners with source-only installation contracts may commit offline-artifact.json 
 ## Owner USTAR layout preflight
 
 `gway-box bundle verify-owner-archive /private/out/owner.tar --sha256 INDEPENDENT_ARCHIVE_SHA --owner arthexis/OWNER` validates the deterministic Box archive format without extraction: canonical regular USTAR headers, executable modes, sorted unique paths, bounded member sizes, exact embedded owner allowlist, zero padding and exact end of file. It rejects alternate tar representations, links, traversal, additional members and trailing records. Use after the owner-local build and before signature preparation. This verifies the archive layout and independently supplied digest, not the actual Git source provenance, owner signature or dependency/install closure. No deployment or installation. Private CI runner assignment failures are not evidence of an archive failure; keep private repositories private and use an existing authorized local owner environment to execute the exact builder and verifier if hosted Actions cannot assign a runner. No archive or private sources should be uploaded to public CI.
+
+## Retaining a detached fixture export independently of CI
+
+The existing staged-generation Index accepts an explicitly selected unpacked
+fixture export using retain_fixture_export(source, generation, manifest_digest,
+architecture, node, receipt_digest). The caller provides independent digest
+pins; the export checksum alone is not trust. Validate the detached receipt
+and recovery contract before importing into the existing private staging
+root, then record and attach through the same existing index. Reimport is
+idempotent and a conflicting generation or receipt rejects. The imported
+bundle and detached receipt bytes persist independently of the original export;
+no new store, scheduler, signature, production admission or retention guarantee
+on any installed node. CI exercises a disposable store only. The owner boundary
+CI also acquires CSMS wheels before network isolation and installs offline;
+private signed owner archives/base image are still required for P4.
