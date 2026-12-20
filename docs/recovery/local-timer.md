@@ -50,8 +50,9 @@ The proposed installed release and policy paths are fixed at
 These are packaging targets, not a claim about the current host. Future
 installation must pin a reviewed release and protect these paths from
 untrusted writers; install the exact policy bytes used in the plan. The
-generated development service is read-only hardened and denies physical
-device access. It is not suitable for a real backup writer unchanged.
+generated development service is hardened, denies physical device access
+and permits writes to its private opportunity state directory only. It is
+not suitable for a real backup writer unchanged.
 
 - `AccuracySec=1s` and no random delay request near-exact dispatch; systemd
   is not a real-time scheduler and cannot guarantee a particular second.
@@ -63,10 +64,21 @@ device access. It is not suitable for a real backup writer unchanged.
   invocation and reports a deterministic scheduled slot key. It still
   returns 3/deferred without authoritative local reservation. A successful
   render or clock trigger is never an admission or a backup completion.
-- Systemd serializes activation of the same active service. Durable
-  deduplication of a slot across service exits/reboots, reservation acquisition,
-  retries within the approved window, crash recovery, and verified last-good
-  receipts remain runner integration work. This timer has no automatic retries.
+- Systemd serializes activation of the same active service. The generated
+  development unit passes a fixed private state directory,
+  `/var/lib/gway-box-opportunities` (mode 0700), to `backup run`. Only an
+  eligible scheduled invocation writes a mode-0600 immutable redacted
+  **deferral** receipt, keyed by the opening in UTC independent of the
+  policy digest and one-shot/daily mode. An exact duplicate returns the
+  existing outcome; changed policy, changed duration, partial/unsafe state
+  or write/sync failure defers without overwriting the prior record.
+  A missed, early, or policy-drifted trigger does not create a receipt.
+  Direct manual/dry CLI calls without the state argument remain read-only.
+  The receipt is not a reservation, a completed backup or a replayable
+  authorization. It must not be used to authorize media writes.
+- Actual runner integration still needs authoritative reservation acquisition,
+  durable in-flight/terminal execution outcomes, retry and crash recovery,
+  and verified last-good receipts. This timer has no automatic retries.
 
 Before activation: reconcile the live legacy timer, package reviewed units
 idempotently, validate exact owner reservations, implement the real backup
@@ -76,12 +88,15 @@ activation is authorized by rendering the plan.
 
 ## Split Ansible installation (inactive development package)
 
-`packaging/ansible/install-timer-runtime.yml` copies only the four timer CLI
+`packaging/ansible/install-timer-runtime.yml` copies only the five timer CLI
 sources and schema to the reviewed fixed path. It does not read a private
 policy or install any service/timer. `install-timer.yml` independently
 preflights a private policy and future calendar, copies exactly those policy
 bytes (0600), renders/verifies the two units and leaves the timer disabled
-and inactive. Both plays can be staged offline in an existing private 0700
+and inactive. The runtime-only installer does not create an opportunity state directory;
+systemd creates the fixed directory only when the unit is invoked. A real
+installation rejects unsafe existing state rather than repairing permissions.
+Both plays can be staged offline in an existing private 0700
 directory owned by the invoking operator, with `box_timer_stage_root` rather
 than `box_timer_install`. Check mode is preflight-only, never writes. For
 example (private policy input must be a regular 0600 file):

@@ -112,3 +112,13 @@ journals remain readable and retain legacy reasonless operations; no implicit
 migration or retrospective reason inference is permitted. This is the existing
 reference journal, not an additional owner reservation or live scheduler.
 No CLI write operation, timer or installed-state migration is introduced.
+
+## Scheduled deferral receipts
+
+The development timer now records eligible scheduled deferrals using the
+fixed private state directory described in [local timer](local-timer.md).
+This is immutable opportunity history, not a parallel maintenance authority;
+the owner locks remain required before actual capture. Do not clear an
+incomplete or conflicting receipt to retry a slot. Manual calls and rejected
+launch gates still have no effects. An actual execution ledger, independently
+verified last-good promotion and live runner remain pending.
