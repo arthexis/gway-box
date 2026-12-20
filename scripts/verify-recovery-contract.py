@@ -22,6 +22,7 @@ inventory = load("recovery-inventory")
 bundle = load("verify-offline-bundle")
 INVENTORY = "recovery/inventory.json"
 DEPENDENCIES = "recovery/dependencies.json"
+SELECTION = "recovery/selection.json"
 
 
 def order_groups(data, plan):
@@ -96,8 +97,16 @@ def verify(root, expected_digest, architecture, node):
     plan = read_metadata(DEPENDENCIES)
     order = order_groups(data, plan)
     bundle.require(data["box_id"] == node, "inventory source node mismatch")
-    return {**result, "status": "restore-contract-verified",
+    selection = {"candidate_selection_verified": False}
+    if SELECTION in entries:
+        selected = load("recovery-selection").validate(data, plan, read_metadata(SELECTION))
+        selection = {"candidate_selection_verified": True,
+                     "candidate_path_count": selected["candidate_path_count"],
+                     "resources_with_candidate_paths": selected["resources_with_candidate_paths"],
+                     "resources_without_paths": selected["resources_without_paths"]}
+    return {**result, **selection, "status": "restore-contract-verified",
             "declared_restore_order": order, "declared_graph_verified": True,
+            "installed_paths_verified": False,
             "inventory_complete": False, "owner_contracts_verified": False,
             "restore_verified": False, "backup_admitted": False,
             "production_last_good": False}
