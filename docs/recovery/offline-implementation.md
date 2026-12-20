@@ -17,7 +17,9 @@ validator, rejects duplicate keys and unknown schema keywords, and checks the
 local timezone and same-day window. It never grants admission: no authoritative
 shared reservation adapter is implemented. Manual and scheduled backups must ultimately share that adapter
 with existing local dispatchers and remain functional without Internet.
-No live runner or timer exists.
+No live runner or installed timer exists. The [local timer plan](local-timer.md)
+renders an inactive systemd unit pair and guards scheduled admission against
+policy drift, late invocation and ambiguous local boundaries.
 
 Bundle build takes an explicit v1 local plan, with fields schema_version, mode,
 architecture, source_node, artifacts. The entries contain path and role only;

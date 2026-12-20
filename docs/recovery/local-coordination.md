@@ -40,7 +40,9 @@ release or live operations. Tests use temporary directories only.
 
 The schedule module evaluates the configured local window, remaining time,
 duration estimate, retry opportunity and stale last-good timestamp. It never
-starts a job. The CLI offers read-only views:
+starts a job. A separate [systemd timer plan](local-timer.md) renders an
+uninstalled one-shot or daily opportunity and uses the same guarded `backup run`
+entrypoint. The CLI offers read-only views:
 ```sh
 python3 -B scripts/gway-box.py backup preview --policy docs/recovery/gway-001.example.json --estimated-seconds 7200
 python3 -B scripts/gway-box.py backup status --state-directory /private/test-state
@@ -50,7 +52,7 @@ python3 -B scripts/gway-box.py backup history --state-directory /private/test-st
 The second and third commands require an existing reference journal; no
 implicit creation. Schedule preview does not yet derive last-good from actual
 verified generation receipts. DST transition windows outside the reviewed
-Monterrey use case still require explicit acceptance. No persistent timer,
+Monterrey use case still require explicit acceptance. No installed timer,
 live admission, work interruption or automatic retry engine is implemented.
 The reference journal reports coverage_verified=false and live_admission=false
 even when cooperative participants are idle.
