@@ -299,3 +299,64 @@ transactional generation publication; wire the reviewed caller into the
 dedicated deployment and approved one-shot timer. Neither of these Python
 modules is a live timer target. Do not run them against real node data on the
 basis of fixture evidence or use the old legacy backup path.
+
+### System admission, reviewed production-unit adapter and candidate writer
+
+The root-side package guard in `recovery-system-admission.py` acquires the
+existing Debian apt/dpkg **POSIX fcntl** lock inodes, nonblocking. It does
+not create or repair missing locks, use an incompatible flock, cancel a
+package manager, or acquire credentials. Each recheck requires the original
+inode, root ownership and kernel-reported full-file lock; a lost POSIX lock
+is not confused with a still-open descriptor. A separate reviewed resource
+budget measures MemAvailable, Linux PSI and actual filesystem available
+bytes/inodes with initial and remaining reserves. Unknown evidence defers.
+These are partial guards: board power/thermal, installed identity, customer
+impact, complete Remote/AgentOps gate composition and actual local reservations
+must still be supplied by their authorities. The root-side and selected
+non-root scopes cannot be confused or replaced by a JSON status assertion.
+
+`recovery-systemd.py` implements the bounded **system** manager adapter for
+the source-owned Reports/Kindle candidate units. The authenticated private
+review binds the exact installed unit fragments/drop-ins, manager relation
+properties, unit graph, drain-only roles and effect batches. The existing
+durable quiescence journal also binds that digest. Review drift, unreviewed
+propagation/trigger/hooks, uncertain states and external dependency
+transitions defer. Only the exact reviewed anchor is operated; the pinned
+Kindle oneshot is drain-only, including its activating/start state. No real
+unit was stopped. Additional installed unit roles, the private review,
+manager topology and installed owner scopes still require verification; user
+manager support and crash/boot reconciliation ownership remain independent.
+
+`recovery-card-writer.py` implements a conservative independent-media
+candidate protocol. The input is an independently prepared, fully assembled
+and digest-pinned private root/firmware tree, not a raw live disk or the
+selected logical stage alone. The owner must supply independently authenticated
+execution/assembly/enrollment/previous-generation digests, hold admission,
+prove stable device and protected-device bindings, independently retain and
+recheck the last-good media, and own an isolated mounted candidate. Actual
+mountinfo, partition device numbers, independent journal/storage, target free
+bytes/inodes, empty filesystems and boot PARTUUID references are checked
+before copy. No deletion, format, raw-block copy or mount is implemented;
+a nonempty old card is rejected even if it matches enrollment. Logical rsync
+uses pinned open directory handles and preserves root ownership/modes,
+symlinks, hardlinks and ACL/xattrs; FAT compares exact paths and payloads
+without pretending to preserve unsupported Unix metadata. The engine syncs
+and rehashes both copies, including source stability and exact root/firmware
+boot references. It writes a durable attempt before any candidate copy and
+never promotes a failed/partial candidate or rewrites an earlier receipt.
+The output is a **candidate-filesystems-verified** receipt, not a boot test,
+full operational acceptance, automatic last-good switch, or verified
+unmounted filesystem check. The source-only unit tests use disposable
+directories and injected mount/copy boundaries, not actual media.
+
+A separate `packaging/ansible/install-recovery-runtime.yml` can stage/install
+the reviewed inactive source closure using the existing fixed-target
+preflight, without private policies, services or device access. Check mode
+is read-only; the six-file timer-only recipe remains unchanged. The isolated
+Ansible test exercises a complete staged package and import smoke tests.
+The timer CLI still defers rather than invoking these primitives until there
+is an authenticated, reviewed root/non-root supervisor with all owner-specific
+capture/restore adapters, private selections, actual boot/root assembly,
+board/customer impact and media ownership, unmounted validation, and a new
+authorized window. Do not use this source increment to start the old backup
+or switch over to a partially written card.

@@ -1,0 +1,53 @@
+---
+# Separate optional installation of inactive recovery primitives. No private
+# policy, credentials, device access, unit installation or service activation.
+- name: Stage GWay Box recovery runtime without activation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Require explicit system install or private stage
+      ansible.builtin.assert:
+        that:
+          - (box_timer_install | default(false)) is boolean
+          - (box_timer_stage_root is defined) != (box_timer_install | default(false))
+        quiet: true
+    - name: Fix target prefix
+      ansible.builtin.set_fact:
+        box_timer_prefix: "{{ '' if (box_timer_install | default(false)) else box_timer_stage_root }}"
+    - name: Preflight exact runtime paths and enumerate immutable source closure
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/check-timer-install-target.py', '--recovery-runtime-only'] + (['--install'] if (box_timer_install | default(false)) else ['--stage-root', box_timer_stage_root]) }}"
+      register: box_recovery_files
+      changed_when: false
+      check_mode: false
+    - name: Require inactive units before replacing code
+      ansible.builtin.import_tasks: tasks/require-inactive-timer.yml
+    - name: Create private staging parent
+      ansible.builtin.file:
+        path: "{{ box_timer_prefix }}/opt"
+        state: directory
+        mode: '0755'
+      when: not (box_timer_install | default(false)) and not ansible_check_mode
+    - name: Create reviewed code directories
+      ansible.builtin.file:
+        path: "{{ box_timer_prefix }}/{{ item }}"
+        state: directory
+        mode: '0755'
+        owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+        group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+      loop: [opt/gway-box, opt/gway-box/scripts, opt/gway-box/docs, opt/gway-box/docs/recovery]
+      when: not ansible_check_mode
+    - name: Copy the enumerated inactive source closure
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../{{ item }}"
+        dest: "{{ box_timer_prefix }}/opt/gway-box/{{ item }}"
+        mode: '0644'
+        owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+        group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+      loop: "{{ box_recovery_files.stdout | from_json }}"
+      when: not ansible_check_mode
+    - name: Report inactive deployment scope
+      ansible.builtin.debug:
+        msg: "Recovery runtime primitives only. No selected policy, media, units or execution."
