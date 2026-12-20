@@ -455,7 +455,7 @@ examples belong in public source.
 The fixed provider exports build_authorities(verified_dispatch), which must
 only construct validated authority callbacks and must not start work. It
 returns the exact root_scope, media_scope, assembled_verifier,
-group_scope_factory, verifiers and captures contracts. Captures are keyed by
+group_scope_factory, verifiers, captures and reconciliation_scope_factory contracts. Captures are keyed by
 every non-native resource ID; Box constructs the actual SelectedOwnerAdapter
 binding from the authenticated selection. Every group has a held owner scope
 and an independently checked replay verifier. No JSON booleans or static
@@ -539,3 +539,57 @@ or elapsed timer fails closed. Box does not disable, mask or stop those
 units itself. The new one-shot plan remains review-only until separately
 authorized and installed; neither this guard nor an inactive runtime
 constitutes operational acceptance.
+
+
+### P1.1 — Restoration independent of backup admission
+
+An installed system group must expose a separate live
+`scope.restoration_recheck(pins)` witness before Box records any stop intent.
+The exact pins include dispatch and review SHA-256, owner runtime, request,
+group, selected-stage attempt SHA-256 and system review SHA-256. The witness
+must attest installed identity and the held group restoration scope; it
+must not depend on backup pressure, capacity, device binding, schedule or
+work deadline. The coordinator separately checks the original package lock,
+Remote/AgentOps and operator deploy reservations and exact active maintenance
+row. The owner bridge keeps its original reservation through a bounded
+180-second compensation grace beyond the work deadline, not an extension
+of the backup window. All capture, assembly and media operations still use
+the original admission and deadline.
+
+The pause context uses a fresh, start-only SystemAdapter for reconciliation
+with the independent restoration proof and a bounded deadline. It validates
+the reviewed unit bytes/graph and the durable original-state and stop-intent
+journal, never stopping anything or restarting drained importers. A failed
+capture remains failed: no receipt is sealed and no candidate write, retry,
+promotion or reservation release is inferred from service restoration.
+Actual loss of owner identity, ambiguous unit state, changed topology or
+unwritable/corrupt journal remains a blocker; preserve evidence instead of
+guessing. OS I/O and an uncooperative owner callback are not hard real-time
+bounded by Python; manager subprocesses are explicitly time-limited.
+
+For an interrupted installed attempt an independently authorized operator
+may use the fixed root-only isolated operation:
+
+```
+/usr/bin/python3 -I -B /opt/gway-box/scripts/gway-box.py backup reconcile-installed \
+  --dispatch-sha256 SHA --group reports-replay
+```
+
+The only other accepted group is kindle-replay. Supply the exact **original**
+retained private dispatch and corresponding reviewed policy/provider; it is
+not a new backup authorization. The operation verifies the exact active
+maintenance row, durable dispatch binding, canonical stage-attempt receipt,
+private directory identities, exact review and journal before any service
+effect. It then holds the existing package exclusion and calls the fixed
+provider's `reconciliation_scope_factory(pins, directory, deadline)`.
+That fresh owner scope must independently attest original attempt
+termination, exact attribution of its stop intents, installed identity,
+the held group restoration scope and the original Remote/AgentOps and
+operator-deployment exclusion/reconciliation boundaries. It is
+**not** a forced release of an orphaned Remote gate. No default provider
+implements these site-specific authority checks. The command only reconciles
+the requested group from its existing journal; its receipt explicitly
+leaves backup admission, continuation, reservation release and last-good
+promotion false. The work window may be expired. No service or timer is
+created or enabled. Older attempts lacking the new durable dispatch binding
+are rejected and require independent owner reconciliation.

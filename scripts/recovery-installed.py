@@ -14,7 +14,8 @@ from pathlib import Path
 import socket
 import stat
 import sys
-from types import ModuleType
+import time
+from types import ModuleType, MappingProxyType
 
 POLICY=Path("/etc/gway-box/recovery-policy.json")
 DISPATCH=Path("/etc/gway-box/recovery-dispatch.json")
@@ -48,7 +49,7 @@ BUNDLE_FIELDS={"schema_version","review","inventory","dependencies","selection",
                "plan","enrollment","state","workspace","base_root","base_firmware",
                "owner_import_paths","provider_sha256","system_reviews"}
 AUTH_FIELDS={"root_scope","media_scope","assembled_verifier","group_scope_factory",
-             "verifiers","captures"}
+             "verifiers","captures","reconciliation_scope_factory"}
 
 
 class Deferred(ValueError):
@@ -195,9 +196,43 @@ class Combined:
         return True
 
 
-def _authorities(bundle,bindings,builder,legacy_check):
-    # Provider contract: factory validates installed provenance and constructs
-    # callbacks only. No effects until entering the held owner scopes.
+RESTORE_FLAGS=("installed_identity_verified","group_restoration_scope_held")
+FRESH_FLAGS=(*RESTORE_FLAGS,"stop_intent_attributed","original_attempt_terminated","remote_agentops_scope_held","operator_deploy_lock_held")
+
+
+def _restore_pins(bundle, dispatch_sha256, name, attempt):
+    review=bundle["review"]
+    return {**coordinator.restoration_binding(review,dispatch_sha256),
+            "group":name,"attempt_sha256":attempt,
+            "system_review_sha256":bundle["system_reviews"][name]["sha256"]}
+
+
+class RestoreProof:
+    """A compensation-only witness: never invokes backup admission."""
+    def __init__(self,pins,check_owner,check_group,deadline,flags=RESTORE_FLAGS):
+        self.pins=MappingProxyType(dict(pins))
+        self.check_owner,self.check_group,self.deadline,self.flags=check_owner,check_group,deadline,flags
+
+    def recheck(self):
+        selected.supervisor.remaining(self.deadline)
+        if self.check_owner() is not True:
+            raise Deferred("restoration owner exclusion unavailable")
+        value=self.check_group()
+        if (type(value) is not dict or any(value.get(k)!=v for k,v in self.pins.items())
+                or any(value.get(k) is not True for k in self.flags)):
+            raise Deferred("exact group restoration authority unavailable")
+        selected.supervisor.remaining(self.deadline)
+        return True
+
+
+def _restore_adapter(row,proof,deadline):
+    return systemd.SystemAdapter(row["review"],row["sha256"],proof,
+                                 restoration_only=True,deadline=deadline)
+
+
+def _make_authority(bundle,bindings,builder):
+    # Provider must construct callbacks only, including the separately
+    # reviewed fresh restoration boundary. No fallback to workload admission.
     authority=builder(selected._freeze(bundle))
     if type(authority) is not dict or set(authority)!=AUTH_FIELDS:
         raise Deferred("complete installed owner provider missing")
@@ -209,6 +244,12 @@ def _authorities(bundle,bindings,builder,legacy_check):
             or not all(callable(f) for f in (*captures.values(),*verifiers.values(),
                      *(authority[k] for k in AUTH_FIELDS-{"captures","verifiers"})))):
         raise Deferred("complete installed resource contracts missing")
+    return authority
+
+
+def _authorities(bundle,bindings,builder,legacy_check,dispatch_sha256):
+    authority=_make_authority(bundle,bindings,builder)
+    captures,verifiers=authority["captures"],authority["verifiers"]
     adapters={name:selected.SelectedOwnerAdapter(bindings[name]["owner"],bindings[name]["method"],
                       digest(bindings[name]),fn) for name,fn in captures.items()}
 
@@ -236,12 +277,27 @@ def _authorities(bundle,bindings,builder,legacy_check):
             else:
                 review=row["review"]
                 adapter=systemd.SystemAdapter(review,row["sha256"],combined)
-                # Existing durable original-state journal, exact installed
-                # unit validation and reviewed bounded stop/drain/reconcile.
+                pins=_restore_pins(bundle,dispatch_sha256,name,attempt)
+                owner=getattr(held,"restoration_recheck",None)
+                group=getattr(scope,"restoration_recheck",None)
+                if not callable(owner) or not callable(group):
+                    raise Deferred("independent held restoration boundary required")
+                def proof_until(deadline):
+                    return RestoreProof(pins,owner,lambda:group(MappingProxyType(pins)),deadline)
+                # Establish the independent witness BEFORE the first stop.
+                proof_until(time.monotonic()+coordinator.RESTORATION_SECONDS).recheck()
+
+                @contextmanager
+                def restoration():
+                    deadline=time.monotonic()+coordinator.RESTORATION_SECONDS
+                    proof=proof_until(deadline)
+                    proof.recheck()
+                    yield _restore_adapter(row,proof,deadline),proof
+
                 with systemd.quiescence.pause(directory,attempt=attempt,plan=review["plan"],
                          allowed=review["unit_sha256"],adapter=adapter,proof=combined,
                          drain_only=review["drain_only"],effect_groups=review["effect_groups"],
-                         drain_timeout=row["drain_timeout"]) as quiet:
+                         drain_timeout=row["drain_timeout"],restoration=restoration) as quiet:
                     yield Combined(combined,quiet)
     return {"root_scope":rootscope, **{k:authority[k] for k in ("media_scope","assembled_verifier")},
             "group_scope_factory":groupscope,"verifiers":verifiers,"owner_adapters":adapters}
@@ -258,10 +314,11 @@ def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_dir
         opportunity.claim_dispatch(slot_directory,slot=gate["opportunity_id"],
              policy_sha256=review["policy_sha256"],estimated_seconds=review["estimated_seconds"],
              dispatch_sha256=dispatch_sha256,request_id=review["request_id"])
-    authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check)
+    authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check,dispatch_sha256)
     options={k:bundle[k] for k in ("inventory","dependencies","selection","approval","plan",
                     "enrollment","state","workspace","base_root","base_firmware","owner_import_paths")}
-    return execute(**options,**authority,review=review,review_sha256=digest(review),policy_raw=policy_raw)
+    return execute(**options,**authority,review=review,review_sha256=digest(review),policy_raw=policy_raw,
+                   dispatch_sha256=dispatch_sha256)
 
 
 def _installed_inputs(pin,mode):
@@ -275,7 +332,7 @@ def _installed_inputs(pin,mode):
     bundle=_parse(raw)
     policy_raw=_read(POLICY,uid=0,private=True)
     provider_raw=_read(PROVIDER,uid=0,private=False)
-    _validate(bundle,policy_raw,provider_raw,mode)
+    _validate(bundle,policy_raw,provider_raw,bundle["review"]["mode"] if mode is None else mode)
     return bundle,policy_raw,provider_raw
 
 
@@ -284,6 +341,78 @@ def run(pin,mode):
     return _dispatch(bundle,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
                      slot_directory=OPPORTUNITIES,loader=_provider,execute=coordinator.execute_recovery,
                      legacy_check=systemd.verify_legacy_inactive)
+
+
+def _reconcile(bundle,policy_raw,provider_raw,dispatch_sha256,name,*,loader,package_scope):
+    """Recover just one already-attributed system group; no backup continuation."""
+    review=bundle["review"]
+    bindings=_validate(bundle,policy_raw,provider_raw,review["mode"])
+    selected._sha(dispatch_sha256)
+    request=review["request_id"]
+    if not selected.REQUEST.fullmatch(request) or name not in bundle["system_reviews"]:
+        raise Deferred("exact interrupted recovery group required")
+    sv=selected.supervisor
+    state=sv.private_directory(bundle["state"])
+    workspace=sv.private_directory(bundle["workspace"])
+    if sv.overlaps(state,workspace):
+        raise Deferred("restoration paths overlap")
+    attempt_dir=sv.private_directory(workspace/("attempt-"+request))
+    stage=sv.private_directory(attempt_dir/"stage")
+    directory=sv.private_directory(stage/name)
+    row=bundle["system_reviews"][name]
+    expected=coordinator.restoration_binding(review,dispatch_sha256)
+    stage_expected=selected.stage_attempt(bundle["inventory"],bundle["dependencies"],
+                  {k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")})
+    attempt=sv.digest(sv.canonical_json(stage_expected))
+    ledger=coordinator.journal.Journal(state)
+    paths=(state,workspace,attempt_dir,stage,directory)
+    identities={p:(p.lstat().st_dev,p.lstat().st_ino) for p in paths}
+
+    def binding_check():
+        for path,identity in identities.items():
+            info=sv.private_directory(path).lstat()
+            if (info.st_dev,info.st_ino)!=identity:
+                raise Deferred("interrupted restoration directory binding changed")
+        ledger.require_active_maintenance(request)
+        for parent,filename,value in ((attempt_dir,"restoration-binding.json",expected),
+                                      (stage,"attempt.json",stage_expected)):
+            if sv.private_directory(parent)!=parent or _read(parent/filename,uid=os.geteuid(),private=True)!=sv.canonical_json(value):
+                raise Deferred("interrupted restoration binding differs")
+        if sv.private_directory(directory)!=directory:
+            raise Deferred("interrupted group path changed")
+        return True
+
+    binding_check()
+    # Verify exact journal before provider construction and again inside
+    # reconciliation under the fresh held owner boundary.
+    r=row["review"]
+    q=systemd.quiescence
+    order,plan_digest,batches=q.reviewed_batches(r["plan"],r["unit_sha256"],r["drain_only"],
+                                                 r["effect_groups"],row["sha256"])
+    q.read_record(q.journal_path(directory,attempt),attempt,order,plan_digest,r["drain_only"],batches)
+    authority=_make_authority(bundle,bindings,loader(provider_raw))
+    deadline=time.monotonic()+coordinator.RESTORATION_SECONDS
+    pins=_restore_pins(bundle,dispatch_sha256,name,attempt)
+    with package_scope() as packages:
+        with authority["reconciliation_scope_factory"](MappingProxyType(pins),directory,deadline) as scope:
+            def owner():
+                coordinator._proof(packages,{},("root_package_lock_held",))
+                return binding_check()
+            proof=RestoreProof(pins,owner,scope.recheck,deadline,FRESH_FLAGS)
+            proof.recheck()
+            adapter=_restore_adapter(row,proof,deadline)
+            record=q.reconcile(directory,attempt=attempt,plan=r["plan"],allowed=r["unit_sha256"],
+                      adapter=adapter,proof=proof,drain_only=r["drain_only"],effect_groups=r["effect_groups"])
+            proof.recheck()
+    return {"status":"services-reconciled","request_id":request,"group":name,
+            "journal_sha256":digest(record),"backup_resumed":False,"admitted":False,
+            "reservation_released":False,"production_last_good":False}
+
+
+def reconcile(pin,name):
+    bundle,policy_raw,provider_raw=_installed_inputs(pin,None)
+    return _reconcile(bundle,policy_raw,provider_raw,pin,name,
+                      loader=_provider,package_scope=coordinator.system.hold_debian_packages)
 
 
 def _timer_plan(bundle,policy_raw,pin,now):

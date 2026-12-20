@@ -34,6 +34,7 @@ timer = load("recovery-timer")
 journal = load("recovery-journal")
 supervisor = selected.supervisor
 digest = selected._digest
+RESTORATION_SECONDS = 180
 
 ROOT_FLAGS = ("installed_identity_verified", "owner_coverage_verified",
               "customer_impact_clear", "board_power_health_clear",
@@ -96,14 +97,22 @@ def _offline(evidence, enrollment, deadline, guard, observe):
     return True
 
 
+def restoration_binding(review, dispatch_sha256):
+    return {"schema_version":1,"scope":"installed-service-restoration",
+            "request_id":review["request_id"],"dispatch_sha256":dispatch_sha256,
+            "review_sha256":digest(review),"owner_runtime_sha256":review["owner_runtime_sha256"]}
+
+
 def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection,
              approval, plan, enrollment, base_root, base_firmware, review, review_sha256,
              root_scope, media_scope, assembled_verifier, group_scope_factory,
              verifiers, owner_adapters, owner_import_paths, package_scope, owner_scope,
-             observe, offline, assemble, writer, budget_factory):
+             observe, offline, assemble, writer, budget_factory, dispatch_sha256=None):
     review,inventory,dependencies,selection,approval,plan,enrollment=(
         selected._freeze(v) for v in (review,inventory,dependencies,selection,approval,plan,enrollment))
     selected._sha(review_sha256)
+    if dispatch_sha256 is not None:
+        selected._sha(dispatch_sha256)
     fields=("schema_version","box_id","request_id","policy_sha256","inventory_sha256",
             "dependencies_sha256","selection_sha256","approval_sha256","assembly_plan_sha256",
             "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256",
@@ -173,6 +182,9 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
     if any(supervisor.overlaps(a,b) for i,a in enumerate(paths) for b in paths[i+1:]):
         raise Deferred("recovery path overlap")
     deadline=time.monotonic()+estimate
+    # Keep the existing owner lease through a bounded compensation grace.
+    # Work checks still use only the original deadline/window.
+    restoration_deadline=deadline+RESTORATION_SECONDS
     budget=budget_factory(**review["budget"])
     initial=budget.observe(workspace,initial=True)
     if any(initial.get(k) is not True for k in ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")):
@@ -234,6 +246,9 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)
         supervisor.tree.sync_dir(workspace)
+        if dispatch_sha256 is not None:
+            supervisor.write_receipt(attempt,"restoration-binding.json",
+                restoration_binding(review,dispatch_sha256))
         pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
         active=[]
         @contextmanager
@@ -242,8 +257,17 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                 raise Deferred("selected stage pins differ")
             owner_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
             with owner_scope(owner_pins,selected_user=review["selected_user"],
-                             owner_import_paths=owner_import_paths,deadline=deadline) as owner:
+                             owner_import_paths=owner_import_paths,deadline=restoration_deadline) as owner:
                 class Held:
+                    def restoration_recheck(self):
+                        # Only exact cooperative ownership; no target,
+                        # resource admission, or work-window dependency.
+                        supervisor.remaining(restoration_deadline)
+                        _proof(packages,{},("root_package_lock_held",))
+                        _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                        ledger.require_active_maintenance(request)
+                        return True
+
                     def recheck(self):
                         unmounted()
                         _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))

@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 spec = importlib.util.spec_from_file_location("quiescence", Path(__file__).with_name("recovery-quiescence.py"))
 quiescence = importlib.util.module_from_spec(spec)
@@ -145,7 +146,7 @@ class SystemAdapter:
     independent owner-authenticated digest is required. No effect until the
     durable journal protocol invokes this adapter under its held owner proof.
     """
-    def __init__(self, review, approved_sha256, proof, *, timeout=15):
+    def __init__(self, review, approved_sha256, proof, *, timeout=15, restoration_only=False, deadline=None):
         if (not isinstance(approved_sha256, str) or not SHA.fullmatch(approved_sha256)
                 or digest(review) != approved_sha256 or type(timeout) is not int
                 or not 1 <= timeout <= 60):
@@ -169,16 +170,27 @@ class SystemAdapter:
             raise ValueError("invalid reviewed absent optional Wants")
         self.absent_wants = frozenset(absent)
         self.review, self.pin = review, approved_sha256
+        if type(restoration_only) is not bool or (restoration_only and deadline is None):
+            raise ValueError("bounded restoration adapter required")
         self.proof, self.timeout = proof, timeout
+        self.restoration_only, self.deadline = restoration_only, deadline
         self.order, _, self.batches = quiescence.reviewed_batches(
             review["plan"], review["unit_sha256"], review["drain_only"], review["effect_groups"], self.pin)
         self.anchors = {anchor: set(members) for anchor, members in self.batches}
         self._verified = False
 
+    def _timeout(self):
+        if self.deadline is None:
+            return self.timeout
+        left = self.deadline-time.monotonic()
+        if not 0 < left:
+            raise ValueError("system restoration deadline exceeded")
+        return min(self.timeout,left)
+
     def _show(self, unit, properties):
         if not isinstance(unit, str) or not UNIT.fullmatch(unit):
             raise ValueError("invalid exact unit name")
-        return _parse(_invoke(["show", "--property=" + ",".join(properties), "--", unit], self.timeout), properties)
+        return _parse(_invoke(["show", "--property=" + ",".join(properties), "--", unit], self._timeout()), properties)
 
     def _unit(self, name):
         values = self._show(name, PROPERTIES)
@@ -289,6 +301,8 @@ class SystemAdapter:
         return self._unit(name)["ActiveState"]
 
     def _effect(self, verb, anchor):
+        if (self.restoration_only and verb!="start"):
+            raise ValueError("restoration adapter cannot stop units")
         if not self._verified or anchor not in self.anchors or anchor in self.review["drain_only"]:
             raise ValueError("unreviewed or drain-only system effect")
         values = self._check()
@@ -311,7 +325,7 @@ class SystemAdapter:
                 if any(values[other]["ActiveState"] != "inactive" for other in conflicts & set(values)):
                     raise ValueError("start would stop another reviewed unit")
         quiescence.supervisor.recheck(self.proof)
-        _invoke([verb, "--job-mode=fail", "--", anchor], self.timeout)
+        _invoke([verb, "--job-mode=fail", "--", anchor], self._timeout())
         # Never attest a completed effect after an external topology change.
         # An uncertain effect retains the durable original-state journal.
         self._check()

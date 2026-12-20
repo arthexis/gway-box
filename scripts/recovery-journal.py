@@ -115,6 +115,14 @@ class Journal:
                        (request_id, kind, "active", time.time_ns(), digest))
         return token
 
+    def require_active_maintenance(self, request_id):
+        """Read only: never infer process death or release a reservation."""
+        self._request(request_id)
+        with self.transaction(read_only=True) as db:
+            rows=db.execute("SELECT request_id,kind FROM requests WHERE state='active'").fetchall()
+        if rows!=[(request_id,"maintenance")]:
+            raise Busy("exact active maintenance reservation unavailable")
+
     def finish(self, request_id, token, outcome):
         self._request(request_id)
         if outcome not in {"completed", "failed"} or type(token) is not str:

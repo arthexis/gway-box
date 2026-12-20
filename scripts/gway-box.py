@@ -54,16 +54,20 @@ def main(argv=None):
         return load_script("verify-raw-image-layout.py").main(args[2:])
     if args[:2] == ["bundle", "expand-image"]:
         return load_script("expand-authenticated-image.py").main(args[2:])
-    if args[:2] in (["backup", "run-installed"], ["backup", "installed-timer-plan"]):
+    if args[:2] in (["backup", "run-installed"], ["backup", "installed-timer-plan"], ["backup", "reconcile-installed"]):
         parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
         parser.add_argument("--dispatch-sha256", required=True)
         if args[1] == "run-installed":
             parser.add_argument("--mode", choices=("manual","scheduled"), required=True)
+        elif args[1] == "reconcile-installed":
+            parser.add_argument("--group", choices=("reports-replay","kindle-replay"), required=True)
         options = parser.parse_args(args[2:])
         try:
             installed = load_script("recovery-installed.py")
             if args[1] == "installed-timer-plan":
                 result = installed.plan(options.dispatch_sha256)
+            elif args[1] == "reconcile-installed":
+                result = installed.reconcile(options.dispatch_sha256, options.group)
             else:
                 result = installed.run(options.dispatch_sha256, options.mode)
         except Exception:
@@ -220,7 +224,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup verify-contract | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup verify-contract | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2

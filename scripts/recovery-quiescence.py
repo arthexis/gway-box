@@ -300,7 +300,7 @@ class QuietWitness:
 
 @contextmanager
 def pause(directory, *, attempt, plan, allowed, adapter, proof,
-          drain_only=(), drain_timeout=5, effect_groups=None):
+          drain_only=(), drain_timeout=5, effect_groups=None, restoration=None):
     """Stop only originally active reviewed units, then restore their states."""
     path = journal_path(directory, attempt)
     # Only trusted adapter code may attest a reviewed installed system plan.
@@ -348,5 +348,15 @@ def pause(directory, *, attempt, plan, allowed, adapter, proof,
         # cannot exit normally after an observed producer reactivation.
         quiet.recheck()
     finally:
-        reconcile(directory, attempt=attempt, plan=plan, allowed=allowed,
-                  adapter=adapter, proof=proof, drain_only=drain_only, effect_groups=effect_groups)
+        # Installed callers supply an independently held restoration-only
+        # adapter. Work admission (pressure, deadline, target) is deliberately
+        # not needed to restore attributed original service state. Fixtures
+        # without that boundary retain the old explicit proof behavior.
+        if restoration is None:
+            reconcile(directory, attempt=attempt, plan=plan, allowed=allowed,
+                      adapter=adapter, proof=proof, drain_only=drain_only, effect_groups=effect_groups)
+        else:
+            with restoration() as (restore_adapter, restore_proof):
+                reconcile(directory, attempt=attempt, plan=plan, allowed=allowed,
+                          adapter=restore_adapter, proof=restore_proof,
+                          drain_only=drain_only, effect_groups=effect_groups)

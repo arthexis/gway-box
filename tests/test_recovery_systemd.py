@@ -121,6 +121,25 @@ class SystemTests(unittest.TestCase):
                        drain_only=self.review["drain_only"], effect_groups=self.review["effect_groups"],
                        adapter=adapter, proof=Proof())
 
+    def test_restoration_only_adapter_refuses_stop(self):
+        import time
+        adapter=manager.SystemAdapter(self.review,self.pin,Proof(),
+                                      restoration_only=True,deadline=time.monotonic()+10)
+        adapter.review_plan(self.review["plan"],self.review["unit_sha256"],
+                            self.review["drain_only"],self.review["effect_groups"])
+        with self.assertRaises(ValueError):
+            adapter.stop(self.trigger)
+        self.assertEqual(self.effects,[])
+
+    def test_expired_restoration_budget_refuses_observation_or_effect(self):
+        import time
+        adapter=manager.SystemAdapter(self.review,self.pin,Proof(),
+                                      restoration_only=True,deadline=time.monotonic()-1)
+        with self.assertRaises(ValueError):
+            adapter.review_plan(self.review["plan"],self.review["unit_sha256"],
+                                self.review["drain_only"],self.review["effect_groups"])
+        self.assertEqual(self.effects,[])
+
     def test_system_plan_durable_resume(self):
         with self.scope(self.adapter()) as held:
             self.assertTrue(held.recheck())

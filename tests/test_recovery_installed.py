@@ -1,5 +1,7 @@
 """Installed dispatch integration; fixture authorities only, never a device."""
 from datetime import datetime, timezone
+from contextlib import contextmanager
+import time
 import hashlib
 import importlib.util
 import json
@@ -36,6 +38,8 @@ class InstalledTests(unittest.TestCase):
         self.refresh()
         self.calls=[]
         self.legacy_check=lambda:True
+        self.restore_ok=True
+        self.fresh_ok=True
         for module in (installed.coordinator,installed.selected):
             clock=patch.object(module,"datetime",wraps=datetime)
             clock.start().now.side_effect=lambda *args:f.now
@@ -56,8 +60,92 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(bundle,self.bundle)
         f=self.f
         return {"root_scope":f.root_scope,"media_scope":f.media_scope,"assembled_verifier":f.assembled,
-                "group_scope_factory":f.group_scope,"verifiers":f.f.kw["verifiers"],
+                "group_scope_factory":self.group_scope,"verifiers":f.f.kw["verifiers"],
+                "reconciliation_scope_factory":self.reconciliation_scope,
                 "captures":{"history":f.f.capture_history}}
+
+    @contextmanager
+    def group_scope(self,name,directory,attempt,held):
+        with self.f.group_scope(name,directory,attempt,held) as existing:
+            outer=self
+            class Scope:
+                def recheck(self):
+                    return existing.recheck()
+                def restoration_recheck(self,pins):
+                    return {**pins,**dict.fromkeys(installed.RESTORE_FLAGS,outer.restore_ok)}
+            yield Scope()
+
+    @contextmanager
+    def reconciliation_scope(self,pins,directory,deadline):
+        self.calls.append("reconciliation-scope")
+        self.assertGreater(deadline,time.monotonic())
+        outer=self
+        class Fresh:
+            def recheck(self):
+                return {**pins,**dict.fromkeys(installed.FRESH_FLAGS,outer.fresh_ok)}
+        yield Fresh()
+
+    def manager(self):
+        sf=system_fixture.SystemTests("test_system_plan_durable_resume")
+        sf.setUp()
+        self.addCleanup(sf.doCleanups)
+        for arg,value in (("_invoke",sf.invoke),("_file_digest",lambda _: "a"*64)):
+            mock=patch.object(installed.systemd,arg,side_effect=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        return sf
+
+    def configure_reports(self,sf):
+        # A reviewed system group in the real coordinator graph, rather
+        # than calling groupscope against an arbitrary fixture directory.
+        f=self.f.f; bundle=self.bundle; review=bundle["review"]; d=installed.digest
+        for rows in (f.inventory["groups"],f.graph["groups"],f.approval["groups"]):
+            for row in rows:
+                if row["id"]=="developer-continuation":
+                    row["id"]="reports-replay"
+        for row in bundle["plan"]["mappings"]:
+            if row["group"]=="developer-continuation":
+                row["group"]="reports-replay"
+        for key in ("inventory","dependencies"):
+            review[key+"_sha256"]=d(bundle[key])
+            f.selection[key+"_sha256"]=d(bundle[key])
+            bundle["plan"][key+"_sha256"]=d(bundle[key])
+        f.refresh_review()
+        for key in ("selection","approval"):
+            review[key+"_sha256"]=d(bundle[key])
+            bundle["plan"][key+"_sha256"]=d(bundle[key])
+        review["assembly_plan_sha256"]=d(bundle["plan"])
+        f.policy["quiescence"]["candidate_units"]=list(set(f.policy["quiescence"]["candidate_units"]) |
+                                                       (set(sf.review["plan"])-set(sf.review["drain_only"])))
+        f.policy_pins()
+        review["policy_sha256"]=f.kw["policy_sha256"]
+        f.kw["verifiers"]["reports-replay"]=f.kw["verifiers"].pop("developer-continuation")
+        bundle["system_reviews"]={"reports-replay":{"review":sf.review,"sha256":sf.pin,"drain_timeout":5}}
+        self.refresh()
+
+    def pending_attempt(self,sf):
+        self.configure_reports(sf)
+        # Work stops are real SystemAdapter operations against the simulated
+        # manager. A lost owner restoration witness deliberately leaves the
+        # journal pending for the fresh recovery command.
+        original=installed.systemd._invoke.side_effect
+        def invoke(args,timeout):
+            result=original(args,timeout)
+            if args[0]=="stop" and args[-1]==sf.service:
+                self.restore_ok=False
+                # Cause work admission to fail after the real stop.
+                self.f.now=datetime(2026,12,21,0,0,tzinfo=timezone.utc)
+            return result
+        installed.systemd._invoke.side_effect=invoke
+        with self.assertRaises(ValueError): self.dispatch()
+        installed.systemd._invoke.side_effect=original
+        journal=self.f.workspace/("attempt-"+self.bundle["review"]["request_id"])/"stage/reports-replay/quiescence.json"
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+        return journal
+
+    def recover(self):
+        return installed._reconcile(self.bundle,self.f.f.kw["policy_raw"],self.provider,self.pin,
+              "reports-replay",loader=self.loader,package_scope=self.f.package_scope)
 
     def loader(self,raw):
         self.calls.append("loader")
@@ -177,24 +265,141 @@ class InstalledTests(unittest.TestCase):
         self.assertIn("Persistent=false",timer)
 
     def test_actual_system_scope_is_composed_with_owner_and_journal(self):
-        sf=system_fixture.SystemTests("test_system_plan_durable_resume")
-        sf.setUp()
-        self.addCleanup(sf.doCleanups)
-        # Only the actual system-manager subprocess and installed hash
-        # observation are fixtures. Use source SystemAdapter + pause.
-        with patch.object(installed.systemd,"_invoke",side_effect=sf.invoke), \
-             patch.object(installed.systemd,"_file_digest",return_value="a"*64):
-            self.bundle["system_reviews"]={"reports-replay":{
-                "review":sf.review,"sha256":sf.pin,"drain_timeout":5}}
-            bindings=installed.selected._review(self.bundle["inventory"],self.bundle["dependencies"],
-                          self.bundle["selection"],self.bundle["approval"],self.bundle["review"]["approval_sha256"])
-            authority=installed._authorities(self.bundle,bindings,self.builder,self.legacy_check)
-            with authority["group_scope_factory"]("reports-replay",sf.root,"b"*64,
-                                      fixture.Proof({"root_package_lock_held":True})) as proof:
-                self.assertTrue(proof.recheck())
-            self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
-                                          ("start",sf.service),("start",sf.trigger)])
-            self.assertEqual(json.loads((sf.root/"quiescence.json").read_text())["status"],"reconciled")
+        sf=self.manager()
+        self.configure_reports(sf)
+        self.assertEqual(self.dispatch()["status"],"candidate-offline-verified")
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        journal=self.f.workspace/("attempt-"+self.bundle["review"]["request_id"])/"stage/reports-replay/quiescence.json"
+        self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
+
+    def test_work_window_expiry_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        original=installed.systemd._invoke.side_effect
+        def invoke(args,timeout):
+            result=original(args,timeout)
+            if args[0]=="stop" and args[-1]==sf.service:
+                self.f.now=datetime(2026,12,21,0,0,tzinfo=timezone.utc)
+            return result
+        installed.systemd._invoke.side_effect=invoke
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        journal=self.f.workspace/("attempt-"+self.bundle["review"]["request_id"])/"stage/reports-replay/quiescence.json"
+        self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
+        self.assertNotIn("write",self.f.events)
+        self.assertEqual(installed.coordinator.journal.Journal(self.f.w.state).status()["active_count"],1)
+
+    def test_pressure_loss_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        class Pressure(fixture.Budget):
+            def observe(self,*args,**kwargs):
+                value=super().observe(*args,**kwargs)
+                if ("stop",sf.service) in sf.effects:
+                    value["resource_pressure_clear"]=False
+                return value
+        self.f.kw["budget_factory"]=Pressure
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
+    def test_staging_capacity_loss_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        class Space(fixture.Budget):
+            def observe(self,*args,**kwargs):
+                if ("stop",sf.service) in sf.effects:
+                    raise ValueError("fixture staging capacity lost")
+                return super().observe(*args,**kwargs)
+        self.f.kw["budget_factory"]=Space
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
+    def test_media_disappearance_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        normal=self.f.observation
+        def observe(deadline):
+            if ("stop",sf.service) in sf.effects:
+                return {"blockdevices":normal["blockdevices"][:-1]}
+            return normal
+        self.f.kw["observe"]=observe
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
+    def test_missing_restoration_callback_blocks_stop(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        self.group_scope=self.f.group_scope
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[])
+
+    def test_restore_authority_required_before_first_stop(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        self.restore_ok=False
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[])
+        self.assertNotIn("write",self.f.events)
+
+    def test_fresh_reconciliation_after_interruption_and_expired_window(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service)])
+        result=self.recover()
+        self.assertEqual(result["status"],"services-reconciled")
+        self.assertFalse(result["backup_resumed"])
+        self.assertFalse(result["reservation_released"])
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
+        self.assertEqual(self.recover()["status"],"services-reconciled")
+        self.assertEqual(len(sf.effects),4)
+        self.assertNotIn("write",self.f.events)
+
+    def test_fresh_reconciliation_refuses_missing_ownership_or_changed_binding(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        self.fresh_ok=False
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.fresh_ok=True
+        self.pin="a"*64
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+
+    def test_fresh_reconciliation_rejects_changed_topology(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        sf.external["tmp.mount"]["LoadState"]="loaded"
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+
+    def test_fresh_reconciliation_rejects_changed_attempt(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        attempt=journal.parent.parent/"attempt.json"
+        value=json.loads(attempt.read_text())
+        value["request_id"]="e"*32
+        attempt.write_bytes(installed.selected.supervisor.canonical_json(value))
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+
+    def test_reconcile_cli_without_installed_authority_is_deferred(self):
+        run=subprocess.run([sys.executable,"-B",str(ROOT/"scripts/gway-box.py"),"backup","reconcile-installed",
+                           "--group","reports-replay","--dispatch-sha256","a"*64],capture_output=True,text=True)
+        self.assertEqual(run.returncode,3)
+        self.assertFalse(json.loads(run.stdout)["admitted"])
 
     def test_non_group_unit_rejected_before_provider(self):
         self.bundle["system_reviews"]={"system-rebuild":{

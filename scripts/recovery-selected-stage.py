@@ -199,6 +199,15 @@ def _space(parent, minimum):
         raise Deferred("private staging capacity insufficient")
 
 
+def stage_attempt(inventory,dependencies,pins):
+    """Canonical selected attempt identity shared by capture and recovery."""
+    return {"schema_version":1,"scope":"selected-resource-stage",
+            "box_id":inventory["box_id"],**pins,
+            "inventory_sha256":_digest(inventory),"dependencies_sha256":_digest(dependencies),
+            "order":supervisor.contract.order_groups(inventory,dependencies),
+            "production_last_good":False,"backup_admitted":False}
+
+
 def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory, dependencies,
                            selection, approval, approved_sha256, request_id, estimated_seconds,
                            minimum_free_bytes, admission, scopes, verifiers, owner_adapters):
@@ -262,10 +271,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     selection_sha256 = _digest(selection)
     pins = {"request_id": request_id, "policy_sha256": policy_sha256,
             "selection_sha256": selection_sha256, "approval_sha256": approved_sha256}
-    attempt = {"schema_version": 1, "scope": "selected-resource-stage",
-               "box_id": inventory["box_id"], **pins,
-               "inventory_sha256": _digest(inventory), "dependencies_sha256": _digest(dependencies),
-               "order": order, "production_last_good": False, "backup_admitted": False}
+    attempt = stage_attempt(inventory,dependencies,pins)
 
     _space(parent, minimum_free_bytes)
     with admission(MappingProxyType(pins), staging_binding) as held:
