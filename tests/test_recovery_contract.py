@@ -77,7 +77,8 @@ class RestoreContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             contract.order_groups(self.data, self.plan)
 
-    def stage(self, root, *, include_plan=True, mode="recover", metadata_role="metadata"):
+    def stage(self, root, *, include_plan=True, mode="recover", metadata_role="metadata",
+              selection=None, selection_role="metadata"):
         source = root / "source"
         source.mkdir()
         payloads = {"image.bin": ("recovery-image" if mode == "recover" else "base-image", b"fixture"),
@@ -85,6 +86,8 @@ class RestoreContractTests(unittest.TestCase):
                     contract.INVENTORY: ("metadata", json.dumps(self.data).encode())}
         if include_plan:
             payloads[contract.DEPENDENCIES] = (metadata_role, json.dumps(self.plan).encode())
+        if selection is not None:
+            payloads[contract.SELECTION] = (selection_role, json.dumps(selection).encode())
         for name, (_, raw) in payloads.items():
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +114,29 @@ class RestoreContractTests(unittest.TestCase):
                 self.assertIs(result[flag], False)
             self.assertEqual(before, {p.relative_to(target): p.read_bytes()
                                       for p in target.rglob("*") if p.is_file()})
+
+    def test_bundle_binds_candidate_selection(self):
+        selection = json.loads((ROOT / "docs/recovery/gway-001.selection.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            target, digest = self.stage(Path(tmp), selection=selection)
+            result = contract.verify(target, digest, "arm64", "gway-001")
+            self.assertTrue(result["candidate_selection_verified"])
+            self.assertEqual(result["candidate_path_count"], 11)
+            self.assertFalse(result["installed_paths_verified"])
+            self.assertFalse(result["backup_admitted"])
+
+    def test_bundle_rejects_invalid_or_wrong_role_selection(self):
+        selection = json.loads((ROOT / "docs/recovery/gway-001.selection.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            selection["bindings"].pop()
+            target, digest = self.stage(Path(tmp), selection=selection)
+            with self.assertRaises(ValueError):
+                contract.verify(target, digest, "arm64", "gway-001")
+        with tempfile.TemporaryDirectory() as tmp:
+            selection = json.loads((ROOT / "docs/recovery/gway-001.selection.json").read_text())
+            target, digest = self.stage(Path(tmp), selection=selection, selection_role="configuration")
+            with self.assertRaises(ValueError):
+                contract.verify(target, digest, "arm64", "gway-001")
 
     def test_bundle_missing_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

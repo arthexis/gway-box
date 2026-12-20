@@ -1,0 +1,156 @@
+"""Validate source-reviewed candidate resource selectors without inspecting a node.
+
+This companion to the selected inventory and group graph records concrete
+paths when known and explicit unresolved obligations for every required
+resource. It is not an executable capture plan or proof of installed identity.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path, PurePosixPath
+import re
+import sys
+
+spec = importlib.util.spec_from_file_location(
+    "restore_contract", Path(__file__).with_name("verify-recovery-contract.py"))
+contract = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(contract)
+inventory = contract.inventory
+SHA = re.compile(r"[a-f0-9]{64}\Z")
+REVISION = re.compile(r"[a-f0-9]{40}\Z")
+REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+PATH = re.compile(r"/[A-Za-z0-9._+@/-]{1,1023}\Z")
+SELECTOR = {"sqlite", "file", "directory", "repository-parent", "discovery-root"}
+VOLATILE = tuple(PurePosixPath(p) for p in
+                 ("/dev", "/proc", "/sys", "/run", "/tmp", "/var/tmp", "/media", "/mnt"))
+
+
+def canonical_digest(data):
+    raw = (json.dumps(data, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def absolute_selector(path):
+    if not isinstance(path, str) or not PATH.fullmatch(path):
+        raise ValueError("invalid candidate selector")
+    value = PurePosixPath(path)
+    if (value.as_posix() != path or ".." in value.parts or "." in value.parts
+            or "//" in path or value == PurePosixPath("/")
+            or any(value == root or root in value.parents for root in VOLATILE)):
+        raise ValueError("unsafe or noncanonical candidate selector")
+    return value
+
+
+def validate(data, graph, selection):
+    order = contract.order_groups(data, graph)
+    inventory.fields(selection, ("schema_version", "box_id", "inventory_sha256",
+                                 "dependencies_sha256", "bindings", "unresolved"))
+    if (type(selection["schema_version"]) is not int or selection["schema_version"] != 1
+            or selection["box_id"] != data["box_id"]
+            or not isinstance(selection["inventory_sha256"], str)
+            or not SHA.fullmatch(selection["inventory_sha256"])
+            or selection["inventory_sha256"] != canonical_digest(data)
+            or not isinstance(selection["dependencies_sha256"], str)
+            or not SHA.fullmatch(selection["dependencies_sha256"])
+            or selection["dependencies_sha256"] != canonical_digest(graph)):
+        raise ValueError("selected inventory or graph binding mismatch")
+    for reason in inventory.sequence(selection["unresolved"]):
+        inventory.description(reason)
+    resources = {row["id"]: row for row in data["resources"]}
+    covered = set()
+    paths = set()
+    candidate_count = 0
+    for row in inventory.sequence(selection["bindings"]):
+        inventory.fields(row, ("id", "owner", "method", "basis", "selectors", "unresolved"))
+        key = inventory.identifier(row["id"])
+        if key in covered or key not in resources:
+            raise ValueError("unknown or duplicate resource selection")
+        expected = resources[key]
+        if (row["owner"], row["method"]) != (expected["owner"], expected["method"]):
+            raise ValueError("resource owner or capture method mismatch")
+        covered.add(key)
+        # These are evidence *origins*, not actual installed admission.
+        basis = row["basis"]
+        if not isinstance(basis, dict) or "kind" not in basis:
+            raise ValueError("candidate provenance missing")
+        if basis["kind"] == "owner-source":
+            inventory.fields(basis, ("kind", "repository", "revision"))
+            if (not isinstance(basis["repository"], str) or not REPO.fullmatch(basis["repository"])
+                    or not isinstance(basis["revision"], str) or not REVISION.fullmatch(basis["revision"])):
+                raise ValueError("owner source must be exact-pinned")
+        elif basis["kind"] in ("historical-inventory", "unresolved"):
+            inventory.fields(basis, ("kind",))
+        else:
+            raise ValueError("unknown candidate provenance")
+        for reason in inventory.sequence(row["unresolved"]):
+            inventory.description(reason)
+        selectors = row["selectors"]
+        if type(selectors) is not list or len(selectors) > 100:
+            raise ValueError("invalid candidate selectors")
+        if (not selectors) != (basis["kind"] == "unresolved"):
+            raise ValueError("selector availability/provenance mismatch")
+        kinds = []
+        labels = set()
+        for item in selectors:
+            inventory.fields(item, ("id", "kind", "path"))
+            label = inventory.identifier(item["id"])
+            if label in labels or item["kind"] not in SELECTOR:
+                raise ValueError("duplicate selector or unknown selector kind")
+            labels.add(label)
+            candidate = absolute_selector(item["path"])
+            if any(candidate == other or candidate in other.parents or other in candidate.parents
+                   for other in paths):
+                raise ValueError("duplicate or overlapping candidate selectors")
+            paths.add(candidate)
+            if len(paths) > 1000:
+                raise ValueError("candidate selector bound exceeded")
+            kinds.append(item["kind"])
+        if selectors:
+            method = row["method"]
+            if method == "sqlite" and kinds != ["sqlite"]:
+                raise ValueError("SQLite binding requires one exact database path")
+            if method == "sqlite-discovery" and kinds != ["discovery-root"]:
+                raise ValueError("SQLite discovery binding requires one explicit root")
+            if method == "git-worktree" and kinds != ["repository-parent"]:
+                raise ValueError("worktrees require enumeration, not a parent-level capture")
+            if method in {"stable-tree", "owner-contract", "postgres-logical"} and not set(kinds) <= {
+                    "directory", "file"}:
+                raise ValueError("owner selection must use explicit file/directory scopes")
+            candidate_count += 1
+    if covered != set(resources):
+        raise ValueError("missing required resource selection")
+    return {"status": "candidate-selection-validated", "box_id": data["box_id"],
+            "resource_count": len(resources), "group_count": len(order),
+            "resources_with_candidate_paths": candidate_count, "candidate_path_count": len(paths),
+            "resources_without_paths": len(resources) - candidate_count,
+            "inventory_complete": False, "installed_paths_verified": False,
+            "owner_contracts_verified": False, "backup_admitted": False,
+            "restore_verified": False, "activation_authorized": False}
+
+
+def read(path):
+    with Path(path).open("rb") as src:
+        raw = src.read(inventory.LIMIT + 1)
+    if len(raw) > inventory.LIMIT:
+        raise ValueError("selection metadata too large")
+    return json.loads(raw, object_pairs_hook=inventory.unique_pairs)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("inventory", type=Path)
+    p.add_argument("dependencies", type=Path)
+    p.add_argument("selection", type=Path)
+    args = p.parse_args(argv)
+    try:
+        result = validate(read(args.inventory), read(args.dependencies), read(args.selection))
+    except (OSError, ValueError, TypeError, RecursionError):
+        print(json.dumps({"status": "rejected", "reason": "invalid candidate resource selection"}))
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

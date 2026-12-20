@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "box_id": "gway-001",
+  "inventory_sha256": "5ca6a3904297cc728e4d558716049d8a15c00bb2a1ffc1447f6aa2eb967929c1",
+  "dependencies_sha256": "0db4ccaf460497557cb4d4e2d1494e89cb9391dececd24f725db06163226e4dc",
+  "bindings": [
+    {
+      "id": "boot-root",
+      "owner": "gway-box",
+      "method": "stable-tree",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Resolve actual boot mount, root/package/configuration selectors and scoped exclusions; no blanket root-directory snapshot."
+      ]
+    },
+    {
+      "id": "node-identity",
+      "owner": "gway-box",
+      "method": "stable-tree",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Owner must enumerate protected identity, keys, certificates, network and bastion recovery with permissions; never commit actual secret material."
+      ]
+    },
+    {
+      "id": "worktrees",
+      "owner": "repository-owners",
+      "method": "git-worktree",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "enumeration-root",
+          "kind": "repository-parent",
+          "path": "/home/arthe/Repos"
+        }
+      ],
+      "unresolved": [
+        "Enumerate individual repositories, exact commit/index/worktree ownership and linked worktree/alternates/submodule policy."
+      ]
+    },
+    {
+      "id": "codex-primary",
+      "owner": "gway-agent-ops",
+      "method": "sqlite-discovery",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "enumeration-root",
+          "kind": "discovery-root",
+          "path": "/home/arthe/.codex"
+        }
+      ],
+      "unresolved": [
+        "Resolve all required discovered databases, rollout history and exact account/workspace identity under owner boundary."
+      ]
+    },
+    {
+      "id": "codex-agent",
+      "owner": "gway-agent-ops",
+      "method": "sqlite-discovery",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "enumeration-root",
+          "kind": "discovery-root",
+          "path": "/home/arthe/.local/share/gway-agent-ops/codex-home"
+        }
+      ],
+      "unresolved": [
+        "Resolve all required discovered databases, rollout history and exact owner/dispatch relationship under owner boundary."
+      ]
+    },
+    {
+      "id": "agent-state",
+      "owner": "gway-agent-ops",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Owner must resolve durable task, journal, dispatch, workspace and lease scopes; do not copy raw live databases or replay reservations."
+      ]
+    },
+    {
+      "id": "remote-jobs",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/gway-remote-exec-arthe/jobs.sqlite3"
+        }
+      ],
+      "unresolved": [
+        "Confirm canonical installed selected executor account, active ledger and durable gate semantics."
+      ]
+    },
+    {
+      "id": "executor-jobs",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/gway-exec/jobs.sqlite3"
+        }
+      ],
+      "unresolved": [
+        "Confirm whether legacy/root ledger remains required, active or historical; no implied deletion or exclusion."
+      ]
+    },
+    {
+      "id": "remote-receipts",
+      "owner": "gway-remote",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Resolve actual registration and deployment/operation receipt roots with owner and secret treatment."
+      ]
+    },
+    {
+      "id": "csms",
+      "owner": "ocpp-csms",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Use owner active schema and snapshot API; select actual storage and lock only with owner attestation."
+      ]
+    },
+    {
+      "id": "postgres",
+      "owner": "postgresql",
+      "method": "postgres-logical",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Resolve local socket, required database consumers, extensions, roles/globals, protected credentials and cross-resource consistency."
+      ]
+    },
+    {
+      "id": "reports-warehouse",
+      "owner": "ocpp-reports",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/ocpp-reports/warehouse.sqlite"
+        }
+      ],
+      "unresolved": [
+        "Verify actual installed source/collector role and cursor/producer/replication invariants."
+      ]
+    },
+    {
+      "id": "reports-auth",
+      "owner": "ocpp-reports",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/ocpp-reports/local-dashboard-auth.sqlite"
+        }
+      ],
+      "unresolved": [
+        "Confirm active auth instance and protected account/session restore semantics."
+      ]
+    },
+    {
+      "id": "reports-cursors",
+      "owner": "ocpp-reports",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Resolve actual forwarder cursor/binding, Collector acknowledgements, diagnostics and source topology; existing fixtures are limited."
+      ]
+    },
+    {
+      "id": "desktop-index",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/gway-desktop-artifacts/artifacts.sqlite"
+        }
+      ],
+      "unresolved": [
+        "Verify active owner index and default private-pixel omission semantics; no implicit blob retention."
+      ]
+    },
+    {
+      "id": "desktop-blobs",
+      "owner": "gway-remote",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Resolve explicit owner-approved omission or opt-in private payload roots, retention, integrity and referral invariants."
+      ]
+    },
+    {
+      "id": "mail-index",
+      "owner": "gway-mail",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/gway-mail/receipts.sqlite3"
+        }
+      ],
+      "unresolved": [
+        "Confirm active receipt DB and required sender/account identity with no-loss/idempotent replay contract."
+      ]
+    },
+    {
+      "id": "mail-queue",
+      "owner": "gway-mail",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Resolve exact queue and payload locations plus delivery acknowledgement semantics."
+      ]
+    },
+    {
+      "id": "arthexis-local",
+      "owner": "arthexis",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/arthexis-2/db.sqlite3"
+        }
+      ],
+      "unresolved": [
+        "Confirm which instance is active, auth/media dependencies, and restore isolation."
+      ]
+    },
+    {
+      "id": "arthexis-app",
+      "owner": "arthexis",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/opt/arthexis/app/db.sqlite3"
+        }
+      ],
+      "unresolved": [
+        "Confirm which instance is active, auth/media dependencies, and restore isolation."
+      ]
+    },
+    {
+      "id": "arthexis-state",
+      "owner": "arthexis",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Owner must select media/configuration/identity and referenced durable state for each required instance."
+      ]
+    },
+    {
+      "id": "kindle-state",
+      "owner": "kindle-postbox",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Private owner maintains the proposed selectors for inbox, public and per-device libraries, registry, configuration and source documents. Confirm installed paths, upload boundary, timer/path/daemon reconciliation and delivery acceptance without publishing private owner paths."
+      ]
+    },
+    {
+      "id": "peripheral-config",
+      "owner": "component-owners",
+      "method": "owner-contract",
+      "basis": {
+        "kind": "unresolved"
+      },
+      "selectors": [],
+      "unresolved": [
+        "Component owners must enumerate active durable configuration and exact restore constraints."
+      ]
+    }
+  ],
+  "unresolved": [
+    "Actual installed node path and owner attestation for every resource; required paths may differ or new resources may exist.",
+    "Explicit profile inclusion/exclusion and complete coupled restore, protected identity and quiescence evidence remain mandatory."
+  ]
+}

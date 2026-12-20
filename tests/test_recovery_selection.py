@@ -1,0 +1,114 @@
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("selection", ROOT / "scripts/recovery-selection.py")
+selection = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(selection)
+
+
+class SelectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = ROOT / "docs/recovery"
+        self.inventory, self.graph, self.data = (
+            json.loads((directory / name).read_text()) for name in
+            ("gway-001.resources.json", "gway-001.dependencies.json", "gway-001.selection.json"))
+
+    def row(self, key):
+        return next(r for r in self.data["bindings"] if r["id"] == key)
+
+    def verify(self):
+        return selection.validate(self.inventory, self.graph, self.data)
+
+    def test_candidate_inventory_complete_as_review_only(self):
+        result = self.verify()
+        self.assertEqual(result["resource_count"], 23)
+        self.assertEqual(result["group_count"], 9)
+        self.assertEqual(result["resources_with_candidate_paths"], 11)
+        self.assertEqual(result["resources_without_paths"], 12)
+        self.assertEqual(result["candidate_path_count"], 11)
+        for flag in ("inventory_complete", "installed_paths_verified", "owner_contracts_verified",
+                     "backup_admitted", "restore_verified", "activation_authorized"):
+            self.assertIs(result[flag], False)
+
+    def test_missing_or_duplicate_binding(self):
+        original = self.data["bindings"].pop()
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.data["bindings"].append(original)
+        self.data["bindings"].append(copy.deepcopy(original))
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_inventory_graph_drift(self):
+        self.inventory["unresolved"].append("additional required review")
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.data["inventory_sha256"] = selection.canonical_digest(self.inventory)
+        self.graph["groups"].reverse()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_owner_or_method_mismatch(self):
+        self.row("remote-jobs")["owner"] = "other"
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.row("remote-jobs")["owner"] = "gway-remote"
+        self.row("remote-jobs")["method"] = "stable-tree"
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_unsafe_noncanonical_or_volatile_path(self):
+        selector = self.row("remote-jobs")["selectors"][0]
+        for invalid in ("/", "/tmp/test", "/run/owner", "/dev/sda", "/proc/test",
+                        "/var/tmp/private", "/media/test", "/mnt/test", "//var/lib/test",
+                        "/var/lib//test", "/var/lib/../test", "/var/lib/./test",
+                        "/var/lib/test/", "/var/lib/*.sqlite", "var/lib/test"):
+            with self.subTest(invalid=invalid):
+                selector["path"] = invalid
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+    def test_overlapping_candidate_scope(self):
+        self.row("executor-jobs")["selectors"][0]["path"] = self.row("remote-jobs")["selectors"][0]["path"]
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.row("executor-jobs")["selectors"][0]["path"] = "/home/arthe/.codex/overlap.db"
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_no_parent_as_single_worktree_or_raw_db_tree(self):
+        self.row("worktrees")["selectors"][0]["kind"] = "directory"
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.row("worktrees")["selectors"][0]["kind"] = "repository-parent"
+        self.row("remote-jobs")["selectors"][0]["kind"] = "directory"
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_unresolved_cannot_be_empty_or_claim_admission(self):
+        self.row("kindle-state")["unresolved"] = []
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.row("kindle-state")["unresolved"] = ["owner review"]
+        self.data["backup_admitted"] = True
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_private_selection_can_have_exact_owner_pin(self):
+        row = self.row("kindle-state")
+        row["basis"] = {"kind": "owner-source", "repository": "fixture/owner", "revision": "a"*40}
+        row["selectors"] = [{"id": "inbox", "kind": "directory", "path": "/private/fixture/inbox"}]
+        self.assertEqual(self.verify()["candidate_path_count"], 12)
+        row["basis"]["revision"] = "main"
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_no_live_filesystem_observation(self):
+        # Success does not depend on a user's machine or any actual node.
+        self.row("remote-jobs")["selectors"][0]["path"] = "/does-not-exist/fixture.db"
+        self.assertFalse(self.verify()["installed_paths_verified"])
+
