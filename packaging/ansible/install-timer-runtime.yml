@@ -1,0 +1,31 @@
+---
+# First deployment phase: timer-only sources, no private policy or systemd
+# units, no activation, no media. Explicit install is limited to gway-001.
+- name: Deploy the GWay Box timer runtime without configuration
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Require explicit system install or private staging
+      ansible.builtin.assert:
+        that:
+          - (box_timer_install | default(false)) is boolean
+          - (box_timer_stage_root is defined) != (box_timer_install | default(false))
+        quiet: true
+    - name: Select fixed installation root or private fixture root
+      ansible.builtin.set_fact:
+        box_timer_prefix: "{{ '' if (box_timer_install | default(false)) else box_timer_stage_root }}"
+    - name: Preflight existing installation paths without private policy access
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/check-timer-install-target.py', '--runtime-only'] + (['--install'] if (box_timer_install | default(false)) else ['--stage-root', box_timer_stage_root]) }}"
+      changed_when: false
+      check_mode: false
+    - name: Require inactive units before replacing code
+      ansible.builtin.import_tasks: tasks/require-inactive-timer.yml
+    - name: Install reviewed timer runtime only
+      ansible.builtin.import_tasks: tasks/install-timer-runtime.yml
+      when: not ansible_check_mode
+    - name: Report runtime-only deployment
+      ansible.builtin.debug:
+        msg: "Timer runtime only. No configuration, service activation, or backup execution."

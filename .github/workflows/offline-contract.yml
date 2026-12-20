@@ -76,6 +76,7 @@ jobs:
           PYTHON="$(command -v python3)"
           ansible-playbook --version
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "$PYTHON" -B tests/integration/ansible_staging.py
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "$PYTHON" -B tests/integration/ansible_timer.py
   arm64-offline:
     runs-on: ubuntu-24.04-arm
     steps:
