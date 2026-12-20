@@ -1,0 +1,277 @@
+"""End-to-end disposable source data; no real devices or owner services."""
+import contextlib
+from datetime import datetime, timezone
+import importlib.util
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import time
+import unittest
+from unittest.mock import patch
+
+import test_recovery_selected_stage as staged
+import test_recovery_card_writer as writer_fixture
+
+ROOT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location("coordinator",ROOT/"scripts/recovery-coordinator.py")
+c=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(c)
+
+
+class Proof:
+    def __init__(self, values): self.values=values
+    def recheck(self): return dict(self.values)
+
+
+class Budget:
+    required_bytes=1
+    def __init__(self, **kwargs): pass
+    def observe(self,path,*,binding=None,initial=False):
+        info=path.lstat()
+        actual=(info.st_dev,info.st_ino)
+        if binding is not None and binding!=actual:
+            raise ValueError("fixture binding changed")
+        return {"staging_binding":actual,"initial_budget_verified":initial,
+                "resource_pressure_clear":True,"private_staging_storage_verified":True}
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.f=staged.SelectedStageTests("test_real_selected_native_and_owner_capture")
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
+        self.w=writer_fixture.WriterTests("test_actual_payload_copy_verification_and_receipt")
+        self.w.setUp()
+        self.addCleanup(self.w.doCleanups)
+        f,w=self.f,self.w
+        for obj in (f.inventory,f.graph,f.selection,f.approval,f.policy):
+            obj["box_id"]="gway-001"
+        f.selection["inventory_sha256"]=c.digest(f.inventory)
+        f.selection["dependencies_sha256"]=c.digest(f.graph)
+        f.refresh_review()
+        f.policy_pins()
+        self.workspace=f.root/"workspace"
+        self.workspace.mkdir(mode=0o700)
+        c.journal.Journal(w.state).initialize()
+        (w.root/"var/lib/recovery").mkdir(parents=True)
+        self.enrollment={**w.media,"box_id":f.inventory["box_id"]}
+        self.base={"root":c.card.manifest(w.root,firmware=False,deadline=time.monotonic()+30),
+                   "firmware":c.card.manifest(w.firmware,firmware=True,deadline=time.monotonic()+30)}
+        d=c.digest
+        self.plan={"schema_version":1,"box_id":f.inventory["box_id"],
+                   "inventory_sha256":d(f.inventory),"dependencies_sha256":d(f.graph),
+                   "selection_sha256":d(f.selection),"approval_sha256":d(f.approval),
+                   "base_sha256":d(self.base),"enrollment_sha256":c.card.media.digest(c.card.media.normalize_enrollment(self.enrollment)),
+                   "mappings":[
+                       {"group":"system-rebuild","resource":"config","source":".","volume":"root","destination":"var/lib/recovery/config"},
+                       {"group":"developer-continuation","resource":"database","source":"db","volume":"root","destination":"var/lib/recovery/state.db"},
+                       {"group":"developer-continuation","resource":"history","source":".","volume":"root","destination":"var/lib/recovery/history"}]}
+        self.review={"schema_version":1,"box_id":f.inventory["box_id"],"request_id":"d"*32,
+               "policy_sha256":f.kw["policy_sha256"],"inventory_sha256":d(f.inventory),
+               "dependencies_sha256":d(f.graph),"selection_sha256":d(f.selection),
+               "approval_sha256":d(f.approval),"assembly_plan_sha256":d(self.plan),
+               "enrollment_sha256":self.plan["enrollment_sha256"],"prior_generation_sha256":"b"*64,
+               "owner_runtime_sha256":"c"*64,"scheduled_date":"2026-12-20","mode":"manual",
+               "estimated_seconds":120,"capture_seconds":60,"selected_user":"fixture","budget":{},
+               "target_reserve_bytes":1,"target_reserve_inodes":1,"owner_import_paths_sha256":d([])}
+        self.now=datetime(2026,12,20,18,5,tzinfo=timezone.utc)
+        for module in (c,c.selected):
+            clock=patch.object(module,"datetime",wraps=datetime)
+            clock.start().now.side_effect=lambda *a:self.now
+            self.addCleanup(clock.stop)
+        fixture_device=max(w.base.lstat().st_dev,f.root.lstat().st_dev)+1000000
+        mount=patch.object(c.card,"_target_mount",side_effect=lambda p,n,k,r:
+                      (fixture_device+(1 if k=="vfat" else 2),21 if k=="vfat" else 22))
+        mount.start()
+        self.addCleanup(mount.stop)
+        self.events=[]
+        self.root_flags=dict.fromkeys(c.ROOT_FLAGS,True)
+        self.prior="9:1"
+        self.offline_ok=True
+        self.assembly_ok=True
+        self.media_flags=dict.fromkeys(c.MEDIA_FLAGS,True)
+        self.observation=self.make_observation()
+        self.kw=dict(state=w.state,workspace=self.workspace,policy_raw=f.kw["policy_raw"],
+              inventory=f.inventory,dependencies=f.graph,selection=f.selection,approval=f.approval,
+              plan=self.plan,enrollment=self.enrollment,base_root=w.root,base_firmware=w.firmware,
+              review=self.review,root_scope=self.root_scope,media_scope=self.media_scope,
+              assembled_verifier=self.assembled,group_scope_factory=self.group_scope,
+              verifiers=f.kw["verifiers"],owner_adapters={"history":c.selected.SelectedOwnerAdapter(
+                   "agent","owner-contract",d(f.selection["bindings"][2]),f.capture_history)},
+              owner_import_paths=(),package_scope=self.package_scope,owner_scope=self.owner_scope,
+              observe=lambda _:self.observation,offline=self.offline,assemble=self.assemble,
+              writer=self.write,budget_factory=Budget)
+
+    def make_observation(self):
+        def row(path,typ,dev,size,**kw):
+            return {"path":path,"type":typ,"maj:min":dev,"size":size,"ro":False,
+                    "tran":None,"model":None,"serial":None,"fstype":None,"uuid":None,
+                    "partuuid":None,"mountpoints":[None],**kw}
+        return {"blockdevices":[
+            row("/dev/mmcblk0","disk","179:0",300000000,children=[
+                row("/dev/mmcblk0p2","part","179:2",200000000,mountpoints=["/"])]),
+            row("/dev/sda","disk","8:0",1000000,children=[
+                row("/dev/sda1","part","8:9",900000,mountpoints=["/mnt/bastion-unlock"])]),
+            row("/dev/sdb","disk","8:16",self.enrollment["size_bytes"],
+                tran="usb",model=self.enrollment["model"],serial=self.enrollment["reader_serial"],
+                children=[row("/dev/sdb"+str(p["number"]),"part",f"8:{p['number']}",p["size_bytes"],
+                          fstype=p["fstype"],uuid=p["uuid"],partuuid=p["partuuid"])
+                          for p in self.enrollment["partitions"]])]}
+
+    @contextlib.contextmanager
+    def package_scope(self):
+        self.events.append("package-enter")
+        yield Proof({"root_package_lock_held":True})
+        self.events.append("package-exit")
+
+    @contextlib.contextmanager
+    def root_scope(self,pins):
+        self.events.append("root-enter")
+        yield Proof({**pins,**self.root_flags,"prior_device_number":self.prior,
+                     "target_device_number":"8:16","partition_device_numbers":("8:1","8:2"),
+                     "protected_device_numbers":("179:0","179:2","8:0","8:9")})
+        self.events.append("root-exit")
+
+    @contextlib.contextmanager
+    def owner_scope(self,pins,**kwargs):
+        self.events.append("owner-enter")
+        yield Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
+        self.events.append("owner-exit")
+
+    def group_scope(self,name,directory,attempt,held):
+        self.assertTrue(held.recheck()["root_package_lock_held"])
+        return self.f.scope(name)
+
+    def assemble(self,*args,**kwargs):
+        return c.assembly.assemble(*args,**kwargs,copy_tree=lambda a,b,*rest:
+                                   shutil.copytree(a,b,dirs_exist_ok=True,symlinks=True))
+
+    def assembled(self,path,result):
+        self.events.append("assembled")
+        self.assertEqual((path/"root/var/lib/recovery/history").read_text(),"17")
+        return self.assembly_ok
+
+    @contextlib.contextmanager
+    def media_scope(self,pins,deadline):
+        self.events.append("media-enter")
+        proof=Proof({**pins,**self.media_flags})
+        proof.target_root=self.w.dst_root
+        proof.target_firmware=self.w.dst_fw
+        yield proof
+        self.events.append("media-exit")
+
+    def write(self,*args,**kw):
+        self.events.append("write")
+        return c.card._write_candidate(*args,**kw,mount_rows=lambda:[],
+                                     copy=self.w.copy,sync=self.w.sync)
+
+    def offline(self,evidence,enrollment,deadline,guard,observe):
+        self.events.append("offline")
+        self.assertTrue(guard())
+        return self.offline_ok
+
+    def run_fixture(self):
+        return c._execute(**self.kw,review_sha256=c.digest(self.review))
+
+    def test_end_to_end_real_capture_assembly_payload_and_journal(self):
+        outcome=self.run_fixture()
+        self.assertEqual(outcome["status"],"candidate-offline-verified")
+        self.assertFalse(outcome["production_last_good"])
+        self.assertFalse(outcome["boot_tested"])
+        self.assertEqual(self.events,["package-enter","root-enter","owner-enter","owner-exit",
+                    "assembled","media-enter","write","media-exit","offline","root-exit","package-exit"])
+        root=self.w.dst_root/"var/lib/recovery"
+        self.assertEqual((root/"config/two/epoch").read_text(),"17")
+        self.assertEqual((root/"history").read_text(),"17")
+        with contextlib.closing(sqlite3.connect((root/"state.db").as_uri()+"?mode=ro",uri=True)) as db:
+            self.assertEqual(db.execute("select epoch from state").fetchone()[0],17)
+        self.assertEqual(c.journal.Journal(self.w.state).history()[0]["state"],"completed")
+        with self.assertRaises(ValueError): self.run_fixture()
+
+    @unittest.skipUnless(Path("/usr/bin/rsync").is_file(),"rsync not installed locally")
+    def test_native_assembly_copy(self):
+        self.kw["assemble"]=c.assembly.assemble
+        self.assertEqual(self.run_fixture()["status"],"candidate-offline-verified")
+
+    def test_exact_scheduled_slot_uses_same_transaction(self):
+        self.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
+        self.review["mode"]="scheduled"
+        self.review["request_id"]=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32]
+        self.assertEqual(self.run_fixture()["status"],"candidate-offline-verified")
+        with self.assertRaises(ValueError): self.run_fixture()
+
+    def test_reviewed_paths_cannot_be_substituted(self):
+        self.kw["owner_import_paths"]=("/unreviewed",)
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertEqual(self.events,[])
+
+    def test_missing_authority_before_capture(self):
+        self.root_flags["target_capacity_verified"]=False
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertNotIn("owner-enter",self.events)
+        self.assertFalse(list(self.workspace.iterdir()))
+
+    def test_prior_cannot_be_target(self):
+        self.prior="8:16"
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertNotIn("owner-enter",self.events)
+
+    def test_missed_scheduled_start_no_catchup(self):
+        self.review["mode"]="scheduled"
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertEqual(self.events,[])
+
+    def test_unmapped_resource_never_reaches_media(self):
+        self.plan["mappings"].pop()
+        self.review["assembly_plan_sha256"]=c.digest(self.plan)
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertNotIn("media-enter",self.events)
+        self.assertEqual(c.journal.Journal(self.w.state).history()[0]["state"],"active")
+
+    def test_owner_restore_verifier_blocks_media(self):
+        self.assembly_ok=False
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertNotIn("media-enter",self.events)
+        self.assertEqual(self.w.effects,[])
+
+    def test_missing_media_guard_no_write(self):
+        self.media_flags["isolated_mount_namespace_held"]=False
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertEqual(self.w.effects,[])
+        self.assertNotIn("offline",self.events)
+
+    def test_offline_failure_cannot_finish(self):
+        self.offline_ok=False
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertIn("offline",self.events)
+        self.assertEqual(c.journal.Journal(self.w.state).history()[0]["state"],"active")
+        self.assertFalse((self.workspace/("attempt-"+self.review["request_id"])/"completion.json").exists())
+
+
+class BridgeTests(unittest.TestCase):
+    def test_real_fork_check_and_release(self):
+        pins={"request_id":"a"*32,"policy_sha256":"b"*64,"selection_sha256":"c"*64}
+        parent=os.getpid()
+        @contextlib.contextmanager
+        def factory(**actual):
+            if os.getpid()==parent or actual!=pins:
+                raise ValueError("not the exact child")
+            yield Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
+        with c.bridge._hold(pins,factory=factory,prepare=lambda:None,deadline=time.monotonic()+10) as held:
+            self.assertTrue(held.recheck()["operator_deploy_lock_held"])
+        with self.assertRaises(ValueError): held.recheck()
+
+    def test_parent_exception_cannot_acknowledge_release(self):
+        pins={"request_id":"a"*32,"policy_sha256":"b"*64,"selection_sha256":"c"*64}
+        @contextlib.contextmanager
+        def factory(**actual):
+            yield Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
+        with self.assertRaises(c.bridge.Deferred):
+            with c.bridge._hold(pins,factory=factory,prepare=lambda:None,deadline=time.monotonic()+10):
+                raise ValueError("fixture failure")
+
+
+if __name__=="__main__":
+    unittest.main()

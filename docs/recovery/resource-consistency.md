@@ -360,3 +360,60 @@ capture/restore adapters, private selections, actual boot/root assembly,
 board/customer impact and media ownership, unmounted validation, and a new
 authorized window. Do not use this source increment to start the old backup
 or switch over to a partially written card.
+
+## Integrated source-to-candidate transaction
+
+The inactive runtime also packages `recovery-coordinator.py`,
+`recovery-owner-bridge.py` and `recovery-assembly.py`. The coordinator is a
+trusted local Python API, not a new dispatch/authorization service. It binds a
+private independently authenticated run review to the precise policy, inventory,
+dependency graph, selection, approval, base/overlay plan, enrollment, prior
+generation, installed owner runtime and owner import paths. Both manual and
+one-shot scheduled calls follow the same transaction; a scheduled request uses
+the deterministic opportunity identity (independent of policy edits) and
+cannot catch up after its launch grace. The existing Box journal records
+idempotency and uncertain attempts, not another replacement owner lease.
+
+The root parent holds the canonical Debian package exclusions and independently
+verified root/board/customer/media authority. The bridge forks a single trusted
+worker that permanently drops to the existing selected account, clears inherited
+FDs/environment and acquires the original Remote/operator/AgentOps reservation.
+Its restricted socket exposes only exact check/release witnesses. No credential
+or command transport is defined; the worker is trusted code, not a sandbox for
+untrusted plugins. Stage admission rechecks the live scopes, staging identity,
+space/inode and pressure bounds, and the unmounted card binding. Group-specific
+owner scopes and restore invariants remain mandatory. A child crash or uncertain
+owner exit is not successful release and is never automatically thawed.
+
+After actual selected capture/restore and normal owner release, the assembler
+revalidates the complete receipt graph and payloads. A separately pinned,
+prepared boot/root base must omit every selected overlay destination and retain
+canonical parents and target-specific boot references. Every restored output
+must be mapped exactly once; collisions, overlap, hardlinks leaving the selected
+tree, missing outputs and changes to the source/base fail closed. The actual
+assembled payload/metadata and boot references are hashed. An installed
+owner-specific verifier must independently approve the resulting restored
+configuration, including correct ownership, modes and coupled replay;
+digest equality alone does not establish those owner properties.
+
+The still-held root scope must attest an independent prior verified generation,
+exact target/protected device numbers, empty target, capacity, power, coverage and
+in-use exclusion. Only an installed trusted media custodian can supply the
+isolated held mount scope. The writer checks the assembled source and copied
+candidate, then the custodian must unmount normally. Exact fresh lsblk bindings
+and read-only filesystem checks (fsck.vfat -n and e2fsck -f -n on pinned opened
+block devices) must pass. The transaction records an offline candidate receipt
+only after all scopes exit normally; failure leaves the active transaction for
+explicit reconciliation, no automatic retry, repair, formatting, last-good
+promotion or boot claim.
+
+Integration tests use real disposable SQLite/stable/owner capture, restored
+payload assembly, file copy/manifest verification, a real fork/socket bridge
+and journal, with synthetic owner, resource/mount and offline-check witnesses.
+A native rsync assembly test runs when rsync is available. These fixtures do
+not establish actual installed owner authority or physical media acceptance.
+The development timer still defers. Production requires the independently
+reviewed installed root/owner adapters, private selection/policy and base,
+safe prepared target and independent prior generation; the currently populated
+backup card is deliberately not overwritten by this implementation. The
+existing inactive Ansible recipe stages the API without enabling any timer.
