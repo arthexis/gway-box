@@ -146,6 +146,19 @@ without a second reservation. Regression coverage includes absent adapter,
 wrong owner, digest and dependency mutation, coupled divergence, scope failure,
 pre-effect intent, proof loss, process exit and restart failure.
 
+The Kindle Postbox owner integration pins the public owner revision
+`7a08f895b0616e42be00e45856ef27e2b678a740` (owner PR #3) before entering the
+network-isolated unprivileged CI job. Box captures and independently restores
+a private synthetic inbox, public library, registry, device libraries,
+manifests and historical backups under the selected graph supervisor. The
+actual owner verifier reads the restored policy from its restored prerequisite;
+the actual importer replays on a separate disposable copy and must be a no-op
+on the second run, preserving the inbox and backup. A conflicting library
+edition with a valid manifest defers the Kindle group and prevents the final
+generation seal. No owner production source boundary, systemd/FTP producer
+quiescence, physical USB delivery, protected config/Tome selection or install
+authorization is established by this fixture.
+
 ### Remaining production P2 acceptance
 
 - Resolve the proposed 23-resource inventory and nine groups for the installed node,
