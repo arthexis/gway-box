@@ -65,15 +65,13 @@ def run(argv, timeout, *, output=None):
                    stderr=subprocess.DEVNULL)
 
 
-def snapshot(socket_dir, port, user, database, destination, bindir, timeout=120):
+def publish_snapshot(destination, timeout, writer, inspector=None):
     if type(timeout) not in (int, float) or not 0 < timeout <= 600:
         raise ValueError("invalid timeout")
     destination = Path(destination)
     private_dir(destination.parent)
     if os.path.lexists(destination):
         raise FileExistsError("destination already exists")
-    args = connection(socket_dir, port, user, database)
-    dump, restore = tools(bindir, "pg_dump"), tools(bindir, "pg_restore")
     started = time.monotonic()
     def remaining():
         left = timeout - (time.monotonic() - started)
@@ -85,10 +83,11 @@ def snapshot(socket_dir, port, user, database, destination, bindir, timeout=120)
         staged = Path(tmp) / "archive"
         fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as out:
-            run([dump, *args, "--format=custom"], remaining(), output=out)
+            writer(out, remaining())
             out.flush()
             os.fsync(out.fileno())
-        run([restore, "--list", str(staged)], remaining())
+        if inspector is not None:
+            inspector(staged, remaining())
         digest = hashlib.sha256()
         size = 0
         with staged.open("rb") as stream:
@@ -106,11 +105,40 @@ def snapshot(socket_dir, port, user, database, destination, bindir, timeout=120)
             os.fsync(fd)
         finally:
             os.close(fd)
-    return {"status": "postgresql-archive-inspected", "sha256": digest.hexdigest(),
+    return digest.hexdigest(), size
+
+
+def snapshot(socket_dir, port, user, database, destination, bindir, timeout=120):
+    args = list(connection(socket_dir, port, user, database))
+    dump, restore = tools(bindir, "pg_dump"), tools(bindir, "pg_restore")
+    digest, size = publish_snapshot(destination, timeout,
+        lambda out, left: run([dump, *args, "--format=custom"], left, output=out),
+        lambda staged, left: run([restore, "--list", str(staged)], left))
+    return {"status": "postgresql-archive-inspected", "sha256": digest,
             "bytes": size, "single_database": True, "globals_included": False,
             "restore_tested": False, "cross_component_consistency": False,
             "production_last_good": False}
 
+
+
+def snapshot_globals(socket_dir, port, user, database, destination, bindir, timeout=120):
+    """Capture roles, memberships and other globals, excluding password verifiers.
+
+    Requires an explicitly authorized owner-local socket and sufficient
+    privilege. The complete database/globals set still needs an owner
+    consistency boundary and a restore into a disposable cluster. Actual
+    authentication material must use a separate protected owner contract.
+    """
+    args = list(connection(socket_dir, port, user, database))
+    args[args.index("--dbname")] = "--database"
+    dumpall = tools(bindir, "pg_dumpall")
+    digest, size = publish_snapshot(destination, timeout,
+        lambda out, left: run([dumpall, *args, "--globals-only", "--no-role-passwords"],
+                              left, output=out))
+    return {"status": "postgresql-globals-captured", "sha256": digest, "bytes": size,
+            "globals_included": True, "role_passwords_included": False,
+            "restore_tested": False, "cross_component_consistency": False,
+            "production_last_good": False}
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
