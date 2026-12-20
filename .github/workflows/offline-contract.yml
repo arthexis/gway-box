@@ -242,26 +242,26 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/gway-remote
-          ref: 652a482b84e59675c94eb0c17b67d2462db480e7
+          ref: 36a01b38fa2c404bbcf3551b80436133fe460bec
           path: acquisition/remote-boundary
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/gway-agent-ops
-          ref: c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c
+          ref: 3416027bc30ca75ca6f257c05c51f70c30eb6df3
           path: acquisition/agent-boundary
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/ocpp-csms
-          ref: 819a5313b146b935cc6a9c11d87eba399b730d0c
+          ref: 3792887cd3461a1842a5ccf6f2309f77908739e6
           path: acquisition/csms-boundary
           persist-credentials: false
       - name: Acquire exact public owner dependencies
         run: |
-          test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = 652a482b84e59675c94eb0c17b67d2462db480e7
-          test "$(git -C acquisition/agent-boundary rev-parse HEAD)" = c3c5b28e3fd7aeb86b50be3a5f7e9434c2b1540c
-          test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 819a5313b146b935cc6a9c11d87eba399b730d0c
+          test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = 36a01b38fa2c404bbcf3551b80436133fe460bec
+          test "$(git -C acquisition/agent-boundary rev-parse HEAD)" = 3416027bc30ca75ca6f257c05c51f70c30eb6df3
+          test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 3792887cd3461a1842a5ccf6f2309f77908739e6
           mkdir -m 700 "$RUNNER_TEMP/box-boundary-wheels"
           python3 -m pip wheel --disable-pip-version-check --no-cache-dir --wheel-dir "$RUNNER_TEMP/box-boundary-wheels" ./acquisition/csms-boundary
           (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum -- *.whl > SHA256SUMS)
