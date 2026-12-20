@@ -107,6 +107,32 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
+    def test_owner_selected_exact_databases_and_worktrees(self):
+        basis = {"kind": "owner-source", "repository": "fixture/owner", "revision": "a"*40}
+        for key, selectors in (
+            ("codex-primary", [
+                {"id": "ledger", "kind": "sqlite", "path": "/private/codex/ledger.db"},
+                {"id": "history", "kind": "sqlite", "path": "/private/codex/history.db"}]),
+            ("worktrees", [
+                {"id": "ordinary", "kind": "git-worktree", "path": "/private/repos/ordinary"},
+                {"id": "linked", "kind": "git-worktree", "path": "/private/repos/linked"}])):
+            row = self.row(key)
+            row["selectors"] = selectors
+            with self.assertRaises(ValueError):
+                self.verify()  # Historical candidates cannot assert exact selection.
+            row["basis"] = dict(basis)
+            self.assertFalse(self.verify()["installed_paths_verified"])
+        self.assertEqual(self.verify()["candidate_path_count"], 13)
+        self.row("worktrees")["selectors"].append(
+            {"id": "parent", "kind": "repository-parent", "path": "/other/repos"})
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.row("worktrees")["selectors"].pop()
+        self.row("codex-primary")["selectors"].append(
+            {"id": "root", "kind": "discovery-root", "path": "/other/codex"})
+        with self.assertRaises(ValueError):
+            self.verify()
+
     def test_no_live_filesystem_observation(self):
         # Success does not depend on a user's machine or any actual node.
         self.row("remote-jobs")["selectors"][0]["path"] = "/does-not-exist/fixture.db"

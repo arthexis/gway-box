@@ -81,11 +81,26 @@ touch media, or administer systemd.
 The repository-parent selector counts direct child Git-directory or Git-file
 markers (not valid repositories or HEADs); discovery roots count database-like
 and sidecar-like filenames without reading headers, schemas, or histories.
+For exact `owner-source` bindings, a `sqlite-discovery` resource may instead
+specify a nonempty list of concrete `sqlite` selectors and a `git-worktree`
+resource may instead specify a nonempty list of concrete `git-worktree`
+selectors. Do not mix roots and exact members. Exact worktree metadata checks
+require a regular-file or directory `.git` marker without reading or following
+it; neither a marker nor a database filename proves a valid repository or
+database. The owner still must establish complete scope and coupled invariants.
+
 Metadata traversal is bounded by entries/depth and a cooperative time limit;
 symlinks, inaccessible/special entries, other devices, detected changes and
 exhausted bounds are reported as incomplete, never treated as an exclusion or
 successful owner discovery. These are per-selector observations, not a
 coherent all-resource snapshot. Directory traversal can affect access times.
+Exact-path metadata checks run before enumeration. The remaining **global**
+entry and time budget is divided among the remaining enumeration selectors,
+rounding entry shares up; unused capacity passes to subsequent selectors.
+No root can consume another root's reserved share. A budget smaller than the
+number of roots cannot guarantee positive entry allocation to every root,
+and kernel calls can still overrun a cooperative deadline. The total entry
+budget is never increased per root. Output remains in original plan order.
 
 For an independently authorized read-only observation on the enrolled node
 as its unprivileged owner account, pass the exact trusted plan documents and
@@ -138,3 +153,56 @@ remains unresolved, even when its candidate metadata is present. This is a
 read-only review queue rather than a new authority, approval store, capture
 contract or attestation format. An owner must still independently bind the
 actual required resources and verified restore/replay contract.
+
+## Private owner-selected candidate handoffs
+
+Do not put installed protected selectors in Git or copy private owner data
+into the public baseline. An independently reviewed owner can prepare a
+source-pinned candidate amendment in a private mode-0700 directory. For
+example, this is a synthetic handoff (replace the example digest/revision
+with the exact reviewed values):
+
+    {
+      "schema_version": 1,
+      "box_id": "gway-001",
+      "base_selection_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "owner": "gway-agent-ops",
+      "repository": "fixture/owner",
+      "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "changes": [{
+        "resource": "codex-primary",
+        "selectors": [
+          {"id": "ledger", "kind": "sqlite", "path": "/private/fixture/ledger.db"},
+          {"id": "history", "kind": "sqlite", "path": "/private/fixture/history.db"}
+        ],
+        "reason": "Owner-reviewed explicit candidates; complete source and replay evidence still required."
+      }]
+    }
+
+Compose one or more private mode-0600 handoff files against the **unchanged**
+baseline digest using canonical absolute private paths:
+
+    python3 -B scripts/compose-recovery-selection.py \
+      docs/recovery/gway-001.resources.json \
+      docs/recovery/gway-001.dependencies.json \
+      docs/recovery/gway-001.selection.json \
+      --handoff /private/review/agent.json \
+      --handoff /private/review/kindle.json \
+      --output /private/review/selection.json
+
+The output is a new protected selection document, not a modified public
+baseline. The composer rejects stale or foreign-owner amendments, exact
+source revision omissions, duplicate amendments, empty required resources,
+overlap, unsafe selector types/paths and unexpected fields. It retains all
+original unresolved obligations and records the private reason for each
+replacement; the receipt emits counts/digests only. Handoffs must be private
+regular single-link files and output publication is exclusive. The composer
+does **not** establish the origin/authenticity of a supplied handoff, resolve
+any installed path, grant access, or mark an owner replay invariant verified.
+An authenticated and authorized owner must independently approve the actual
+private material, and any subsequent observation must use the exact composed
+selection digest. Previous observations remain evidence for the old plan
+only, not the newly selected members.
+
+See [owner reconciliation](owner-reconciliation.md) for source-reviewed
+constraints and the remaining installed decisions.
