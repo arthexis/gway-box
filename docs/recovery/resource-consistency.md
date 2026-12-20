@@ -161,7 +161,7 @@ wrong owner, digest and dependency mutation, coupled divergence, scope failure,
 pre-effect intent, proof loss, process exit and restart failure.
 
 The Kindle Postbox owner integration pins the public owner revision
-`7a08f895b0616e42be00e45856ef27e2b678a740` (owner PR #3) before entering the
+`50c110c82505c8bd81a5c6c0d43fdf1d2eb94c64` (owner PRs #3 and #4) before entering the
 network-isolated unprivileged CI job. Box captures and independently restores
 a private synthetic inbox, public library, registry, device libraries,
 manifests and historical backups under the selected graph supervisor. The
@@ -218,6 +218,18 @@ timer stays inactive and the synthetic CSMS sentinel stays active throughout.
 This does not prove a live owner hold or the absence of later evidence after
 the captured producer prefix; same-source rollback beyond that prefix needs
 an independent authoritative watermark/reset contract.
+
+For Kindle, the fixture now requires a separate synthetic producer-completion
+receipt bound by its exact digest and boundary identifier in the restored
+prerequisite. Verify full inbox membership, SHA-256 and size, preserve the
+original captured stage, and exercise real import/no-op on a separate copy.
+A conflicting library edition, explicit unfinished-upload marker (including
+old markers), missing completion receipt, or changed completed payload must
+all reconcile the synthetic manager without sealing the generation. A
+matching receipt is structural evidence only, not authentication, proof of
+actual successful FTP uploads or a held installed owner boundary. The live
+FTP producer must authoritatively establish completion and prevent a new or
+continued writer from invalidating the selected capture.
 
 ### Remaining production P2 acceptance
 
