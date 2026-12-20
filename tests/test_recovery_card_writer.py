@@ -126,6 +126,22 @@ class WriterTests(unittest.TestCase):
         self.assertTrue((journal/"intent.json").exists())
         self.assertFalse((journal/"receipt.json").exists())
 
+    def test_timestamp_replay_preserves_nanoseconds_and_symlink(self):
+        shutil.copytree(self.root,self.dst_root,dirs_exist_ok=True,symlinks=True)
+        file=self.dst_root/"state.txt"
+        link=self.dst_root/"link"
+        os.utime(file,ns=(1000000000,1000000000))
+        os.utime(link,ns=(1000000000,1000000000),follow_symlinks=False)
+        src=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
+        dst=os.open(self.dst_root,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            writer._restore_mtimes(src,dst,time.monotonic()+10)
+        finally:
+            os.close(dst)
+            os.close(src)
+        self.assertEqual(file.lstat().st_mtime_ns,(self.root/"state.txt").lstat().st_mtime_ns)
+        self.assertEqual(link.lstat().st_mtime_ns,(self.root/"link").lstat().st_mtime_ns)
+
     @unittest.skipUnless(Path("/usr/bin/rsync").is_file(), "rsync not installed in local tool environment")
     def test_real_rsync_copy_by_pinned_directory_descriptors(self):
         deadline=time.monotonic()+20
@@ -133,7 +149,18 @@ class WriterTests(unittest.TestCase):
             before=writer.manifest(source,firmware=firmware,deadline=deadline)
             src,dst=source.lstat(),target.lstat()
             writer._copy(source,target,firmware,10,(src.st_dev,src.st_ino),(dst.st_dev,dst.st_ino))
-            self.assertEqual(writer.manifest(target,firmware=firmware,deadline=deadline),before)
+            after=writer.manifest(target,firmware=firmware,deadline=deadline)
+            if before!=after:
+                # Only disposable fixture metadata is reported on mismatch,
+                # allowing us to diagnose another precision/metadata problem
+                # without weakening the full manifest comparison.
+                for rel in (".", "etc", "state.txt", "link", "usr/lib/systemd/systemd"):
+                    a,b=source/rel,target/rel
+                    if os.path.lexists(a) and os.path.lexists(b):
+                        ai,bi=a.lstat(),b.lstat()
+                        print("fixture",rel,[(x.st_mode,x.st_uid,x.st_gid,x.st_mtime_ns) for x in (ai,bi)],
+                              writer._xattrs(a),writer._xattrs(b))
+            self.assertEqual(after,before)
 
     def test_fat_collision_and_external_hardlink_reject(self):
         (self.firmware/"CONFIG.TXT").write_text("collision")

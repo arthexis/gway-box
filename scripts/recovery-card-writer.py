@@ -291,12 +291,56 @@ def _empty(path, *, firmware):
         raise Deferred("target is not empty; no implicit removal of a prior generation")
 
 
+def _restore_mtimes(src_fd, dst_fd, deadline):
+    """Preserve exact nanosecond mtime where rsync/filesystem granularity differs.
+
+    Walk both pinned directory descriptors, never follow a staged symlink
+    or traverse a different mount. Other metadata must still compare exactly.
+    """
+    src_dev, dst_dev = os.fstat(src_fd).st_dev, os.fstat(dst_fd).st_dev
+    def walk(source, target, depth):
+        supervisor.remaining(deadline)
+        if depth > 128:
+            raise Deferred("timestamp replay depth exceeded")
+        before, dest = os.fstat(source), os.fstat(target)
+        if before.st_dev != src_dev or dest.st_dev != dst_dev:
+            raise Deferred("timestamp replay crossed filesystem")
+        for name in os.listdir(source):
+            supervisor.remaining(deadline)
+            original = os.stat(name, dir_fd=source, follow_symlinks=False)
+            copied = os.stat(name, dir_fd=target, follow_symlinks=False)
+            if (original.st_dev != src_dev or copied.st_dev != dst_dev
+                    or stat.S_IFMT(original.st_mode) != stat.S_IFMT(copied.st_mode)):
+                raise Deferred("timestamp replay type or binding mismatch")
+            if stat.S_ISDIR(original.st_mode):
+                sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=source)
+                try:
+                    dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=target)
+                    try:
+                        walk(sfd, dfd, depth+1)
+                    finally:
+                        os.close(dfd)
+                finally:
+                    os.close(sfd)
+            elif stat.S_ISREG(original.st_mode) or stat.S_ISLNK(original.st_mode):
+                if original.st_mtime_ns != copied.st_mtime_ns:
+                    # dir_fd + nofollow preserve the link's own timestamp.
+                    os.utime(name, ns=(copied.st_atime_ns, original.st_mtime_ns),
+                             dir_fd=target, follow_symlinks=False)
+            else:
+                raise Deferred("unsupported timestamp replay entry")
+        if before.st_mtime_ns != os.fstat(target).st_mtime_ns:
+            os.utime(target, ns=(dest.st_atime_ns, before.st_mtime_ns))
+    walk(src_fd,dst_fd,0)
+
+
 def _copy(source, target, firmware, remaining, source_binding, target_binding):
     args = (["--recursive", "--checksum", "--one-file-system"] if firmware else
             ["--archive", "--hard-links", "--acls", "--xattrs", "--numeric-ids",
-             "--one-file-system", "--no-devices", "--no-specials"])
+             "--one-file-system", "--no-devices", "--no-specials", "--modify-window=-1"])
     # No --delete, no raw image, no shell; any rsync error (including 24) fails.
     descriptors = []
+    deadline = time.monotonic() + remaining
     try:
         for path, binding in ((source, source_binding), (target, target_binding)):
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -311,6 +355,9 @@ def _copy(source, target, firmware, remaining, source_binding, target_binding):
                        timeout=remaining, check=True, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        if not firmware:
+            _restore_mtimes(*descriptors, deadline)
+        supervisor.remaining(deadline)
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
@@ -333,6 +380,9 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         raise ValueError("exact attempt binding required")
     for key in BINDINGS[1:]:
         _sha(pins[key])
+    pins = dict(pins)
+    partition_device_numbers = tuple(partition_device_numbers)
+    protected_device_numbers = tuple(protected_device_numbers)
     enrollment = media.normalize_enrollment(enrollment)
     if pins["enrollment_sha256"] != media.digest(enrollment):
         raise Deferred("media enrollment pin mismatch")
