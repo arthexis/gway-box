@@ -218,6 +218,191 @@ class QuiescenceTests(unittest.TestCase):
         self.assertFalse((self.root / "quiescence.json").exists())
 
 
+class EffectGroupTests(unittest.TestCase):
+    anchor = "fixture-ingest.service"
+    reader = "fixture-reader.service"
+    trigger = "fixture-timer.timer"
+    inactive = "fixture-disabled.path"
+    dependency = "fixture-dependency.service"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.plan = {self.anchor: [self.reader], self.reader: [self.dependency],
+                     self.dependency: [], self.trigger: [self.anchor],
+                     self.inactive: [self.anchor]}
+        self.adapter = Adapter()
+        self.adapter.states = {unit: "active" for unit in self.plan}
+        self.adapter.states[self.inactive] = "inactive"
+        self.proof = Proof()
+        self.groups = {self.anchor: [self.reader, self.anchor]}
+        self.kw = dict(attempt="e"*64, plan=self.plan, allowed=set(self.plan),
+                       adapter=self.adapter, proof=self.proof, effect_groups=self.groups)
+        self.stop = self.adapter.stop
+        self.start = self.adapter.start
+        def group_stop(unit):
+            if unit == self.anchor:
+                self.assertEqual(self.read()["stop_intent"],
+                                 [self.trigger, self.anchor, self.reader])
+                self.adapter.states[self.reader] = "inactive"
+            self.stop(unit)
+        def group_start(unit):
+            self.start(unit)
+            if unit == self.anchor:
+                self.adapter.states[self.reader] = "active"
+        self.adapter.stop = group_stop
+        self.adapter.start = group_start
+
+    def read(self):
+        return json.loads((self.root / "quiescence.json").read_text())
+
+    def test_complete_intent_and_coordinated_effect(self):
+        with quiescence.pause(self.root, **self.kw) as witness:
+            self.assertTrue(witness.recheck())
+            self.assertEqual(self.read()["stop_intent"],
+                             [self.trigger, self.anchor, self.reader, self.dependency])
+        self.assertEqual(self.adapter.effects, [
+            ("stop", self.trigger), ("stop", self.anchor), ("stop", self.dependency),
+            ("start", self.dependency), ("start", self.anchor), ("start", self.trigger)])
+        self.assertEqual(self.read()["status"], "reconciled")
+        quiescence.reconcile(self.root, **self.kw)
+        self.assertEqual(len(self.adapter.effects), 6)
+
+    def test_inactive_group_never_acted_on(self):
+        for unit in self.groups[self.anchor]:
+            self.adapter.states[unit] = "inactive"
+        self.adapter.states[self.trigger] = "inactive"
+        with quiescence.pause(self.root, **self.kw):
+            self.assertEqual(self.read()["stop_intent"], [self.dependency])
+        self.assertEqual(self.adapter.effects, [
+            ("stop", self.dependency), ("start", self.dependency)])
+
+    def test_mixed_original_refuses_before_journal_or_effect(self):
+        self.adapter.states[self.reader] = "inactive"
+        with self.assertRaisesRegex(ValueError, "mixed original"):
+            with quiescence.pause(self.root, **self.kw):
+                self.fail("mixed group admitted")
+        self.assertEqual(self.adapter.effects, [])
+        self.assertFalse((self.root / "quiescence.json").exists())
+
+    def test_legacy_plan_digest_is_unchanged(self):
+        order, digest = quiescence.reviewed_plan(self.plan, self.plan)
+        graph = {unit: sorted(deps) for unit, deps in self.plan.items()}
+        self.assertEqual(digest, supervisor.digest(supervisor.canonical_json(graph)))
+        self.assertEqual(quiescence.reviewed_plan(self.plan, self.plan, effect_groups={}),
+                         (order, digest))
+
+    def test_group_roles_and_contracted_cycle_rejected(self):
+        invalid = [
+            {self.anchor: [self.anchor, self.reader], self.reader: [self.reader, self.dependency]},
+            {self.anchor: [self.anchor, self.trigger]},
+            {self.anchor: [self.reader, self.dependency]},
+            {self.anchor: [self.anchor, "fixture-unknown.service"]},
+            {self.anchor: [self.anchor, self.dependency]},  # cycle after contraction
+        ]
+        for groups in invalid:
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                with quiescence.pause(self.root, **{**self.kw, "effect_groups": groups}):
+                    self.fail("invalid group admitted")
+        with self.assertRaises(ValueError):
+            with quiescence.pause(self.root, **self.kw, drain_only=[self.reader]):
+                self.fail("grouped transient admitted")
+        self.assertEqual(self.adapter.effects, [])
+        self.assertFalse((self.root / "quiescence.json").exists())
+
+    def test_uncertain_manager_defers_without_effect(self):
+        self.adapter.states[self.reader] = "unknown"
+        with self.assertRaisesRegex(ValueError, "state uncertain"):
+            with quiescence.pause(self.root, **self.kw):
+                self.fail("unavailable manager admitted")
+        self.assertEqual(self.adapter.effects, [])
+        self.assertFalse((self.root / "quiescence.json").exists())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_process_exit_after_propagation_restores_anchor_only(self):
+        stop = self.adapter.stop
+        def crash(unit):
+            stop(unit)
+            if unit == self.anchor:
+                os._exit(74)
+        self.adapter.stop = crash
+        pid = os.fork()
+        if pid == 0:
+            with quiescence.pause(self.root, **self.kw):
+                os._exit(99)
+            os._exit(98)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 74)
+        self.assertEqual(self.read()["stop_intent"], [self.trigger, self.anchor, self.reader])
+        self.assertEqual(self.read()["status"], "pending")
+        for unit in self.read()["stop_intent"]:
+            self.adapter.states[unit] = "inactive"
+        quiescence.reconcile(self.root, **self.kw)
+        self.assertEqual(self.adapter.effects, [("start", self.anchor), ("start", self.trigger)])
+        self.assertEqual(self.read()["status"], "reconciled")
+
+    def test_unconfirmed_stop_effect_restores_no_unrelated_unit(self):
+        # Anchor stopped but its peer did not: no capture; restoring the
+        # reviewed inactive anchor may restore its already-active peer.
+        self.adapter.stop = self.stop
+        with self.assertRaisesRegex(ValueError, "unattributed"):
+            with quiescence.pause(self.root, **self.kw):
+                self.fail("partial stop admitted")
+        self.assertEqual(self.adapter.effects, [
+            ("stop", self.trigger), ("stop", self.anchor),
+            ("start", self.anchor), ("start", self.trigger)])
+        self.assertEqual(self.read()["status"], "reconciled")
+
+    def test_unconfirmed_start_keeps_journal_pending(self):
+        self.adapter.start = self.start  # peer would remain stopped
+        with self.assertRaisesRegex(ValueError, "unattributed"):
+            with quiescence.pause(self.root, **self.kw):
+                pass
+        self.assertEqual(self.read()["status"], "pending")
+        effects = self.adapter.effects.copy()
+        with self.assertRaisesRegex(ValueError, "active anchor"):
+            quiescence.reconcile(self.root, **self.kw)
+        self.assertEqual(self.adapter.effects, effects)
+        # Owner independently establishes the missing peer's original state.
+        self.adapter.states[self.reader] = "active"
+        quiescence.reconcile(self.root, **self.kw)
+        self.assertEqual(self.adapter.effects[-1], ("start", self.trigger))
+        self.assertEqual(self.read()["status"], "reconciled")
+
+    def test_unreviewed_propagation_is_not_repaired(self):
+        stop = self.adapter.stop
+        def unexpected(unit):
+            stop(unit)
+            if unit == self.anchor:
+                self.adapter.states[self.dependency] = "inactive"
+        self.adapter.stop = unexpected
+        with self.assertRaisesRegex(ValueError, "unattributed"):
+            with quiescence.pause(self.root, **self.kw):
+                self.fail("unexpected propagation admitted")
+        self.assertEqual(self.read()["status"], "pending")
+        self.assertEqual(self.adapter.effects, [
+            ("stop", self.trigger), ("stop", self.anchor)])
+
+    def test_journal_binds_anchor_and_rejects_partial_group_intent(self):
+        with self.assertRaises(ValueError):
+            with quiescence.pause(self.root, **self.kw):
+                self.proof.valid = False
+        self.proof.valid = True
+        with self.assertRaises(ValueError):
+            quiescence.reconcile(self.root, **{**self.kw, "effect_groups": {
+                self.reader: [self.anchor, self.reader]}})
+        with self.assertRaises(ValueError):
+            quiescence.reconcile(self.root, **{**self.kw, "effect_groups": {}})
+        record = self.read()
+        record["stop_intent"] = [self.trigger, self.anchor]
+        quiescence.persist(self.root / "quiescence.json", record)
+        with self.assertRaisesRegex(ValueError, "stop intent"):
+            quiescence.reconcile(self.root, **self.kw)
+        self.assertEqual(self.adapter.effects, [
+            ("stop", self.trigger), ("stop", self.anchor), ("stop", self.dependency)])
+
+
 class GenerationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -351,3 +536,25 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(json.loads(journal.read_text())["status"], "reconciled")
         self.assertEqual(json.loads((group / "receipt.json").read_text())["quiescence_journal_sha256"],
                          hashlib.sha256(journal.read_bytes()).hexdigest())
+
+
+    def test_group_restoration_failure_prevents_generation_seal(self):
+        adapter = Adapter()
+        anchor, peer = "fixture-ingest.service", "fixture-reader.service"
+        adapter.states = {anchor: "active", peer: "active"}
+        plan = {anchor: [peer], peer: []}
+        stop = adapter.stop
+        def propagated_stop(unit):
+            stop(unit)
+            adapter.states[peer] = "inactive"
+        adapter.stop = propagated_stop
+        self.kw["scopes"]["system-rebuild"] = lambda directory, attempt: quiescence.pause(
+            directory, attempt=attempt, plan=plan, allowed=plan, adapter=adapter,
+            proof=Proof(), effect_groups={anchor: [anchor, peer]})
+        with self.assertRaisesRegex(ValueError, "unattributed"):
+            self.stage()
+        group = self.destination / "system-rebuild"
+        self.assertEqual(json.loads((group / "quiescence.json").read_text())["status"], "pending")
+        self.assertFalse((group / "receipt.json").exists())
+        self.assertFalse((self.destination / "receipt.json").exists())
+        self.assertEqual(adapter.effects, [("stop", anchor), ("start", anchor)])
