@@ -207,6 +207,18 @@ a reviewed group, with CSMS outside the suspension boundary. It does not
 infer or attest the live manager's propagation outside the reviewed graph,
 install systemd control, establish owner locks or authorize service effects.
 
+The offline ARM64 fixture also composes the actual pinned CSMS/Reports wheel
+APIs with this supervisor: native SQLite capture/restore of a producer
+prerequisite and warehouse, a synthetic Ingest/Reader group, and replay on an
+independent private restore copy. It compares complete immutable event and
+energy-sample content, rejects same-ID conflicting payload and reverse skew,
+and verifies idempotent catch-up. A reverse-skew pair leaves the Reports
+journal reconciled but the selected generation unsealed. The diagnostic
+timer stays inactive and the synthetic CSMS sentinel stays active throughout.
+This does not prove a live owner hold or the absence of later evidence after
+the captured producer prefix; same-source rollback beyond that prefix needs
+an independent authoritative watermark/reset contract.
+
 ### Remaining production P2 acceptance
 
 - Resolve the proposed 23-resource inventory and nine groups for the installed node,
