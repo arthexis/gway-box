@@ -22,6 +22,7 @@ selection = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(selection)
 
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+ENUMERATION_KINDS = {"repository-parent", "discovery-root"}
 DB_ENDINGS = (".sqlite", ".sqlite3", ".db")
 SIDECAR_ENDINGS = ("-wal", "-shm", "-journal")
 
@@ -64,9 +65,42 @@ class Budget:
         if time.monotonic() >= self.deadline:
             raise ObservationError("deadline-exceeded")
         if entry:
-            self.entries += 1
-            if self.entries > self.max_entries:
+            if self.entries >= self.max_entries:
                 raise ObservationError("enumeration-bound")
+            self.entries += 1
+
+    def share(self, remaining):
+        """Reserve a fair share of the *remaining* global entry/time budget.
+
+        Unused capacity passes to later selectors; an exhausted root cannot
+        consume the capacity reserved for later roots. The global budget
+        remains authoritative, including when a syscall overruns its slice.
+        """
+        if remaining < 1:
+            raise ValueError("invalid remaining enumeration count")
+        now = time.monotonic()
+        available = self.max_entries - self.entries
+        return EnumerationBudget(
+            self, (available + remaining - 1) // remaining,
+            now + max(0, self.deadline - now) / remaining)
+
+
+class EnumerationBudget:
+    def __init__(self, global_budget, max_entries, deadline):
+        self.global_budget = global_budget
+        self.max_entries = max_entries
+        self.deadline = deadline
+        self.entries = 0
+
+    def check(self, *, entry=False):
+        self.global_budget.check()
+        if time.monotonic() >= self.deadline:
+            raise ObservationError("deadline-exceeded")
+        if entry:
+            if self.entries >= self.max_entries:
+                raise ObservationError("enumeration-bound")
+            self.global_budget.check(entry=True)
+            self.entries += 1
 
 
 def inspected_stat(fd, name, device):
@@ -181,15 +215,30 @@ def inspect(root_fd, item, device, budget):
                 current = child
             name = parts[-1]
             st = inspected_stat(current, name, device)
-            directory = item["kind"] in ("directory", "discovery-root", "repository-parent")
+            directory = item["kind"] in {"directory", "git-worktree"} | ENUMERATION_KINDS
             if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
                 raise ObservationError("wrong-type")
             if not access_hint(current, name, directory):
                 raise ObservationError("inaccessible")
             enumeration = None
-            if item["kind"] in ("discovery-root", "repository-parent"):
+            if item["kind"] in ENUMERATION_KINDS:
                 child = open_directory(stack, current, name, st)
                 enumeration = enumerate_metadata(child, item["kind"], device, budget)
+            elif item["kind"] == "git-worktree":
+                child = open_directory(stack, current, name, st)
+                # An explicitly selected worktree must have a metadata-only
+                # Git marker. Do not follow symlinks or read a linked marker.
+                budget.check()
+                try:
+                    marker = inspected_stat(child, ".git", device)
+                except FileNotFoundError:
+                    raise ObservationError("wrong-type") from None
+                if not (stat.S_ISDIR(marker.st_mode) or stat.S_ISREG(marker.st_mode)):
+                    raise ObservationError("wrong-type")
+                if not access_hint(child, ".git", stat.S_ISDIR(marker.st_mode)):
+                    raise ObservationError("inaccessible")
+                if stamp(inspected_stat(child, ".git", device)) != stamp(marker):
+                    raise ObservationError("metadata-changed")
             if stamp(inspected_stat(current, name, device)) != stamp(st):
                 raise ObservationError("metadata-changed")
             for parent, child, expected in ancestors:
@@ -223,10 +272,25 @@ def observe(root, data, graph, plan, *, installed=False, timeout=20, max_entries
     try:
         if identity(os.fstat(fd)) != identity(st):
             raise ValueError("observation root changed")
+        # Probe exact paths first so a large discovery tree cannot hide
+        # cheap database, file or explicitly selected worktree metadata.
+        # Output order is still the exact plan order expected by the reviewer.
+        indexed = [(i, j, item) for i, row in enumerate(plan["bindings"])
+                   for j, item in enumerate(row["selectors"])]
+        by_selector = {}
+        enumerations = []
+        for i, j, item in indexed:
+            if item["kind"] in ENUMERATION_KINDS:
+                enumerations.append((i, j, item))
+            else:
+                by_selector[i, j] = inspect(fd, item, st.st_dev, budget)
+        for index, (i, j, item) in enumerate(enumerations):
+            slice_budget = budget.share(len(enumerations) - index)
+            by_selector[i, j] = inspect(fd, item, st.st_dev, slice_budget)
         rows = []
         totals = Counter()
-        for row in plan["bindings"]:
-            results = [inspect(fd, item, st.st_dev, budget) for item in row["selectors"]]
+        for i, row in enumerate(plan["bindings"]):
+            results = [by_selector[i, j] for j in range(len(row["selectors"]))]
             totals.update(result["status"] for result in results)
             rows.append({"resource": row["id"], "selectors": results,
                          "status": "candidate-observation-attempted" if results else "no-candidate-path",

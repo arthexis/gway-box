@@ -107,6 +107,97 @@ class ObserveSelectionTests(unittest.TestCase):
         self.assertFalse(discovered["bounded_enumeration_complete"])
         self.assertEqual(discovered["limits_or_uncertainties"]["enumeration-bound"], 1)
 
+    def test_enumeration_budget_shared_and_exact_paths_probed_first(self):
+        for i in range(12):
+            (self.path("worktrees") / ("repo%d" % i) / ".git").mkdir(parents=True)
+            self.file(self.path("codex-primary") / ("primary%d.db" % i))
+            self.file(self.path("codex-agent") / ("agent%d.db" % i))
+        self.file(self.path("mail-index"))
+        result = self.run_observation(max_entries=6)
+        for resource, kind in (("worktrees", "git_directory_candidates"),
+                               ("codex-primary", "database_name_candidates"),
+                               ("codex-agent", "database_name_candidates")):
+            found = self.result(result, resource)["enumeration"]
+            self.assertEqual(found["counts"][kind], 2)
+            self.assertEqual(found["limits_or_uncertainties"], {"enumeration-bound": 1})
+            self.assertFalse(found["bounded_enumeration_complete"])
+        self.assertEqual(self.result(result, "mail-index")["status"], "present-metadata-only")
+
+    def test_unused_quota_passes_to_following_roots(self):
+        (self.path("worktrees") / "repo" / ".git").mkdir(parents=True)
+        for i in range(8):
+            self.file(self.path("codex-agent") / ("item%d.db" % i))
+        result = self.run_observation(max_entries=9)
+        first = self.result(result, "worktrees")["enumeration"]
+        last = self.result(result, "codex-agent")["enumeration"]
+        self.assertEqual(first["counts"], {"git_directory_candidates": 1})
+        self.assertEqual(last["counts"], {"database_name_candidates": 8})
+        self.assertTrue(last["bounded_enumeration_complete"])
+        self.assertEqual(self.result(result, "codex-primary")["status"], "missing")
+
+    def test_tiny_budget_remains_a_global_bound(self):
+        for i in range(4):
+            (self.path("worktrees") / ("repo%d" % i) / ".git").mkdir(parents=True)
+            self.file(self.path("codex-primary") / ("primary%d.db" % i))
+            self.file(self.path("codex-agent") / ("agent%d.db" % i))
+        result = self.run_observation(max_entries=1)
+        found = [self.result(result, resource)["enumeration"] for resource in
+                 ("worktrees", "codex-primary", "codex-agent")]
+        self.assertEqual(sum(sum(row["counts"].values()) for row in found), 1)
+        self.assertTrue(all(not row["bounded_enumeration_complete"] for row in found))
+
+    def test_timeout_slices_leave_time_for_later_roots(self):
+        clock = [0.0]
+        with patch.object(observation.time, "monotonic", side_effect=lambda: clock[0]):
+            total = observation.Budget(12, 10)
+            first = total.share(3)
+            self.assertEqual(first.deadline, 4)
+            first.check(entry=True)
+            clock[0] = 4
+            with self.assertRaisesRegex(observation.ObservationError, "deadline-exceeded"):
+                first.check(entry=True)
+            later = total.share(2)
+            self.assertEqual(later.deadline, 8)
+            self.assertEqual(later.max_entries, 5)
+            later.check(entry=True)
+            self.assertEqual(total.entries, 2)
+
+    def test_explicit_owner_selected_database_and_worktree_metadata(self):
+        basis = {"kind": "owner-source", "repository": "fixture/owner", "revision": "a"*40}
+        for row in self.plan["bindings"]:
+            if row["id"] == "codex-primary":
+                row["basis"] = dict(basis)
+                row["selectors"] = [
+                    {"id": "ledger", "kind": "sqlite", "path": "/private/primary/ledger.db"},
+                    {"id": "history", "kind": "sqlite", "path": "/private/primary/history.db"}]
+            elif row["id"] == "worktrees":
+                row["basis"] = dict(basis)
+                row["selectors"] = [
+                    {"id": "ordinary", "kind": "git-worktree", "path": "/private/repos/ordinary"},
+                    {"id": "linked", "kind": "git-worktree", "path": "/private/repos/linked"},
+                    {"id": "invalid", "kind": "git-worktree", "path": "/private/repos/invalid"},
+                    {"id": "symlink", "kind": "git-worktree", "path": "/private/repos/symlink"}]
+        self.file(self.root / "private/primary/ledger.db")
+        (self.root / "private/repos/ordinary/.git").mkdir(parents=True)
+        self.file(self.root / "private/repos/linked/.git")
+        (self.root / "private/repos/invalid").mkdir()
+        (self.root / "private/repos/symlink").mkdir()
+        (self.root / "private/repos/symlink/.git").symlink_to("/outside")
+        original = os.open
+        def only_dirs(path, flags, *args, **kwargs):
+            self.assertTrue(flags & os.O_DIRECTORY)
+            return original(path, flags, *args, **kwargs)
+        with patch.object(observation.os, "open", side_effect=only_dirs):
+            result = self.run_observation(max_entries=1)
+        rows = {row["resource"]: row["selectors"] for row in result["resources"]}
+        self.assertEqual([s["status"] for s in rows["codex-primary"]],
+                         ["present-metadata-only", "missing"])
+        self.assertEqual([s["status"] for s in rows["worktrees"]],
+                         ["present-metadata-only", "present-metadata-only",
+                          "wrong-type", "symlink-not-followed"])
+        self.assertNotIn("enumeration", rows["worktrees"][0])
+        self.assertNotIn("/private/", json.dumps(result))
+
     def test_discovery_symlink_partial(self):
         root = self.path("codex-primary")
         root.mkdir(parents=True)

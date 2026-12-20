@@ -21,7 +21,7 @@ SHA = re.compile(r"[a-f0-9]{64}\Z")
 REVISION = re.compile(r"[a-f0-9]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 PATH = re.compile(r"/[A-Za-z0-9._+@/-]{1,1023}\Z")
-SELECTOR = {"sqlite", "file", "directory", "repository-parent", "discovery-root"}
+SELECTOR = {"sqlite", "file", "directory", "repository-parent", "discovery-root", "git-worktree"}
 VOLATILE = tuple(PurePosixPath(p) for p in
                  ("/dev", "/proc", "/sys", "/run", "/tmp", "/var/tmp", "/media", "/mnt"))
 
@@ -110,10 +110,14 @@ def validate(data, graph, selection):
             method = row["method"]
             if method == "sqlite" and kinds != ["sqlite"]:
                 raise ValueError("SQLite binding requires one exact database path")
-            if method == "sqlite-discovery" and kinds != ["discovery-root"]:
-                raise ValueError("SQLite discovery binding requires one explicit root")
-            if method == "git-worktree" and kinds != ["repository-parent"]:
-                raise ValueError("worktrees require enumeration, not a parent-level capture")
+            if method == "sqlite-discovery" and not (
+                    kinds == ["discovery-root"] or
+                    (basis["kind"] == "owner-source" and set(kinds) == {"sqlite"})):
+                raise ValueError("SQLite discovery requires one root or exact owner-selected databases")
+            if method == "git-worktree" and not (
+                    kinds == ["repository-parent"] or
+                    (basis["kind"] == "owner-source" and set(kinds) == {"git-worktree"})):
+                raise ValueError("worktrees require enumeration or exact owner-selected worktrees")
             if method in {"stable-tree", "owner-contract", "postgres-logical"} and not set(kinds) <= {
                     "directory", "file"}:
                 raise ValueError("owner selection must use explicit file/directory scopes")
