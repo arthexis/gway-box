@@ -363,6 +363,57 @@ def main():
             with gate.owner_scope_fixture(observation_token,jobs=reopened,dispatch_root=dispatch,
                             background_root=tasks,broker_state_dir=broker):
                 reopened.thaw_admission(observation_token)
+        # Integrate the actual owner gate and original operator lock with
+        # the new durable partial reservation (no real selected-node state).
+        reservation=load("recovery-owner-reservation")
+        reserve_dir,operator_dir=root/"reservation-state",root/"operator-state"
+        for directory in (reserve_dir,operator_dir):
+            directory.mkdir(mode=0o700)
+        (operator_dir/"deploy.lock").touch(mode=0o600)
+        request_id="8"*32
+        with ExitStack() as resources:
+            state_fd=os.open(reserve_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            resources.callback(os.close,state_fd)
+            operator_fd=os.open(operator_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            resources.callback(os.close,operator_fd)
+            resources.enter_context(patch.object(gate,"units_drained",return_value=True))
+            resources.enter_context(patch.object(gate,"legacy_dispatchers_drained",return_value=True))
+            with reservation._hold_operator_lock(operator_fd,uid) as operator_check:
+                def scope(exact_token):
+                    return gate.owner_scope_fixture(exact_token,jobs=reopened,dispatch_root=dispatch,
+                                background_root=tasks,broker_state_dir=broker)
+                with reservation._hold(state_fd=state_fd,state_check=lambda:True,
+                            operator_check=operator_check,jobs=reopened,owner_scope=scope,
+                            request_id=request_id,policy_sha256="1"*64,selection_sha256="2"*64,
+                            uid=uid) as held:
+                    witness=held.recheck()
+                    assert witness["remote_agentops_scope_held"] and witness["operator_deploy_lock_held"]
+                    assert not witness["root_package_lock_held"] and not witness["backup_admitted"]
+                    active=json.loads((reserve_dir/"active.json").read_text())
+                    assert reopened.maintenance_gate_idle(active["private_gate_token"])
+                    assert not reopened.try_freeze_idle_for_maintenance("9"*32)
+                    try:
+                        with reservation._hold_operator_lock(operator_fd,uid):
+                            raise AssertionError("operator lock crossed real reservation")
+                    except reservation.Deferred:
+                        pass
+                    # Capture a disposable database using the actual Box
+                    # native SQLite backup and independent restore primitive.
+                    captured,restored=root/"reservation.snapshot",root/"reservation.restored"
+                    receipt=snapshot.snapshot(source["codex"],captured)
+                    checked=restore.restore(captured,restored,receipt["sha256"])
+                    assert checked["restore_tested"]
+                    with closing(sqlite3.connect(restored.as_uri()+"?mode=ro&immutable=1",uri=True)) as db:
+                        assert db.execute("SELECT * FROM fixture").fetchone()==("fixture-thread","fixture-turn")
+                    held.recheck()
+                assert not (reserve_dir/"active.json").exists()
+                terminal=(reserve_dir/("receipt-"+request_id+".json")).read_text()
+                assert active["private_gate_token"] not in terminal
+                assert json.loads(terminal)["outcome"]=="released-after-verified-stage"
+                assert reopened.try_freeze_idle_for_maintenance("9"*32)
+                with scope("9"*32):
+                    reopened.thaw_admission("9"*32)
+        print("Durable partial reservation: actual owner gate, operator lock, native capture/restore and exact release")
         print("Actual owner observation parser: manager/cgroup disagreement, missing and malformed events, legacy process and unavailable observations defer")
         print("Unverified supervisor cleanup defers exact-owner reconciliation")
         print("Abrupt fixture owner exit: durable gate preserved, wrong-owner thaw rejected, incomplete snapshot retained")

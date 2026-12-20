@@ -222,16 +222,47 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
         if not isinstance(adapter, OwnerAdapter) or (adapter.owner, adapter.method) != (row["owner"], row["method"]):
             raise Deferred("exact owner adapter missing")
     deadline = time.monotonic() + timeout
-    destination.mkdir(mode=0o700)
-    tree.sync_dir(parent)
     attempt = {"schema_version": 1, "scope": "disposable-recovery-supervisor",
                "box_id": inventory["box_id"], "inventory_sha256": digest(canonical_json(inventory)),
                "dependencies_sha256": digest(canonical_json(dependencies)), "order": order,
                "production_last_good": False, "backup_admitted": False}
+
+    def capture(name, captured, restored, bound, proof):
+        if name in resolved:
+            native_roundtrip(resources[name]["method"], resolved[name], captured, restored, bound)
+        else:
+            adapter = owner_adapters[name]
+            adapter.capture(captured, remaining(bound))
+            recheck(proof)
+            adapter.restore(captured, restored, remaining(bound))
+
+    return _stage_graph(destination, parent=parent, order=order, resources=resources,
+                        groups=groups, requires=requires, scopes=scopes, verifiers=verifiers,
+                        capture=capture, deadline=deadline, attempt=attempt,
+                        group_scope="disposable-recovery-group",
+                        invariant_flag="fixture_restore_invariant_verified",
+                        final_flags={"fixture_selected_graph_verified": True,
+                                     "production_inventory_complete": False,
+                                     "restore_verified": False, "install_authorized": False,
+                                     "boot_tested": False}, external_check=lambda: None)
+
+
+def _stage_graph(destination, *, parent, order, resources, groups, requires, scopes,
+                 verifiers, capture, deadline, attempt, group_scope, invariant_flag,
+                 final_flags, external_check):
+    """Shared verified staging engine; callers must validate exact bindings first.
+
+    It never establishes or publishes a bootable last-good generation.
+    """
+    remaining(deadline)
+    external_check()
+    destination.mkdir(mode=0o700)
+    tree.sync_dir(parent)
     attempt_digest = write_receipt(destination, "attempt.json", attempt)
     records, outputs, all_artifacts, group_files = {}, {}, {}, {}
     for group in order:
         remaining(deadline)
+        external_check()
         group_dir = child_directory(destination, group)
         started = time.time_ns()
         current, current_artifacts, group_restored = {}, {}, {}
@@ -240,16 +271,13 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
             for name in groups[group]:
                 remaining(deadline)
                 recheck(proof)
+                external_check()
                 row = resources[name]
                 resource_dir = child_directory(group_dir, name)
                 captured, restored = resource_dir / "captured", resource_dir / "restored"
-                if name in resolved:
-                    native_roundtrip(row["method"], resolved[name], captured, restored, deadline)
-                else:
-                    adapter = owner_adapters[name]
-                    adapter.capture(captured, remaining(deadline))
-                    recheck(proof)
-                    adapter.restore(captured, restored, remaining(deadline))
+                capture(name, captured, restored, deadline, proof)
+                recheck(proof)
+                external_check()
                 cap, out = artifact(captured, deadline), artifact(restored, deadline)
                 current[name] = {"owner": row["owner"], "method": row["method"],
                                  "capture": cap, "restored": out}
@@ -266,6 +294,7 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
                 if artifact(path, deadline) != expected:
                     raise Deferred("resource changed after owner verification")
             recheck(proof)
+        external_check()
         # Exiting the scope must succeed (including any fixture quiescence
         # reconciliation) before recording a completed group. Rehash after
         # exit, then seal only staged evidence, never an authority token.
@@ -284,11 +313,11 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
                 raise Deferred("quiescence reconciliation evidence unavailable")
             journal_digest = digest(raw)
             group_files[journal] = journal_digest
-        evidence = {"schema_version": 1, "scope": "disposable-recovery-group",
+        evidence = {"schema_version": 1, "scope": group_scope,
                     "attempt_sha256": attempt_digest, "group": group, "started_ns": started,
                     "verified_ns": time.time_ns(), "members": current,
                     "requires": {key: records[key] for key in requires[group]},
-                    "fixture_restore_invariant_verified": True, "quiescence_journal_sha256": journal_digest,
+                    invariant_flag: True, "quiescence_journal_sha256": journal_digest,
                     "production_last_good": False,
                     "backup_admitted": False}
         receipt_path = group_dir / "receipt.json"
@@ -298,6 +327,7 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
         all_artifacts.update(current_artifacts)
     # Later groups must not mutate already accepted dependencies or staged
     # inputs; the overall seal binds the exact graph, receipts and outputs.
+    external_check()
     for path, expected in all_artifacts.items():
         if artifact(path, deadline) != expected:
             raise Deferred("accepted group resource changed")
@@ -307,7 +337,6 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
     if digest(contract.bundle.read_regular(destination, "attempt.json", contract.inventory.LIMIT)) != attempt_digest:
         raise Deferred("attempt receipt changed")
     remaining(deadline)
-    final = {**attempt, "attempt_sha256": attempt_digest, "groups": records,
-             "fixture_selected_graph_verified": True, "production_inventory_complete": False,
-             "restore_verified": False, "install_authorized": False, "boot_tested": False}
+    external_check()
+    final = {**attempt, "attempt_sha256": attempt_digest, "groups": records, **final_flags}
     return {**final, "receipt_sha256": write_receipt(destination, "receipt.json", final)}

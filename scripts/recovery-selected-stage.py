@@ -1,0 +1,349 @@
+"""Execute an exact owner-reviewed selected capture into private staging.
+
+This is the logical data-stage executor, not a block-device writer or CLI.
+Requires independently authenticated private review pins and trusted, held
+owner admission/restore adapters supplied by code, never by plan JSON.
+Nothing here establishes whole-box or media admission, mounts/formats media,
+stops services, publishes last-good, or enables a timer.
+"""
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import time
+from types import MappingProxyType
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+supervisor = load("recovery-supervisor")
+selection_module = load("recovery-selection")
+schedule = load("recovery-schedule")
+inv = supervisor.contract.inventory
+SHA = re.compile(r"[0-9a-f]{64}\Z")
+REQUEST = re.compile(r"[0-9a-f]{32}\Z")
+REQUIRED_HELD_CHECKS = frozenset({
+    "remote_agentops_scope_held", "operator_deploy_lock_held", "root_package_lock_held",
+    "installed_identity_verified", "owner_coverage_verified", "customer_impact_clear",
+    "resource_pressure_clear", "private_staging_storage_verified",
+})
+
+
+class Deferred(supervisor.Deferred):
+    pass
+
+
+class SelectedOwnerAdapter:
+    """Trusted source-owned capture/restore implementation, not plan executable data.
+
+    Exact owner/method and binding digest are mandatory. The implementation
+    receives the private binding, held group proof and remaining bound. It
+    must independently capture and restore all required selected resources
+    (including owner-specific coupled/credential constraints) in the new
+    output paths. It is not sufficient to merely copy a live database.
+    """
+    def __init__(self, owner, method, binding_sha256, execute):
+        inv.identifier(owner)
+        if method not in inv.METHODS or not isinstance(binding_sha256, str) or not SHA.fullmatch(binding_sha256):
+            raise ValueError("invalid owner adapter binding")
+        if not callable(execute):
+            raise ValueError("trusted owner capture adapter required")
+        self.owner, self.method = owner, method
+        self.binding_sha256, self.execute = binding_sha256, execute
+
+
+def _freeze(value):
+    return json.loads(supervisor.canonical_json(value))
+
+
+def _digest(value):
+    return supervisor.digest(supervisor.canonical_json(value))
+
+
+def _sha(value):
+    if type(value) is not str or not SHA.fullmatch(value):
+        raise ValueError("exact SHA-256 pin required")
+    return value
+
+
+def _review(inventory, dependencies, selection, approval, approved_sha256):
+    """Check structure and exact pins; authenticity comes from the caller."""
+    selection_module.validate(inventory, dependencies, selection)
+    inv.fields(approval, ("schema_version", "box_id", "selection_sha256",
+                          "inventory_review_sha256", "resources", "groups"))
+    if (type(approval["schema_version"]) is not int or approval["schema_version"] != 1
+            or approval["box_id"] != inventory["box_id"]
+            or approval["selection_sha256"] != _digest(selection)
+            or _digest(approval) != _sha(approved_sha256)):
+        raise Deferred("private review binding unavailable")
+    _sha(approval["inventory_review_sha256"])
+    bindings = {row["id"]: row for row in selection["bindings"]}
+    resources = {}
+    for row in inv.sequence(approval["resources"]):
+        inv.fields(row, ("id", "binding_sha256", "owner_evidence_sha256"))
+        name = inv.identifier(row["id"])
+        if (name not in bindings or name in resources
+                or row["binding_sha256"] != _digest(bindings[name])):
+            raise Deferred("private resource review mismatch")
+        _sha(row["owner_evidence_sha256"])
+        resources[name] = row
+    if resources.keys() != bindings.keys():
+        raise Deferred("private resource review incomplete")
+    groups = {}
+    expected_groups = {row["id"] for row in inventory["groups"]}
+    for row in inv.sequence(approval["groups"]):
+        inv.fields(row, ("id", "owner_restore_evidence_sha256"))
+        name = inv.identifier(row["id"])
+        if name not in expected_groups or name in groups:
+            raise Deferred("private group review mismatch")
+        _sha(row["owner_restore_evidence_sha256"])
+        groups[name] = row
+    if groups.keys() != expected_groups:
+        raise Deferred("private group review incomplete")
+    # Public historical paths/roots and unresolved selectors are never
+    # promoted by a hash alone. Require exact owner-pinned candidates plus
+    # independently authenticated private review of all listed obligations.
+    for row in bindings.values():
+        if (row["basis"]["kind"] != "owner-source" or not row["selectors"]
+                or any(x["kind"] in {"repository-parent", "discovery-root"} for x in row["selectors"])):
+            raise Deferred("exact owner-selected resource paths unavailable")
+    return bindings
+
+
+def _native(binding):
+    method = binding["method"]
+    kinds = {row["kind"] for row in binding["selectors"]}
+    return ((method == "sqlite" and kinds == {"sqlite"})
+            or (method == "git-worktree" and kinds == {"git-worktree"})
+            or (method == "stable-tree" and kinds == {"directory"}))
+
+
+def _path_identity(selector, destination):
+    # A selected path must be exact and separate from the new stage. Capture
+    # source inodes are rechecked independently of mtime: compatible native
+    # SQLite writers may keep committing during a snapshot.
+    path = Path(selector["path"])
+    if (path.resolve(strict=True) != path or supervisor.overlaps(path, destination)):
+        raise Deferred("selected source or staging path is unsafe")
+    info = path.lstat()
+    regular = selector["kind"] in {"sqlite", "file"}
+    if (not stat.S_ISREG(info.st_mode) if regular else not stat.S_ISDIR(info.st_mode)):
+        raise Deferred("selected source type changed")
+    if regular and info.st_nlink != 1:
+        raise Deferred("selected regular source has unexpected hardlinks")
+    return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_uid, info.st_gid)
+
+
+def _policy_paths(policy, bindings):
+    # The native stage is a complete-resource capture, not a filtered copy.
+    # Refuse any possibly intersecting excluded subtree (including wildcard
+    # patterns) rather than silently importing an excluded descendant.
+    includes = [selection_module.absolute_selector(x) for x in policy["content"]["include"]]
+    exclusions = []
+    for pattern in policy["content"]["exclude"]:
+        prefix = re.split(r"[?*\[]", pattern, maxsplit=1)[0]
+        if prefix != pattern and not prefix.endswith("/"):
+            prefix = prefix.rsplit("/", 1)[0]
+        if not prefix.startswith("/") or ".." in Path(prefix).parts:
+            raise Deferred("unsupported exclusion scope")
+        exclusions.append(Path(prefix or "/"))
+    for binding in bindings.values():
+        for row in binding["selectors"]:
+            path = Path(row["path"])
+            if not any(path == root or root in path.parents for root in includes):
+                raise Deferred("selected path not included by approved policy")
+            if any(supervisor.overlaps(path, root) for root in exclusions):
+                raise Deferred("selected path intersects excluded policy scope")
+
+
+def _verify_stage_after_exit(destination, staged, identity, deadline):
+    info = supervisor.private_directory(destination).lstat()
+    if (info.st_dev, info.st_ino) != identity:
+        raise Deferred("selected staging directory changed")
+    read = supervisor.contract.bundle.read_regular
+    if supervisor.digest(read(destination, "receipt.json", inv.LIMIT)) != staged["receipt_sha256"]:
+        raise Deferred("selected stage receipt changed")
+    if supervisor.digest(read(destination, "attempt.json", inv.LIMIT)) != staged["attempt_sha256"]:
+        raise Deferred("selected attempt receipt changed")
+    for group, expected in staged["groups"].items():
+        group_dir = supervisor.private_directory(destination / group)
+        raw = read(group_dir, "receipt.json", inv.LIMIT)
+        if supervisor.digest(raw) != expected:
+            raise Deferred("selected group receipt changed")
+        receipt = json.loads(raw, object_pairs_hook=inv.unique_pairs)
+        journal = receipt["quiescence_journal_sha256"]
+        if journal is not None:
+            if supervisor.digest(read(group_dir, "quiescence.json", inv.LIMIT)) != journal:
+                raise Deferred("selected reconciliation journal changed")
+        elif os.path.lexists(group_dir / "quiescence.json"):
+            raise Deferred("unexpected selected reconciliation journal")
+        for resource, evidence in receipt["members"].items():
+            folder = supervisor.private_directory(group_dir / resource)
+            if (supervisor.artifact(folder / "captured", deadline) != evidence["capture"]
+                    or supervisor.artifact(folder / "restored", deadline) != evidence["restored"]):
+                raise Deferred("selected resource changed after outer scope exit")
+
+
+def _space(parent, minimum):
+    available = os.statvfs(parent)
+    if available.f_bavail * available.f_frsize < minimum:
+        raise Deferred("private staging capacity insufficient")
+
+
+def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory, dependencies,
+                           selection, approval, approved_sha256, request_id, estimated_seconds,
+                           minimum_free_bytes, admission, scopes, verifiers, owner_adapters):
+    """Run all selected resources/groups with real captures and restore checks.
+
+    This trusted Python API never constructs authority from a file or CLI
+    flag. A production caller must authenticate approval and provide the
+    complete held authority; the partial Remote/AgentOps adapter alone is
+    intentionally insufficient. Native methods use existing real snapshot and
+    stable capture/restore primitives. Every other required method needs
+    an explicitly bound trusted owner implementation; absence defers before
+    creating the destination. No media or last-good promotion is performed.
+    """
+    if (type(request_id) is not str or not REQUEST.fullmatch(request_id)
+            or type(estimated_seconds) is not int or not 0 < estimated_seconds <= 86400
+            or type(minimum_free_bytes) is not int or minimum_free_bytes <= 0
+            or type(policy_raw) is not bytes or len(policy_raw) > inv.LIMIT
+            or hashlib.sha256(policy_raw).hexdigest() != _sha(policy_sha256)
+            or not callable(admission)):
+        raise ValueError("invalid selected stage binding")
+    inventory, dependencies, selection, approval = (
+        _freeze(x) for x in (inventory, dependencies, selection, approval))
+    binding = _review(inventory, dependencies, selection, approval, approved_sha256)
+    policy = schedule.policy_module.parse(policy_raw)
+    schedule.policy_module.validate(policy)
+    if (policy["box_id"] != inventory["box_id"] or policy["profile"] != "operational-recovery"
+            or not policy["enabled"]):
+        raise Deferred("selected recovery policy disabled or incompatible")
+    _policy_paths(policy, binding)
+    now = datetime.now(timezone.utc)
+    _, opening, closing, _, _ = schedule.window(policy, now)
+    if not opening.astimezone(timezone.utc) <= now < closing.astimezone(timezone.utc):
+        raise Deferred("outside approved capture window")
+    if (closing.astimezone(timezone.utc) - now).total_seconds() < estimated_seconds:
+        raise Deferred("insufficient approved capture window")
+    deadline = time.monotonic() + estimated_seconds
+    order = supervisor.contract.order_groups(inventory, dependencies)
+    resources = {row["id"]: row for row in inventory["resources"]}
+    groups = {row["id"]: tuple(row["members"]) for row in inventory["groups"]}
+    requires = {row["id"]: tuple(row["requires"]) for row in dependencies["groups"]}
+    scopes, verifiers, owner_adapters = map(dict, (scopes, verifiers, owner_adapters))
+    if (set(scopes) != set(groups) or set(verifiers) != set(groups)
+            or not all(callable(fn) for fn in (*scopes.values(), *verifiers.values()))):
+        raise Deferred("required owner scope or restore invariant missing")
+    expected_adapters = {name for name, row in binding.items() if not _native(row)}
+    if set(owner_adapters) != expected_adapters:
+        raise Deferred("required selected owner capture adapter missing")
+    for name, adapter in owner_adapters.items():
+        row = binding[name]
+        if (not isinstance(adapter, SelectedOwnerAdapter)
+                or (adapter.owner, adapter.method, adapter.binding_sha256)
+                != (row["owner"], row["method"], _digest(row))):
+            raise Deferred("owner adapter not bound to exact selected resource")
+
+    destination = Path(destination)
+    if not destination.is_absolute() or os.path.lexists(destination):
+        raise Deferred("new canonical private staging destination required")
+    parent = supervisor.private_directory(destination.parent)
+    parent_info = parent.lstat()
+    staging_binding = (parent_info.st_dev, parent_info.st_ino)
+    selection_sha256 = _digest(selection)
+    pins = {"request_id": request_id, "policy_sha256": policy_sha256,
+            "selection_sha256": selection_sha256, "approval_sha256": approved_sha256}
+    attempt = {"schema_version": 1, "scope": "selected-resource-stage",
+               "box_id": inventory["box_id"], **pins,
+               "inventory_sha256": _digest(inventory), "dependencies_sha256": _digest(dependencies),
+               "order": order, "production_last_good": False, "backup_admitted": False}
+
+    _space(parent, minimum_free_bytes)
+    with admission(MappingProxyType(pins), staging_binding) as held:
+        def check():
+            supervisor.remaining(deadline)
+            now = datetime.now(timezone.utc)
+            if not opening.astimezone(timezone.utc) <= now < closing.astimezone(timezone.utc):
+                raise Deferred("approved capture window changed or ended")
+            info = supervisor.private_directory(parent).lstat()
+            if (info.st_dev, info.st_ino) != staging_binding:
+                raise Deferred("private staging binding changed")
+            observe = getattr(held, "recheck", None)
+            if not callable(observe):
+                raise Deferred("complete held owner admission unavailable")
+            witness = observe()
+            if (type(witness) is not dict or any(witness.get(k) != v for k, v in pins.items())
+                    or witness.get("staging_binding") != staging_binding
+                    or any(witness.get(k) is not True for k in REQUIRED_HELD_CHECKS)):
+                raise Deferred("complete held owner admission unavailable")
+
+        check()
+        # Metadata-only preflight for each exact selector, under the held
+        # outer scope. No native source file contents are read outside its
+        # group-specific reservation.
+        identities = {name: {row["id"]: _path_identity(row, destination)
+                             for row in selected["selectors"]}
+                      for name, selected in binding.items()}
+
+        def capture(name, captured, restored, bound, proof):
+            selected = binding[name]
+            def recheck_sources():
+                check()
+                supervisor.recheck(proof)
+                if {row["id"]: _path_identity(row, destination) for row in selected["selectors"]} != identities[name]:
+                    raise Deferred("selected source binding changed")
+            recheck_sources()
+            if _native(selected):
+                captured.mkdir(mode=0o700)
+                restored.mkdir(mode=0o700)
+                for row in selected["selectors"]:
+                    recheck_sources()
+                    supervisor.native_roundtrip(selected["method"], Path(row["path"]),
+                                                captured / row["id"], restored / row["id"], bound)
+                    recheck_sources()
+                supervisor.tree.sync_dir(captured)
+                supervisor.tree.sync_dir(restored)
+            else:
+                # Copy immutable binding data into trusted owner code, never
+                # resolve a module, shell command, or adapter from JSON.
+                owner_adapters[name].execute(_freeze(selected), captured, restored,
+                                             supervisor.remaining(bound), proof)
+                recheck_sources()
+
+        staged = supervisor._stage_graph(destination, parent=parent, order=order,
+                    resources=resources, groups=groups, requires=requires, scopes=scopes,
+                    verifiers=verifiers, capture=capture, deadline=deadline, attempt=attempt,
+                    group_scope="selected-resource-group", invariant_flag="owner_restore_invariant_verified",
+                    final_flags={"selected_resource_stage_verified": True,
+                                 "production_inventory_complete": False, "restore_verified": False,
+                                 "install_authorized": False, "boot_tested": False},
+                    external_check=check)
+        check()
+        stage_info = supervisor.private_directory(destination).lstat()
+        stage_identity = (stage_info.st_dev, stage_info.st_ino)
+    # A stage seal is not an execution outcome while any owner scope is
+    # held/uncertain. Only write this separate immutable receipt after the
+    # outer context returns normally; no automatic retry or media commit.
+    supervisor.remaining(deadline)
+    parent_info = supervisor.private_directory(parent).lstat()
+    if (parent_info.st_dev, parent_info.st_ino) != staging_binding:
+        raise Deferred("private staging binding changed after scope exit")
+    _verify_stage_after_exit(destination, staged, stage_identity, deadline)
+    supervisor.remaining(deadline)
+    if datetime.now(timezone.utc) >= closing.astimezone(timezone.utc):
+        raise Deferred("approved capture window ended before execution receipt")
+    outcome = {**pins, "schema_version": 1, "status": "selected-stage-verified",
+               "stage_receipt_sha256": staged["receipt_sha256"],
+               "outer_scope_exit_verified": True, "backup_admitted": False,
+               "production_last_good": False, "boot_tested": False}
+    return {**outcome, "execution_receipt_sha256":
+            supervisor.write_receipt(destination, "execution.json", outcome)}
