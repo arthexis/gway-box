@@ -106,3 +106,35 @@ present. An operator/owner must independently attest identity and bind exact
 active resources and permissions before a recovery capture. Missing or
 ambiguous observations require owner reconciliation, not privilege expansion,
 mounting a different filesystem, automatic omission, or write effects.
+
+## Owner review queue from a candidate observation
+
+The observer's JSON can be reviewed offline against the **exact same** three
+trusted inputs:
+
+    python3 -B scripts/review-recovery-observation.py \
+      docs/recovery/gway-001.resources.json \
+      docs/recovery/gway-001.dependencies.json \
+      docs/recovery/gway-001.selection.json observation.json
+
+The review validates the complete observation schema, exact digests, one
+matching result per resource and selector, bounded enumeration shape, fixed
+status vocabulary, counts and false authority/completion flags. It rejects
+missing, duplicated, substituted, invented or overclaimed results rather than
+constructing a review from incomplete evidence. It does not open resource
+paths, infer actual installed identity, or authorize another observation.
+Even a structurally valid observation from an installed-root scope is not an
+authenticated observation or a proof of installed state. The output binds the
+exact canonical observation digest and separates:
+
+- resources requiring a candidate selector;
+- candidates requiring reconciliation (including partial enumeration);
+- present metadata requiring owner review of the actual selected resource.
+
+Each existing recovery group is listed in dependency order with resource IDs,
+owner and method, counts and explicit unresolved flags. No paths, raw
+observation text, database names or private payloads are exported. Every group
+remains unresolved, even when its candidate metadata is present. This is a
+read-only review queue rather than a new authority, approval store, capture
+contract or attestation format. An owner must still independently bind the
+actual required resources and verified restore/replay contract.
