@@ -81,7 +81,8 @@ def main():
         for name in sources:
             assert (recovery_prefix / name).read_bytes() == (ROOT / name).read_bytes()
         for module in ("recovery-selected-stage", "recovery-card-writer", "recovery-systemd",
-                       "recovery-system-admission"):
+                       "recovery-system-admission", "recovery-owner-bridge",
+                       "recovery-assembly", "recovery-coordinator"):
             subprocess.run([sys.executable, "-B", "-c",
                            "import runpy,sys; runpy.run_path(sys.argv[1])",
                            str(recovery_prefix/"scripts"/(module+".py"))], check=True)

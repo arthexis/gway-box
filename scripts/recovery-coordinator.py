@@ -1,0 +1,328 @@
+"""One guarded source-to-candidate recovery transaction.
+
+Trusted installed owner code supplies authenticated review and live scopes,
+not JSON callbacks. No activation, media preparation, or promotion. A failed
+or uncertain transaction leaves its durable reservation for reconciliation.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import time
+from types import MappingProxyType
+
+from importlib.util import spec_from_file_location, module_from_spec
+
+
+def load(name):
+    spec = spec_from_file_location(name, Path(__file__).with_name(name+".py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+selected = load("recovery-selected-stage")
+assembly = load("recovery-assembly")
+card = assembly.card
+system = load("recovery-system-admission")
+bridge = load("recovery-owner-bridge")
+timer = load("recovery-timer")
+journal = load("recovery-journal")
+supervisor = selected.supervisor
+digest = selected._digest
+
+ROOT_FLAGS = ("installed_identity_verified", "owner_coverage_verified",
+              "customer_impact_clear", "board_power_health_clear",
+              "prior_generation_independent", "target_health_verified",
+              "all_namespace_mounts_holders_swap_clear", "target_capacity_verified", "target_empty_preflight_verified")
+MEDIA_FLAGS = ("owner_media_scope_held", "isolated_mount_namespace_held",
+               "all_namespace_mounts_holders_swap_clear", "target_health_verified",
+               "prior_generation_independent", "board_power_health_clear")
+
+
+class Deferred(ValueError):
+    pass
+
+
+def _proof(held, pins, flags):
+    recheck = getattr(held, "recheck", None)
+    value = recheck() if callable(recheck) else None
+    if (type(value) is not dict or any(value.get(k)!=v for k,v in pins.items())
+            or any(value.get(k) is not True for k in flags)):
+        raise Deferred("live recovery authority unavailable")
+    return value
+
+
+def _observe(deadline):
+    result = subprocess.run(
+        ["/usr/bin/lsblk", "--json", "--bytes", "--tree", "--output",
+         "PATH,TYPE,TRAN,SIZE,RO,MODEL,SERIAL,FSTYPE,UUID,PARTUUID,MAJ:MIN,MOUNTPOINTS"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=min(8,supervisor.remaining(deadline)), check=True,
+        env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    if len(result.stdout)>1024*1024:
+        raise Deferred("device observation exceeds bound")
+    return json.loads(result.stdout,object_pairs_hook=selected.inv.unique_pairs)
+
+
+def _offline(evidence, enrollment, deadline, guard, observe):
+    """No repair. Pin the actual open block devices and require clean checks."""
+    for number, (kind, executable, args) in enumerate(
+            (("vfat","/usr/sbin/fsck.vfat",["-n"]),
+             ("ext4","/usr/sbin/e2fsck",["-f","-n"])),1):
+        guard()
+        card.media.recheck(evidence,enrollment,observe(deadline))
+        path=evidence["device"]+str(number)
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        try:
+            info=os.fstat(fd)
+            if (not stat.S_ISBLK(info.st_mode)
+                    or f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}" != evidence["partition_device_numbers"][number-1]):
+                raise Deferred("offline device binding changed")
+            result=subprocess.run([executable,*args,f"/proc/self/fd/{fd}"],
+                    pass_fds=(fd,),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,timeout=supervisor.remaining(deadline),
+                    env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+            if result.returncode!=0:
+                raise Deferred("offline filesystem check not clean")
+        finally:
+            os.close(fd)
+        card.media.recheck(evidence,enrollment,observe(deadline))
+        guard()
+    return True
+
+
+def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection,
+             approval, plan, enrollment, base_root, base_firmware, review, review_sha256,
+             root_scope, media_scope, assembled_verifier, group_scope_factory,
+             verifiers, owner_adapters, owner_import_paths, package_scope, owner_scope,
+             observe, offline, assemble, writer, budget_factory):
+    review,inventory,dependencies,selection,approval,plan,enrollment=(
+        selected._freeze(v) for v in (review,inventory,dependencies,selection,approval,plan,enrollment))
+    selected._sha(review_sha256)
+    fields=("schema_version","box_id","request_id","policy_sha256","inventory_sha256",
+            "dependencies_sha256","selection_sha256","approval_sha256","assembly_plan_sha256",
+            "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256",
+            "scheduled_date","mode","estimated_seconds","capture_seconds","selected_user","owner_import_paths_sha256",
+            "budget","target_reserve_bytes","target_reserve_inodes")
+    selected.inv.fields(review,fields)
+    if digest(review)!=review_sha256 or review["schema_version"]!=1 or type(review["schema_version"]) is not int:
+        raise Deferred("exact independently authenticated run review required")
+    for key in ("prior_generation_sha256","owner_runtime_sha256"):
+        selected._sha(review[key])
+    owner_import_paths=tuple(Path(p) for p in owner_import_paths)
+    if digest([str(p) for p in owner_import_paths])!=review["owner_import_paths_sha256"]:
+        raise Deferred("reviewed owner runtime paths differ")
+    enrollment=card.media.normalize_enrollment(enrollment)
+    exact={"box_id":inventory["box_id"],"policy_sha256":hashlib.sha256(policy_raw).hexdigest(),
+           "inventory_sha256":digest(inventory),"dependencies_sha256":digest(dependencies),
+           "selection_sha256":digest(selection),"approval_sha256":digest(approval),
+           "assembly_plan_sha256":digest(plan),"enrollment_sha256":card.media.digest(enrollment)}
+    if any(review[k]!=v for k,v in exact.items()) or enrollment["box_id"]!=review["box_id"]:
+        raise Deferred("run review pins differ")
+    request=review["request_id"]
+    estimate,capture=review["estimated_seconds"],review["capture_seconds"]
+    if (not isinstance(request,str) or not selected.REQUEST.fullmatch(request)
+            or not all(type(v) is int and 0<v<=86400 for v in (estimate,capture)) or capture>=estimate
+            or review["mode"] not in ("scheduled","manual") or not isinstance(review["selected_user"],str)
+            or not all(type(review[k]) is int and review[k]>0 for k in ("target_reserve_bytes","target_reserve_inodes"))):
+        raise Deferred("bounded exact run required")
+    bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    policy=selected.schedule.policy_module.parse(policy_raw)
+    if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
+        raise Deferred("private recovery policy not enabled")
+    selected._policy_paths(policy,bindings)
+    now=datetime.now(timezone.utc)
+    local,opening,closing,_,_=selected.schedule.window(policy,now)
+    opening,closing=opening.astimezone(timezone.utc),closing.astimezone(timezone.utc)
+    if (local.date().isoformat()!=review["scheduled_date"] or not opening<=now<closing
+            or (closing-now).total_seconds()<estimate):
+        raise Deferred("outside reviewed run window")
+    if review["mode"]=="scheduled":
+        gate=timer.launch_guard(policy_raw,now,estimated_seconds=estimate,
+                    policy_sha256=review["policy_sha256"],scheduled_date=review["scheduled_date"])
+        if not gate["eligible"] or request!=hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]:
+            raise Deferred("scheduled opportunity missed or mismatched")
+    groups={g["id"] for g in inventory["groups"]}
+    verifiers,owner_adapters=dict(verifiers),dict(owner_adapters)
+    if (set(verifiers)!=groups or not all(callable(v) for v in verifiers.values())
+            or set(owner_adapters)!={k for k,v in bindings.items() if not selected._native(v)}
+            or not all(callable(v) for v in (root_scope,media_scope,assembled_verifier,group_scope_factory))):
+        raise Deferred("installed owner coverage unavailable")
+    for name,adapter in owner_adapters.items():
+        row=bindings[name]
+        if (not isinstance(adapter,selected.SelectedOwnerAdapter)
+                or (adapter.owner,adapter.method,adapter.binding_sha256)!=(row["owner"],row["method"],digest(row))):
+            raise Deferred("owner adapter review differs")
+    # Reject invalid or mismatched assembly plans before any owner effects.
+    selected.inv.fields(plan,("schema_version","box_id","inventory_sha256","dependencies_sha256",
+             "selection_sha256","approval_sha256","base_sha256","enrollment_sha256","mappings"))
+    if (type(plan["schema_version"]) is not int or plan["schema_version"]!=1
+            or any(plan[k]!=exact[k] for k in ("box_id","inventory_sha256","dependencies_sha256",
+                        "selection_sha256","approval_sha256","enrollment_sha256"))):
+        raise Deferred("assembly review differs")
+    selected._sha(plan["base_sha256"])
+    # The independently pinned base, state and workspace may not overlap.
+    state,workspace=map(supervisor.private_directory,(state,workspace))
+    base_root,base_firmware=map(Path,(base_root,base_firmware))
+    paths=(state,workspace,base_root,base_firmware)
+    if any(supervisor.overlaps(a,b) for i,a in enumerate(paths) for b in paths[i+1:]):
+        raise Deferred("recovery path overlap")
+    deadline=time.monotonic()+estimate
+    budget=budget_factory(**review["budget"])
+    initial=budget.observe(workspace,initial=True)
+    if any(initial.get(k) is not True for k in ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")):
+        raise Deferred("initial staging capacity not verified")
+    workspace_binding=initial["staging_binding"]
+    ledger=journal.Journal(state)
+    # All follow-up checks use frozen exact values, not caller-owned dictionaries.
+    root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
+               "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
+    with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root:
+        def check():
+            supervisor.remaining(deadline)
+            if not opening<=datetime.now(timezone.utc)<closing:
+                raise Deferred("reviewed run window ended")
+            _proof(packages,{},("root_package_lock_held",))
+            value=_proof(root,root_pins,ROOT_FLAGS)
+            measured=budget.observe(workspace,binding=workspace_binding)
+            if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
+                raise Deferred("staging budget not held")
+            return value
+        root_evidence=check()
+        device=card.media.match(enrollment,observe(deadline))
+        protected=tuple(sorted({v[k] for v in device["protected_devices"].values()
+                                for k in ("disk_number","mounted_number")}))
+        partitions=tuple(device["partition_device_numbers"])
+        prior=root_evidence.get("prior_device_number")
+        if (not isinstance(prior,str) or not card.DEVNO.fullmatch(prior)
+                or prior in (*partitions,*protected,device["device_number"])):
+            raise Deferred("independent prior generation missing")
+        device_pins={"target_device_number":device["device_number"],"partition_device_numbers":partitions,
+                     "protected_device_numbers":protected,"prior_device_number":prior}
+        def stable_root():
+            value=check()
+            if any(value.get(k)!=v for k,v in device_pins.items()):
+                raise Deferred("prior generation binding changed")
+            return True
+        def unmounted():
+            stable_root()
+            card.media.recheck(device,enrollment,observe(deadline))
+            return True
+        unmounted()
+        base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
+              "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
+        if digest(base)!=plan["base_sha256"]:
+            raise Deferred("reviewed base content differs")
+        card.boot_references(base_root,base_firmware,enrollment)
+        unmounted()
+        token=ledger.reserve(request,"maintenance")
+        attempt=workspace/("attempt-"+request)
+        attempt.mkdir(mode=0o700)
+        supervisor.tree.sync_dir(workspace)
+        pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
+        active=[]
+        @contextmanager
+        def admit(stage_pins, staging_binding):
+            if dict(stage_pins)!=pins:
+                raise Deferred("selected stage pins differ")
+            owner_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
+            with owner_scope(owner_pins,selected_user=review["selected_user"],
+                             owner_import_paths=owner_import_paths,deadline=deadline) as owner:
+                class Held:
+                    def recheck(self):
+                        unmounted()
+                        _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                        measured=budget.observe(attempt,binding=staging_binding)
+                        if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
+                            raise Deferred("selected staging budget not held")
+                        return {**pins,"staging_binding":measured["staging_binding"],
+                                **dict.fromkeys(selected.REQUIRED_HELD_CHECKS,True)}
+                held=Held()
+                active.append(held)
+                try:
+                    held.recheck()
+                    yield held
+                    held.recheck()
+                finally:
+                    active.clear()
+        def group_scope(name,directory,attempt_digest):
+            if len(active)!=1:
+                raise Deferred("selected owner reservation unavailable")
+            active[0].recheck()
+            return group_scope_factory(name,directory,attempt_digest,active[0])
+        result=selected.execute_selected_stage(attempt/"stage",policy_raw=policy_raw,
+                policy_sha256=exact["policy_sha256"],inventory=inventory,dependencies=dependencies,
+                selection=selection,approval=approval,approved_sha256=exact["approval_sha256"],
+                request_id=request,estimated_seconds=min(capture,int(supervisor.remaining(deadline))),
+                minimum_free_bytes=budget.required_bytes,admission=admit,
+                scopes={g:lambda d,a,g=g:group_scope(g,d,a) for g in groups},
+                verifiers=verifiers,owner_adapters=owner_adapters)
+        execution=result["execution_receipt_sha256"]
+        unmounted()
+        assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,
+                pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
+                plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
+                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted)
+        if assembled_verifier(attempt/"assembly",MappingProxyType(dict(assembled))) is not True:
+            raise Deferred("assembled owner restoration not verified")
+        unmounted()
+        writer_pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256",
+                                        "enrollment_sha256","prior_generation_sha256")}
+        writer_pins.update(execution_sha256=execution,assembly_sha256=assembled["assembly_sha256"])
+        media_pins={**writer_pins,**device_pins}
+        # The actual media owner must acquire an exclusive isolated mount
+        # scope for the exact already-enrolled, empty target. No formatting.
+        with media_scope(MappingProxyType(media_pins),deadline) as mounted:
+            class WriterProof:
+                def recheck(self):
+                    stable_root()
+                    _proof(mounted,media_pins,MEDIA_FLAGS)
+                    return {**media_pins,**dict.fromkeys(card.HELD,True)}
+            proof=WriterProof()
+            proof.recheck()
+            written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
+                    mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
+                    partition_device_numbers=partitions,protected_device_numbers=protected,
+                    prior_devno=prior,proof=proof,timeout=int(supervisor.remaining(deadline)),
+                    reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"])
+            proof.recheck()
+        unmounted()
+        if (written.get("status")!="candidate-filesystems-verified"
+                or any(written.get(k)!=v for k,v in writer_pins.items())
+                or written.get("prior_generation_preserved") is not True
+                or written.get("production_last_good") is not False):
+            raise Deferred("candidate writer proof incomplete")
+        candidate_dir=supervisor.private_directory(state/("candidate-"+request))
+        candidate_raw=supervisor.contract.bundle.read_regular(candidate_dir,"receipt.json",selected.inv.LIMIT)
+        if hashlib.sha256(candidate_raw).hexdigest()!=written["receipt_sha256"]:
+            raise Deferred("candidate receipt changed")
+        if offline(device,enrollment,deadline,unmounted,observe) is not True:
+            raise Deferred("candidate offline verification unavailable")
+        unmounted()
+        outcome={"schema_version":1,"request_id":request,"review_sha256":review_sha256,
+                 "execution_sha256":execution,"assembly_sha256":assembled["assembly_sha256"],
+                 "assembly_receipt_sha256":assembled["receipt_sha256"],
+                 "candidate_receipt_sha256":written["receipt_sha256"],
+                 "status":"candidate-offline-verified","offline_fs_check_verified":True,
+                 "boot_tested":False,"production_last_good":False}
+        supervisor.write_receipt(attempt,"verification.json",outcome)
+    # Not terminal until all held owner boundaries exited normally.
+    supervisor.remaining(deadline)
+    if datetime.now(timezone.utc)>=closing:
+        raise Deferred("run ended before terminal reconciliation")
+    ledger.finish(request,token,"completed")
+    return {**outcome,"receipt_sha256":supervisor.write_receipt(attempt,"completion.json",outcome)}
+
+
+def execute_recovery(**kwargs):
+    """Fixed native primitives; installed trusted owner scopes are required."""
+    if os.getresuid()!=(0,0,0):
+        raise Deferred("existing root supervisor required")
+    return _execute(**kwargs,package_scope=system.hold_debian_packages,
+                    owner_scope=bridge.hold_selected_owner,observe=_observe,offline=_offline,
+                    assemble=assembly.assemble,writer=card.write_candidate,budget_factory=system.ResourceBudget)
