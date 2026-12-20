@@ -54,21 +54,52 @@ def main(argv=None):
         return load_script("verify-raw-image-layout.py").main(args[2:])
     if args[:2] == ["bundle", "expand-image"]:
         return load_script("expand-authenticated-image.py").main(args[2:])
-    if args[:2] in (["backup", "preview"], ["backup", "schedule"], ["backup", "run"]):
+    if args[:2] in (["backup", "preview"], ["backup", "schedule"], ["backup", "run"],
+                    ["backup", "timer-plan"]):
         parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
         parser.add_argument("--policy", required=True, type=Path)
-        parser.add_argument("--estimated-seconds", type=int, required=args[1] == "schedule")
+        parser.add_argument("--estimated-seconds", type=int,
+                            required=args[1] in ("schedule", "timer-plan"))
+        if args[1] in ("run", "timer-plan"):
+            selector = parser.add_mutually_exclusive_group(required=args[1] == "timer-plan")
+            selector.add_argument("--scheduled-date")
+            selector.add_argument("--scheduled-daily", action="store_true")
+        if args[1] == "run":
+            parser.add_argument("--policy-sha256")
         options = parser.parse_args(args[2:])
         try:
             with options.policy.open("rb") as stream:
                 raw = stream.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise ValueError("policy too large")
+            now = datetime.now(timezone.utc)
+            if args[1] == "timer-plan":
+                result = load_script("recovery-timer.py").plan(
+                    raw, now, estimated_seconds=options.estimated_seconds,
+                    scheduled_date=options.scheduled_date, daily=options.scheduled_daily)
+                print(json.dumps(result, sort_keys=True))
+                return 0 if result["status"] == "timer-plan" else 3
+            gate = None
+            if args[1] == "run":
+                scheduled = options.scheduled_date is not None or options.scheduled_daily
+                if scheduled != (options.policy_sha256 is not None):
+                    raise ValueError("schedule and policy digest must be supplied together")
+                if scheduled:
+                    gate = load_script("recovery-timer.py").launch_guard(
+                        raw, now, estimated_seconds=options.estimated_seconds,
+                        policy_sha256=options.policy_sha256,
+                        scheduled_date=options.scheduled_date, daily=options.scheduled_daily)
+                    if not gate["eligible"]:
+                        print(json.dumps({"status": "deferred", "reason": gate["reason"],
+                                          "admitted": False, "live_runner_available": False}, sort_keys=True))
+                        return 3
             policy = load_script("recovery-policy.py").parse(raw)
-            result = preview(policy)
+            result = preview(policy, now)
             if options.estimated_seconds is not None:
                 result.update(load_script("recovery-schedule.py").decision(
-                    policy, datetime.now().astimezone(), estimated_seconds=options.estimated_seconds))
+                    policy, now, estimated_seconds=options.estimated_seconds))
+            if gate is not None:
+                result["scheduled_slot_id"] = gate["slot_id"]
         except (ValueError, KeyError, TypeError, OSError, RecursionError):
             print(json.dumps({"status": "rejected", "reason": "invalid policy"}))
             return 2

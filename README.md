@@ -47,7 +47,7 @@ chosen source refs and then run the image workflow from `gway-rpi-ops`.
 
 ## Operational recovery (design only)
 
-See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed policy schema v1](docs/recovery/policy-v1.schema.json), and the [disabled gway-001 example](docs/recovery/gway-001.example.json). GWay Box owns box-level recovery coordination; GWay RPi Ops owns media preparation/inspection. Historical scripts under `docs/recovery/reference/` are inert review material and must not be installed or executed. No backup scheduling or media changes are enabled by these documents.
+See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed policy schema v1](docs/recovery/policy-v1.schema.json), and the [disabled gway-001 example](docs/recovery/gway-001.example.json). GWay Box owns box-level recovery coordination; GWay RPi Ops owns media preparation/inspection. Historical scripts under `docs/recovery/reference/` are inert review material and must not be installed or executed. The [local systemd timer plan](docs/recovery/local-timer.md) renders one-shot or daily scheduling opportunities without installing or enabling units. No live backup scheduling or media changes are enabled by these documents.
 
 ## Offline-first boundary
 
@@ -111,7 +111,7 @@ The CI test step runs in a Linux network namespace without Internet.
 ### Local development CLI
 
 See [offline implementation and remaining gates](docs/recovery/offline-implementation.md).
-The development CLI provides `bundle build`, `bundle verify`, and read-only
-`backup preview` via `python3 -B scripts/gway-box.py`. No live backup runner,
+The development CLI provides `bundle build`, `bundle verify`, read-only
+`backup preview` and `backup timer-plan` via `python3 -B scripts/gway-box.py`. No live backup runner,
 installer, or physical-media changes are enabled. The SQLite snapshot helper
 is a staging primitive, not a complete recovery guarantee.
