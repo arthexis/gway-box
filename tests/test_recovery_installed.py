@@ -1,0 +1,434 @@
+"""Installed dispatch integration; fixture authorities only, never a device."""
+from datetime import datetime, timezone
+from contextlib import contextmanager
+import time
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_recovery_coordinator as fixture
+import test_recovery_systemd as system_fixture
+
+ROOT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location("installed",ROOT/"scripts/recovery-installed.py")
+installed=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installed)
+
+
+class InstalledTests(unittest.TestCase):
+    def setUp(self):
+        f=fixture.IntegrationTests("test_end_to_end_real_capture_assembly_payload_and_journal")
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        self.f=f
+        self.slot=f.f.root/"opportunities"
+        self.slot.mkdir(mode=0o700)
+        self.provider=b"# synthetic owner code; never executed\n"
+        self.bundle={k:f.kw[k] for k in ("inventory","dependencies","selection","approval","plan","enrollment","review")}
+        self.bundle.update(schema_version=1,**{k:str(f.kw[k]) for k in ("state","workspace","base_root","base_firmware")},
+                           owner_import_paths=["/reviewed/fixture"],provider_sha256=hashlib.sha256(self.provider).hexdigest(),
+                           system_reviews={})
+        self.refresh()
+        self.calls=[]
+        self.legacy_check=lambda:True
+        self.restore_ok=True
+        self.fresh_ok=True
+        for module in (installed.coordinator,installed.selected):
+            clock=patch.object(module,"datetime",wraps=datetime)
+            clock.start().now.side_effect=lambda *args:f.now
+            self.addCleanup(clock.stop)
+        mount=patch.object(installed.coordinator.card,"_target_mount",
+                         side_effect=fixture.c.card._target_mount)
+        mount.start()
+        self.addCleanup(mount.stop)
+
+    def refresh(self):
+        review=self.bundle["review"]
+        review["owner_import_paths_sha256"]=installed.digest(self.bundle["owner_import_paths"])
+        review["owner_runtime_sha256"]=installed._runtime_pin(self.bundle)
+        self.pin=hashlib.sha256(installed.selected.supervisor.canonical_json(self.bundle)).hexdigest()
+
+    def builder(self,bundle):
+        self.calls.append("builder")
+        self.assertEqual(bundle,self.bundle)
+        f=self.f
+        return {"root_scope":f.root_scope,"media_scope":f.media_scope,"assembled_verifier":f.assembled,
+                "group_scope_factory":self.group_scope,"verifiers":f.f.kw["verifiers"],
+                "reconciliation_scope_factory":self.reconciliation_scope,
+                "captures":{"history":f.f.capture_history}}
+
+    @contextmanager
+    def group_scope(self,name,directory,attempt,held):
+        with self.f.group_scope(name,directory,attempt,held) as existing:
+            outer=self
+            class Scope:
+                def recheck(self):
+                    return existing.recheck()
+                def restoration_recheck(self,pins):
+                    return {**pins,**dict.fromkeys(installed.RESTORE_FLAGS,outer.restore_ok)}
+            yield Scope()
+
+    @contextmanager
+    def reconciliation_scope(self,pins,directory,deadline):
+        self.calls.append("reconciliation-scope")
+        self.assertGreater(deadline,time.monotonic())
+        outer=self
+        class Fresh:
+            def recheck(self):
+                return {**pins,**dict.fromkeys(installed.FRESH_FLAGS,outer.fresh_ok)}
+        yield Fresh()
+
+    def manager(self):
+        sf=system_fixture.SystemTests("test_system_plan_durable_resume")
+        sf.setUp()
+        self.addCleanup(sf.doCleanups)
+        for arg,value in (("_invoke",sf.invoke),("_file_digest",lambda _: "a"*64)):
+            mock=patch.object(installed.systemd,arg,side_effect=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        return sf
+
+    def configure_reports(self,sf):
+        # A reviewed system group in the real coordinator graph, rather
+        # than calling groupscope against an arbitrary fixture directory.
+        f=self.f.f; bundle=self.bundle; review=bundle["review"]; d=installed.digest
+        for rows in (f.inventory["groups"],f.graph["groups"],f.approval["groups"]):
+            for row in rows:
+                if row["id"]=="developer-continuation":
+                    row["id"]="reports-replay"
+        for row in bundle["plan"]["mappings"]:
+            if row["group"]=="developer-continuation":
+                row["group"]="reports-replay"
+        for key in ("inventory","dependencies"):
+            review[key+"_sha256"]=d(bundle[key])
+            f.selection[key+"_sha256"]=d(bundle[key])
+            bundle["plan"][key+"_sha256"]=d(bundle[key])
+        f.refresh_review()
+        for key in ("selection","approval"):
+            review[key+"_sha256"]=d(bundle[key])
+            bundle["plan"][key+"_sha256"]=d(bundle[key])
+        review["assembly_plan_sha256"]=d(bundle["plan"])
+        f.policy["quiescence"]["candidate_units"]=list(set(f.policy["quiescence"]["candidate_units"]) |
+                                                       (set(sf.review["plan"])-set(sf.review["drain_only"])))
+        f.policy_pins()
+        review["policy_sha256"]=f.kw["policy_sha256"]
+        f.kw["verifiers"]["reports-replay"]=f.kw["verifiers"].pop("developer-continuation")
+        bundle["system_reviews"]={"reports-replay":{"review":sf.review,"sha256":sf.pin,"drain_timeout":5}}
+        self.refresh()
+
+    def pending_attempt(self,sf):
+        self.configure_reports(sf)
+        # Work stops are real SystemAdapter operations against the simulated
+        # manager. A lost owner restoration witness deliberately leaves the
+        # journal pending for the fresh recovery command.
+        original=installed.systemd._invoke.side_effect
+        def invoke(args,timeout):
+            result=original(args,timeout)
+            if args[0]=="stop" and args[-1]==sf.service:
+                self.restore_ok=False
+                # Cause work admission to fail after the real stop.
+                self.f.now=datetime(2026,12,21,0,0,tzinfo=timezone.utc)
+            return result
+        installed.systemd._invoke.side_effect=invoke
+        with self.assertRaises(ValueError): self.dispatch()
+        installed.systemd._invoke.side_effect=original
+        journal=self.f.workspace/("attempt-"+self.bundle["review"]["request_id"])/"stage/reports-replay/quiescence.json"
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+        return journal
+
+    def recover(self):
+        return installed._reconcile(self.bundle,self.f.f.kw["policy_raw"],self.provider,self.pin,
+              "reports-replay",loader=self.loader,package_scope=self.f.package_scope)
+
+    def loader(self,raw):
+        self.calls.append("loader")
+        self.assertEqual(raw,self.provider)
+        return self.builder
+
+    def execute(self,**options):
+        self.calls.append("execute")
+        f=self.f
+        # Real coordinator and real captured/restored disposable payload plus
+        # fixture mounts, ownership, pressure and offline checks only.
+        seams={k:f.kw[k] for k in ("package_scope","owner_scope","observe","offline","assemble","writer","budget_factory")}
+        return installed.coordinator._execute(**options,**seams)
+
+    def dispatch(self):
+        return installed._dispatch(self.bundle,self.f.f.kw["policy_raw"],self.provider,self.pin,
+              self.bundle["review"]["mode"],now=self.f.now,slot_directory=self.slot,
+              loader=self.loader,execute=self.execute,legacy_check=self.legacy_check)
+
+    def scheduled(self):
+        self.f.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
+        self.bundle["review"].update(mode="scheduled",
+             request_id=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32])
+        self.refresh()
+
+    def test_live_legacy_blocks_before_claim_or_provider(self):
+        self.scheduled()
+        def blocked():
+            raise ValueError("legacy enabled")
+        self.legacy_check=blocked
+        with self.assertRaisesRegex(ValueError,"legacy enabled"):
+            self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(list(self.slot.iterdir()),[])
+
+    def test_malformed_projection_blocks_before_provider(self):
+        self.scheduled()
+        for row in self.bundle["review"]["budget"]["capacity_projection"]["resources"].values():
+            row["temporary_bytes"]=-1
+        self.refresh()
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(list(self.slot.iterdir()),[])
+
+    def test_manual_dispatch_real_coordinator(self):
+        outcome=self.dispatch()
+        self.assertEqual(outcome["status"],"candidate-offline-verified")
+        self.assertEqual(self.calls,["loader","builder","execute"])
+        self.assertFalse(outcome["production_last_good"])
+
+    def test_scheduled_claim_shared_and_duplicate_blocked(self):
+        self.scheduled()
+        self.assertEqual(self.dispatch()["status"],"candidate-offline-verified")
+        record=json.loads((self.slot/"scheduled-20261220T180000Z.json").read_text())
+        self.assertEqual(record["status"],"dispatch-intent")
+        self.assertFalse(record["backup_admitted"])
+        with self.assertRaises(FileExistsError):
+            self.dispatch()
+        self.assertEqual(self.calls,["loader","builder","execute"])
+        with self.assertRaises(ValueError):
+            installed.opportunity.record_deferral(self.slot,slot=record["opportunity_id"],
+                    policy_sha256=record["policy_sha256"],estimated_seconds=120,reason="local-reservation-unavailable")
+
+    def test_historical_deferral_blocks_installed_dispatch(self):
+        self.scheduled()
+        installed.opportunity.record_deferral(self.slot,slot="scheduled-20261220T180000Z",
+             policy_sha256=self.bundle["review"]["policy_sha256"],estimated_seconds=120,
+             reason="local-reservation-unavailable")
+        with self.assertRaises(FileExistsError): self.dispatch()
+        self.assertEqual(self.calls,[])
+
+    def test_partial_slot_blocks_before_owner_code(self):
+        self.scheduled()
+        (self.slot/"scheduled-20261220T180000Z.json").touch(mode=0o600)
+        with self.assertRaises(FileExistsError): self.dispatch()
+        self.assertEqual(self.calls,[])
+
+    def test_missed_slot_no_provider_or_claim(self):
+        self.scheduled()
+        self.f.now=datetime(2026,12,20,18,1,tzinfo=timezone.utc)
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(list(self.slot.iterdir()),[])
+
+    def test_provider_digest_change_no_effect(self):
+        self.provider+=b"# changed"
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(self.calls,[])
+
+    def test_missing_owner_callback_no_execution(self):
+        self.scheduled()
+        def loader(raw):
+            def builder(bundle):
+                authority=self.builder(bundle)
+                authority["captures"]={}
+                return authority
+            return builder
+        self.loader=loader
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertNotIn("execute",self.calls)
+        self.assertEqual(len(list(self.slot.iterdir())),1)
+
+    def test_installed_timer_plan_fixed_one_shot_no_activation(self):
+        self.scheduled()
+        result=installed._timer_plan(self.bundle,self.f.f.kw["policy_raw"],self.pin,
+                                datetime(2026,12,20,17,50,tzinfo=timezone.utc))
+        self.assertFalse(result["activation_authorized"])
+        self.assertFalse(result["admitted"])
+        service=result["units"]["gway-box-backup.service"]
+        self.assertIn("backup run-installed --mode scheduled --dispatch-sha256 "+self.pin,service)
+        self.assertIn("python3 -I -B",service)
+        self.assertIn("PrivateMounts=yes",service)
+        self.assertNotIn("PrivateDevices=yes",service)
+        timer=result["units"]["gway-box-backup.timer"]
+        self.assertIn("OnCalendar=2026-12-20 18:00:00 UTC",timer)
+        self.assertIn("Persistent=false",timer)
+
+    def test_actual_system_scope_is_composed_with_owner_and_journal(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        self.assertEqual(self.dispatch()["status"],"candidate-offline-verified")
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        journal=self.f.workspace/("attempt-"+self.bundle["review"]["request_id"])/"stage/reports-replay/quiescence.json"
+        self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
+
+    def test_work_window_expiry_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        original=installed.systemd._invoke.side_effect
+        def invoke(args,timeout):
+            result=original(args,timeout)
+            if args[0]=="stop" and args[-1]==sf.service:
+                self.f.now=datetime(2026,12,21,0,0,tzinfo=timezone.utc)
+            return result
+        installed.systemd._invoke.side_effect=invoke
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        journal=self.f.workspace/("attempt-"+self.bundle["review"]["request_id"])/"stage/reports-replay/quiescence.json"
+        self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
+        self.assertNotIn("write",self.f.events)
+        self.assertEqual(installed.coordinator.journal.Journal(self.f.w.state).status()["active_count"],1)
+
+    def test_pressure_loss_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        class Pressure(fixture.Budget):
+            def observe(self,*args,**kwargs):
+                value=super().observe(*args,**kwargs)
+                if ("stop",sf.service) in sf.effects:
+                    value["resource_pressure_clear"]=False
+                return value
+        self.f.kw["budget_factory"]=Pressure
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
+    def test_staging_capacity_loss_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        class Space(fixture.Budget):
+            def observe(self,*args,**kwargs):
+                if ("stop",sf.service) in sf.effects:
+                    raise ValueError("fixture staging capacity lost")
+                return super().observe(*args,**kwargs)
+        self.f.kw["budget_factory"]=Space
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
+    def test_media_disappearance_restores_without_backup_completion(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        normal=self.f.observation
+        def observe(deadline):
+            if ("stop",sf.service) in sf.effects:
+                return {"blockdevices":normal["blockdevices"][:-1]}
+            return normal
+        self.f.kw["observe"]=observe
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
+    def test_missing_restoration_callback_blocks_stop(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        self.group_scope=self.f.group_scope
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[])
+
+    def test_restore_authority_required_before_first_stop(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        self.restore_ok=False
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(sf.effects,[])
+        self.assertNotIn("write",self.f.events)
+
+    def test_fresh_reconciliation_after_interruption_and_expired_window(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service)])
+        result=self.recover()
+        self.assertEqual(result["status"],"services-reconciled")
+        self.assertFalse(result["backup_resumed"])
+        self.assertFalse(result["reservation_released"])
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
+        self.assertEqual(self.recover()["status"],"services-reconciled")
+        self.assertEqual(len(sf.effects),4)
+        self.assertNotIn("write",self.f.events)
+
+    def test_fresh_reconciliation_refuses_missing_ownership_or_changed_binding(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        self.fresh_ok=False
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.fresh_ok=True
+        self.pin="a"*64
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+
+    def test_fresh_reconciliation_rejects_changed_topology(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        sf.external["tmp.mount"]["LoadState"]="loaded"
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+
+    def test_fresh_reconciliation_rejects_changed_attempt(self):
+        sf=self.manager()
+        journal=self.pending_attempt(sf)
+        attempt=journal.parent.parent/"attempt.json"
+        value=json.loads(attempt.read_text())
+        value["request_id"]="e"*32
+        attempt.write_bytes(installed.selected.supervisor.canonical_json(value))
+        with self.assertRaises(ValueError): self.recover()
+        self.assertEqual(len(sf.effects),2)
+        self.assertEqual(json.loads(journal.read_text())["status"],"pending")
+
+    def test_reconcile_cli_without_installed_authority_is_deferred(self):
+        run=subprocess.run([sys.executable,"-B",str(ROOT/"scripts/gway-box.py"),"backup","reconcile-installed",
+                           "--group","reports-replay","--dispatch-sha256","a"*64],capture_output=True,text=True)
+        self.assertEqual(run.returncode,3)
+        self.assertFalse(json.loads(run.stdout)["admitted"])
+
+    def test_non_group_unit_rejected_before_provider(self):
+        self.bundle["system_reviews"]={"system-rebuild":{
+            "review":{"plan":{"sshd.service":[]}},"sha256":"b"*64,"drain_timeout":5}}
+        self.refresh()
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(self.calls,[])
+
+    def test_development_cli_stays_disconnected(self):
+        run=subprocess.run([sys.executable,"-B",str(ROOT/"scripts/gway-box.py"),"backup","run-installed",
+                           "--mode","manual","--dispatch-sha256","a"*64],capture_output=True,text=True)
+        self.assertEqual(run.returncode,3)
+        self.assertFalse(json.loads(run.stdout)["admitted"])
+
+
+class PrivateReadTests(unittest.TestCase):
+    def test_owned_private_file_only(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
+            path=Path(tmp)/"review.json"
+            path.write_text("{}")
+            path.chmod(0o600)
+            self.assertEqual(installed._read(path,uid=os.geteuid(),private=True),b"{}")
+            path.chmod(0o644)
+            with self.assertRaises(ValueError): installed._read(path,uid=os.geteuid(),private=True)
+            path.chmod(0o600)
+            other=path.with_name("symlink")
+            other.symlink_to(path)
+            with self.assertRaises(ValueError): installed._read(other,uid=os.geteuid(),private=True)
+
+
+if __name__=="__main__":
+    unittest.main()

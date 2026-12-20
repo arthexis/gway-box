@@ -417,3 +417,179 @@ reviewed installed root/owner adapters, private selection/policy and base,
 safe prepared target and independent prior generation; the currently populated
 backup card is deliberately not overwritten by this implementation. The
 existing inactive Ansible recipe stages the API without enabling any timer.
+
+## Explicit installed dispatch and one-shot service connection
+
+The installed runtime now includes `recovery-installed.py`. The existing
+development `backup run` command still only defers. The separate
+`backup run-installed` command requires the existing root user on gway-001,
+Python isolated mode, an exact independently authorized SHA-256 of the
+private dispatch file, and an explicit manual or scheduled mode. It has no
+arbitrary executable, provider module, selection path or policy argument.
+
+An operator must independently provision the following existing paths; the
+inactive Ansible recipe does **not** create or modify any of them:
+
+- `/etc/gway-box/recovery-policy.json` and
+  `/etc/gway-box/recovery-dispatch.json`: canonical root-owned regular files,
+  mode 0600, with exact private policy and dispatch bytes.
+- `/opt/gway-box/owners/recovery-provider.py`: existing, reviewed root-owned
+  trusted source code (not a user-specified plugin); its exact content digest
+  is bound by the independently approved dispatch. No default provider ships
+  with Box. The provider must authenticate all actual installed dependencies
+  and owner/runtime identities before providing held authority.
+- Existing private journal/staging directories and independently prepared
+  immutable boot/root trees, and the existing opportunity state directory
+  `/var/lib/gway-box-opportunities`. No permissions are repaired.
+
+The dispatch object contains exactly schema_version, review, inventory,
+dependencies, selection, approval, plan, enrollment, state, workspace,
+base_root, base_firmware, owner_import_paths, provider_sha256 and
+system_reviews. Review is the exact coordinator run review: its
+owner_runtime_sha256 is the canonical digest (sorted ASCII JSON plus newline)
+of provider_sha256, system_reviews and owner_import_paths. The dispatch SHA
+is over exact bytes, not reserialized JSON. Install/authorization of these
+private inputs is an independent owner operation. No credentials or private
+examples belong in public source.
+
+The fixed provider exports build_authorities(verified_dispatch), which must
+only construct validated authority callbacks and must not start work. It
+returns the exact root_scope, media_scope, assembled_verifier,
+group_scope_factory, verifiers, captures and reconciliation_scope_factory contracts. Captures are keyed by
+every non-native resource ID; Box constructs the actual SelectedOwnerAdapter
+binding from the authenticated selection. Every group has a held owner scope
+and an independently checked replay verifier. No JSON booleans or static
+status substitute for these live scopes. For a reviewed Reports or Kindle
+system group, Box composes the owner scope with the actual SystemAdapter and
+durable quiescence journal. A system review is a map from group ID to
+review, sha256 and bounded drain_timeout: the unit graph must match the exact
+reviewed owner and policy (the approved Kindle oneshot is drain-only). Other
+units and groups are rejected. Empty system_reviews means there is no
+approved system stop; the owner must still establish consistency.
+
+Manual and scheduled installed invocations reach the same coordinator and
+native primitives. Before a one-shot dispatch even imports its reviewed
+provider, it claims an immutable intent in the **same** opportunity file used
+by development deferrals (exclusive creation and directory/file sync).
+An existing deferral, claim or incomplete record stops the attempt; a policy
+change cannot reopen the same slot. An intent is not a successful backup.
+A missed start cannot catch up, and uncertain effects require independent
+reconciliation. The coordinator still checks the time window, holds package
+and selected-user owner admission, and independently validates all candidate
+and prior-generation guards.
+
+`backup installed-timer-plan --dispatch-sha256 SHA` reads/validates the
+installed review and renders a **future one-shot** unit plan without executing
+the provider, mounting a card, installing units or enabling anything. The
+unit calls `python3 -I -B ... backup run-installed --mode scheduled
+--dispatch-sha256 SHA`, uses private mount propagation and no catch-up. It
+intentionally differs from the device/home-denying development unit; the
+production media custodian must independently verify its isolated mount scope.
+The rendered unit needs separate review/approval and is not installed by the
+inactive runtime recipe. Live readiness is never inferred from a plan.
+
+Tests exercise the full disposable coordinator through the installed dispatch,
+the original slot conflict protocol, exact owner adapter binding, actual
+system-manager adapter plus original-state journal with mocked observations,
+and fixed future unit rendering. The installed root/media provider and
+owner-selected private resource contracts still need real independently
+reviewed evidence; a populated card or absence of an independent prior
+generation blocks media acceptance. No live node or card was accessed here.
+
+### Installed topology and admission corrections
+
+The Reports diagnostics import service is a mandatory drain-only oneshot
+whenever it is in the reviewed system group; the graph must contain its
+timer, with the exact timer-to-importer edge. Kindle likewise requires both
+its timer and path triggers. Stop the triggers before waiting for an active
+importer to finish naturally; never stop or restart the importer itself.
+The coupled Reports ingest and reader still require the exact reviewed
+effect group and installed unit hashes. Review schema 2 supports an explicit
+`absent_optional_wants: ["tmp.mount"]` exception only for that fixed optional
+dependency: it must still be absent, inactive, have no fragment/drop-ins or
+pending daemon reload, and have no strong or conflict edge. A loaded unit,
+changed topology or unreviewed absence fails closed. Schema 1 has no
+exception. Recheck the topology after each effect as well as before it.
+
+The installed resource budget requires an exact capacity projection for
+every selected resource: capture bytes/inodes, restore bytes/inodes,
+temporary peak bytes/inodes, plus reviewed metadata bytes/inodes. The
+coordinator checks the actual base manifests, conservatively counts both
+the restored staging and assembled copies, rounds allocation per entry,
+and verifies the measured initial capacity plus reserve before reservation
+or capture. This is a reviewed peak budget, not a filesystem quota or a
+guarantee about unbounded owner output.
+
+PSI remains the default. For a host with unavailable PSI an owner may
+explicitly review `pressure_mode: "activity"` and independent
+`activity_limits`: cpu_busy_pct, cpu_iowait_pct, disk_busy_pct, disk_queue,
+runnable_per_cpu, blocked_tasks, major_faults_per_second,
+swap_pages_per_second, direct_reclaim_pages_per_second. This is not PSI
+stall time or an equivalent conversion. The admission checks actual
+per-CPU, task, memory paging/reclaim and all visible block counters in
+short monotonic windows, root/staging block identity, available memory,
+topology and resets; unavailable or excessive activity defers. It never
+automatically falls back or mixes PSI thresholds. This does not replace
+owner power, customer-impact, or media evidence.
+
+The installed dispatch also independently checks the fixed legacy gway-001
+backup timer/service are inactive, retired and without an unexpected
+trigger before claim/provider import and at held root checks. An enabled
+or elapsed timer fails closed. Box does not disable, mask or stop those
+units itself. The new one-shot plan remains review-only until separately
+authorized and installed; neither this guard nor an inactive runtime
+constitutes operational acceptance.
+
+
+### P1.1 — Restoration independent of backup admission
+
+An installed system group must expose a separate live
+`scope.restoration_recheck(pins)` witness before Box records any stop intent.
+The exact pins include dispatch and review SHA-256, owner runtime, request,
+group, selected-stage attempt SHA-256 and system review SHA-256. The witness
+must attest installed identity and the held group restoration scope; it
+must not depend on backup pressure, capacity, device binding, schedule or
+work deadline. The coordinator separately checks the original package lock,
+Remote/AgentOps and operator deploy reservations and exact active maintenance
+row. The owner bridge keeps its original reservation through a bounded
+180-second compensation grace beyond the work deadline, not an extension
+of the backup window. All capture, assembly and media operations still use
+the original admission and deadline.
+
+The pause context uses a fresh, start-only SystemAdapter for reconciliation
+with the independent restoration proof and a bounded deadline. It validates
+the reviewed unit bytes/graph and the durable original-state and stop-intent
+journal, never stopping anything or restarting drained importers. A failed
+capture remains failed: no receipt is sealed and no candidate write, retry,
+promotion or reservation release is inferred from service restoration.
+Actual loss of owner identity, ambiguous unit state, changed topology or
+unwritable/corrupt journal remains a blocker; preserve evidence instead of
+guessing. OS I/O and an uncooperative owner callback are not hard real-time
+bounded by Python; manager subprocesses are explicitly time-limited.
+
+For an interrupted installed attempt an independently authorized operator
+may use the fixed root-only isolated operation:
+
+```
+/usr/bin/python3 -I -B /opt/gway-box/scripts/gway-box.py backup reconcile-installed \
+  --dispatch-sha256 SHA --group reports-replay
+```
+
+The only other accepted group is kindle-replay. Supply the exact **original**
+retained private dispatch and corresponding reviewed policy/provider; it is
+not a new backup authorization. The operation verifies the exact active
+maintenance row, durable dispatch binding, canonical stage-attempt receipt,
+private directory identities, exact review and journal before any service
+effect. It then holds the existing package exclusion and calls the fixed
+provider's `reconciliation_scope_factory(pins, directory, deadline)`.
+That fresh owner scope must independently attest original attempt
+termination, exact attribution of its stop intents, installed identity,
+the held group restoration scope and the original Remote/AgentOps and
+operator-deployment exclusion/reconciliation boundaries. It is
+**not** a forced release of an orphaned Remote gate. No default provider
+implements these site-specific authority checks. The command only reconciles
+the requested group from its existing journal; its receipt explicitly
+leaves backup admission, continuation, reservation release and last-good
+promotion false. The work window may be expired. No service or timer is
+created or enabled. Older attempts lacking the new durable dispatch binding
+are rejected and require independent owner reconciliation.

@@ -28,6 +28,8 @@ class Proof:
 class Budget:
     required_bytes=1
     def __init__(self, **kwargs): pass
+    def verify_projection(self,bindings,base,workspace):
+        return {"projection_verified":True}
     def observe(self,path,*,binding=None,initial=False):
         info=path.lstat()
         actual=(info.st_dev,info.st_ino)
@@ -74,7 +76,16 @@ class IntegrationTests(unittest.TestCase):
                "approval_sha256":d(f.approval),"assembly_plan_sha256":d(self.plan),
                "enrollment_sha256":self.plan["enrollment_sha256"],"prior_generation_sha256":"b"*64,
                "owner_runtime_sha256":"c"*64,"scheduled_date":"2026-12-20","mode":"manual",
-               "estimated_seconds":120,"capture_seconds":60,"selected_user":"fixture","budget":{},
+               "estimated_seconds":120,"capture_seconds":60,"selected_user":"fixture",
+               "budget":{"min_memory_bytes":1024,"cpu_some_avg10":30,"io_some_avg10":20,
+                         "io_full_avg10":10,"memory_full_avg10":5,
+                         "required_bytes":10000000,"reserve_bytes":100,
+                         "required_inodes":1000,"reserve_inodes":10,
+                         "capacity_projection":{"metadata_bytes":4096,"metadata_inodes":50,
+                              "resources":{b["id"]:{"capture_bytes":100000,"capture_inodes":50,
+                                    "restore_bytes":100000,"restore_inodes":50,
+                                    "temporary_bytes":100000,"temporary_inodes":50}
+                                    for b in f.selection["bindings"]}}},
                "target_reserve_bytes":1,"target_reserve_inodes":1,"owner_import_paths_sha256":d([])}
         self.now=datetime(2026,12,20,18,5,tzinfo=timezone.utc)
         for module in (c,c.selected):
@@ -211,6 +222,17 @@ class IntegrationTests(unittest.TestCase):
         self.root_flags["target_capacity_verified"]=False
         with self.assertRaises(ValueError): self.run_fixture()
         self.assertNotIn("owner-enter",self.events)
+        self.assertFalse(list(self.workspace.iterdir()))
+
+    def test_projection_failure_precedes_reservation_capture_and_media(self):
+        class NoProjection(Budget):
+            def verify_projection(self,*args):
+                return {"projection_verified":False}
+        self.kw["budget_factory"]=NoProjection
+        with self.assertRaises(ValueError): self.run_fixture()
+        self.assertNotIn("owner-enter",self.events)
+        self.assertEqual(self.w.effects,[])
+        self.assertEqual(c.journal.Journal(self.w.state).history(),[])
         self.assertFalse(list(self.workspace.iterdir()))
 
     def test_prior_cannot_be_target(self):

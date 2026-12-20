@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 spec = importlib.util.spec_from_file_location("quiescence", Path(__file__).with_name("recovery-quiescence.py"))
 quiescence = importlib.util.module_from_spec(spec)
@@ -31,6 +32,10 @@ PROPERTIES = (
 VARIABLE = frozenset({"ActiveState", "SubState"})
 OUT_STOP = ("RequiredBy", "BoundBy", "RequisiteOf", "ConsistsOf", "PropagatesStopTo")
 START_DEPS = ("Requires", "Wants", "Requisite", "BindsTo")
+STRONG_DEPS = ("Requires", "Requisite", "BindsTo")
+# The only missing optional unit observed/reviewed on the target. Never
+# generalize this exception to arbitrary dependencies or strong edges.
+REVIEWABLE_ABSENT_WANTS = frozenset({"tmp.mount"})
 LIMIT = 128 * 1024
 
 
@@ -62,6 +67,35 @@ def _parse(raw, expected):
     if set(result) != set(expected):
         raise ValueError("incomplete manager observation")
     return result
+
+
+LEGACY_TIMER = "gway-001-recovery-backup.timer"
+LEGACY_SERVICE = "gway-001-recovery-backup.service"
+LEGACY_PROPERTIES = ("Id","LoadState","ActiveState","SubState","UnitFileState",
+                     "NeedDaemonReload","TriggeredBy")
+
+
+def verify_legacy_inactive():
+    """Read-only exclusion check; never disable, stop or mask the old runner."""
+    for name in (LEGACY_TIMER, LEGACY_SERVICE):
+        values = _parse(_invoke(["show","--property="+",".join(LEGACY_PROPERTIES),
+                                 "--",name],15),LEGACY_PROPERTIES)
+        if (values["Id"]!=name or values["ActiveState"]!="inactive"
+                or values["SubState"]!="dead" or values["NeedDaemonReload"]!="no"):
+            raise ValueError("legacy backup state is not inactive and settled")
+        state=values["UnitFileState"]
+        allowed={"disabled","masked"}
+        if name==LEGACY_SERVICE:
+            allowed.add("static")
+        triggers=_units(values["TriggeredBy"])
+        if triggers-({LEGACY_TIMER} if name==LEGACY_SERVICE else set()):
+            raise ValueError("legacy backup has an unreviewed trigger")
+        if values["LoadState"]=="not-found" and state in ("","not-found"):
+            continue
+        if (values["LoadState"] not in ("loaded","masked") or state not in allowed
+                or (values["LoadState"]=="masked" and state!="masked")):
+            raise ValueError("legacy backup is not independently retired")
+    return True
 
 
 def _units(raw):
@@ -112,30 +146,51 @@ class SystemAdapter:
     independent owner-authenticated digest is required. No effect until the
     durable journal protocol invokes this adapter under its held owner proof.
     """
-    def __init__(self, review, approved_sha256, proof, *, timeout=15):
+    def __init__(self, review, approved_sha256, proof, *, timeout=15, restoration_only=False, deadline=None):
         if (not isinstance(approved_sha256, str) or not SHA.fullmatch(approved_sha256)
                 or digest(review) != approved_sha256 or type(timeout) is not int
                 or not 1 <= timeout <= 60):
             raise ValueError("exact authenticated system review required")
         review = json.loads(quiescence.supervisor.canonical_json(review))
-        if (set(review) != {"schema_version", "manager", "plan", "drain_only", "effect_groups", "unit_sha256"}
-                or type(review["schema_version"]) is not int or review["schema_version"] != 1
+        fields = {"schema_version", "manager", "plan", "drain_only", "effect_groups", "unit_sha256"}
+        version = review.get("schema_version") if type(review) is dict else None
+        if version == 2:
+            fields.add("absent_optional_wants")
+        if (type(review) is not dict or set(review) != fields
+                or type(version) is not int or version not in (1, 2)
                 or review["manager"] != "system" or type(review["unit_sha256"]) is not dict
                 or set(review["unit_sha256"]) != set(review["plan"])
                 or any(not isinstance(x, str) or not SHA.fullmatch(x)
                        for x in review["unit_sha256"].values())):
             raise ValueError("invalid system review")
+        absent = review.get("absent_optional_wants", [])
+        if (type(absent) is not list or any(type(x) is not str for x in absent)
+                or len(absent) != len(set(absent))
+                or not set(absent) <= REVIEWABLE_ABSENT_WANTS or set(absent) & set(review["plan"])):
+            raise ValueError("invalid reviewed absent optional Wants")
+        self.absent_wants = frozenset(absent)
         self.review, self.pin = review, approved_sha256
+        if type(restoration_only) is not bool or (restoration_only and deadline is None):
+            raise ValueError("bounded restoration adapter required")
         self.proof, self.timeout = proof, timeout
+        self.restoration_only, self.deadline = restoration_only, deadline
         self.order, _, self.batches = quiescence.reviewed_batches(
             review["plan"], review["unit_sha256"], review["drain_only"], review["effect_groups"], self.pin)
         self.anchors = {anchor: set(members) for anchor, members in self.batches}
         self._verified = False
 
+    def _timeout(self):
+        if self.deadline is None:
+            return self.timeout
+        left = self.deadline-time.monotonic()
+        if not 0 < left:
+            raise ValueError("system restoration deadline exceeded")
+        return min(self.timeout,left)
+
     def _show(self, unit, properties):
         if not isinstance(unit, str) or not UNIT.fullmatch(unit):
             raise ValueError("invalid exact unit name")
-        return _parse(_invoke(["show", "--property=" + ",".join(properties), "--", unit], self.timeout), properties)
+        return _parse(_invoke(["show", "--property=" + ",".join(properties), "--", unit], self._timeout()), properties)
 
     def _unit(self, name):
         values = self._show(name, PROPERTIES)
@@ -185,18 +240,37 @@ class SystemAdapter:
                 for other in _units(state[key]):
                     if other not in self.review["plan"]:
                         raise ValueError("unreviewed stop relation")
+        # Exact known trigger relation, not just membership/order in the json.
+        # Owner review must match every installed trigger source.
+        for target, triggers in quiescence.SYSTEM_DRAIN_TRIGGERS.items():
+            if target in names:
+                if (_units(values[target]["TriggeredBy"]) != triggers
+                        or any(_units(values[trigger]["Triggers"]) != {target} for trigger in triggers)):
+                    raise ValueError("installed drain-only trigger topology changed")
         # Check directly referenced external dependencies without requesting
         # or changing their state. Avoid stopping a dependency through
         # StopWhenUnneeded or starting a new outside unit on restoration.
-        dependencies, conflicts = set(), set()
+        strong, wants, conflicts = set(), set(), set()
         for state in values.values():
-            for key in START_DEPS:
-                dependencies |= _units(state[key]) - names
+            for key in STRONG_DEPS:
+                strong |= _units(state[key]) - names
+            wants |= _units(state["Wants"]) - names
             for key in ("Conflicts", "ConflictedBy"):
                 conflicts |= _units(state[key]) - names
-        if dependencies & conflicts:
-            raise ValueError("contradictory system dependency")
+        dependencies = strong | wants
+        if dependencies & conflicts or not self.absent_wants <= wants - strong - conflicts:
+            raise ValueError("contradictory system dependency or absent Wants review")
         for name in sorted(dependencies | conflicts):
+            if name in self.absent_wants:
+                # A version-2 exact owner pin may attest this one missing
+                # optional Wants. Require *continued absence*, not merely an
+                # inactive loaded unit that start could activate.
+                expected = {"Id": name, "LoadState":"not-found", "ActiveState":"inactive",
+                            "StopWhenUnneeded":"no", "FragmentPath":"", "DropInPaths":"",
+                            "NeedDaemonReload":"no"}
+                if self._show(name, tuple(expected)) != expected:
+                    raise ValueError("reviewed absent optional Wants changed")
+                continue
             ext = self._show(name, ("Id", "LoadState", "ActiveState", "StopWhenUnneeded"))
             if (ext["Id"] != name or ext["LoadState"] != "loaded" or ext["StopWhenUnneeded"] != "no"
                     or ext["ActiveState"] != ("active" if name in dependencies else "inactive")):
@@ -227,6 +301,8 @@ class SystemAdapter:
         return self._unit(name)["ActiveState"]
 
     def _effect(self, verb, anchor):
+        if (self.restoration_only and verb!="start"):
+            raise ValueError("restoration adapter cannot stop units")
         if not self._verified or anchor not in self.anchors or anchor in self.review["drain_only"]:
             raise ValueError("unreviewed or drain-only system effect")
         values = self._check()
@@ -249,8 +325,10 @@ class SystemAdapter:
                 if any(values[other]["ActiveState"] != "inactive" for other in conflicts & set(values)):
                     raise ValueError("start would stop another reviewed unit")
         quiescence.supervisor.recheck(self.proof)
-        _invoke([verb, "--job-mode=fail", "--", anchor], self.timeout)
-        quiescence.supervisor.recheck(self.proof)
+        _invoke([verb, "--job-mode=fail", "--", anchor], self._timeout())
+        # Never attest a completed effect after an external topology change.
+        # An uncertain effect retains the durable original-state journal.
+        self._check()
 
     def stop(self, anchor):
         self._effect("stop", anchor)

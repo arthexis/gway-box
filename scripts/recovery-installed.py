@@ -1,0 +1,445 @@
+"""Explicit installed-owner dispatch of a reviewed GWay Box transaction.
+
+No defaults, private-policy creation, device preparation, or unit activation.
+Only existing root-owned, independently pinned local owner code can supply
+live authority; configuration data never chooses a callable or executable.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+import time
+from types import ModuleType, MappingProxyType
+
+POLICY=Path("/etc/gway-box/recovery-policy.json")
+DISPATCH=Path("/etc/gway-box/recovery-dispatch.json")
+PROVIDER=Path("/opt/gway-box/owners/recovery-provider.py")
+OPPORTUNITIES=Path("/var/lib/gway-box-opportunities")
+LIMIT=1024*1024
+
+
+def load(name):
+    spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+coordinator=load("recovery-coordinator")
+timer=coordinator.timer
+selected=coordinator.selected
+systemd=load("recovery-systemd")
+opportunity=load("recovery-opportunity")
+digest=coordinator.digest
+
+# A source-owned group may only suspend its own documented candidates.
+SYSTEM_GROUPS={
+    "reports-replay":{"ocpp-reports-ingest.service","ocpp-reports-csms-reader.service",
+                      "ocpp-reports-diagnostics-import.timer","ocpp-reports-diagnostics-import.service"},
+    "kindle-replay":{"kindle-ftp-import.timer","kindle-ftp-import.path",
+                     "kindle-postbox.service","kindle-ftp-import.service"},
+}
+BUNDLE_FIELDS={"schema_version","review","inventory","dependencies","selection","approval",
+               "plan","enrollment","state","workspace","base_root","base_firmware",
+               "owner_import_paths","provider_sha256","system_reviews"}
+AUTH_FIELDS={"root_scope","media_scope","assembled_verifier","group_scope_factory",
+             "verifiers","captures","reconciliation_scope_factory"}
+
+
+class Deferred(ValueError):
+    pass
+
+
+def _read(path,*,uid,private):
+    """Read exact regular file through a held descriptor; no symlink parents."""
+    path=Path(path)
+    if not path.is_absolute() or path.resolve(strict=True)!=path:
+        raise Deferred("installed review path is not canonical")
+    for directory in path.parents:
+        info=directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0,uid)
+                or info.st_mode&0o022):
+            raise Deferred("installed review parent is not trusted")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    try:
+        info=os.fstat(fd)
+        mode=stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_nlink!=1
+                or (mode!=0o600 if private else bool(mode&0o022))
+                or not 0<info.st_size<=LIMIT):
+            raise Deferred("installed review file is not trusted")
+        with os.fdopen(os.dup(fd),"rb") as stream:
+            raw=stream.read(LIMIT+1)
+        stamp=coordinator.card._stamp
+        if (len(raw)!=info.st_size or len(raw)>LIMIT
+                or stamp(os.fstat(fd))!=stamp(info) or stamp(path.lstat())!=stamp(info)):
+            raise Deferred("installed review changed")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def _parse(raw):
+    return json.loads(raw,object_pairs_hook=selected.inv.unique_pairs,
+                      parse_constant=lambda _:(_ for _ in ()).throw(ValueError("invalid constant")))
+
+
+def _runtime_pin(bundle):
+    return digest({"provider_sha256":bundle["provider_sha256"],
+                   "system_reviews":bundle["system_reviews"],
+                   "owner_import_paths":bundle["owner_import_paths"]})
+
+
+def _validate(bundle,policy_raw,provider_raw,mode):
+    if (type(bundle) is not dict or set(bundle)!=BUNDLE_FIELDS
+            or type(bundle["schema_version"]) is not int or bundle["schema_version"]!=1
+            or mode not in ("manual","scheduled")):
+        raise Deferred("exact private dispatch required")
+    review=bundle["review"]
+    selected.inv.fields(review,("schema_version","box_id","request_id","policy_sha256","inventory_sha256",
+        "dependencies_sha256","selection_sha256","approval_sha256","assembly_plan_sha256",
+        "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256","scheduled_date","mode",
+        "estimated_seconds","capture_seconds","selected_user","owner_import_paths_sha256",
+        "budget","target_reserve_bytes","target_reserve_inodes"))
+    if (type(review) is not dict or review.get("mode")!=mode or review.get("box_id")!="gway-001"
+            or review.get("policy_sha256")!=hashlib.sha256(policy_raw).hexdigest()
+            or review.get("owner_runtime_sha256")!=_runtime_pin(bundle)
+            or bundle["provider_sha256"]!=hashlib.sha256(provider_raw).hexdigest()):
+        raise Deferred("installed dispatch provenance differs")
+    paths=bundle["owner_import_paths"]
+    if (type(paths) is not list or not paths or len(paths)>16
+            or any(type(p) is not str or not Path(p).is_absolute() for p in paths)
+            or len(paths)!=len(set(paths)) or digest(paths)!=review.get("owner_import_paths_sha256")):
+        raise Deferred("exact owner import paths unavailable")
+    for key in ("state","workspace","base_root","base_firmware"):
+        value=bundle[key]
+        if type(value) is not str or not Path(value).is_absolute():
+            raise Deferred("exact private recovery paths required")
+    inventory,dependencies,selection,approval=(bundle[k] for k in ("inventory","dependencies","selection","approval"))
+    bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    # Pure review validation before any provider import, slot claim or unit
+    # effect. Actual base hashes/space are verified again by the coordinator.
+    budget=coordinator.system.ResourceBudget(**review["budget"])
+    budget.validate_projection(bindings)
+    if (review.get("inventory_sha256")!=digest(inventory) or review.get("dependencies_sha256")!=digest(dependencies)
+            or review.get("selection_sha256")!=digest(selection) or review.get("assembly_plan_sha256")!=digest(bundle["plan"])
+            or review.get("enrollment_sha256")!=coordinator.card.media.digest(coordinator.card.media.normalize_enrollment(bundle["enrollment"]))):
+        raise Deferred("private review content differs")
+    policy=selected.schedule.policy_module.parse(policy_raw)
+    selected.schedule.policy_module.validate(policy)
+    if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!="gway-001":
+        raise Deferred("private recovery policy not enabled")
+    selected._policy_paths(policy,bindings)
+    groups={g["id"] for g in inventory["groups"]}
+    reviews=bundle["system_reviews"]
+    if type(reviews) is not dict or set(reviews)-set(SYSTEM_GROUPS) or set(reviews)-groups:
+        raise Deferred("unreviewed system group")
+    # Omission must be explicit: even if no pause is needed, the reviewed
+    # authority provider supplies a held group scope and replay verifier.
+    for name,row in reviews.items():
+        if (type(row) is not dict or set(row)!={"review","sha256","drain_timeout"}
+                or type(row["drain_timeout"]) is not int or not 1<=row["drain_timeout"]<=60
+                or not set(row["review"]["plan"])<=SYSTEM_GROUPS[name]
+                or set(row["review"]["plan"])-set(policy["quiescence"]["candidate_units"])-set(row["review"]["drain_only"])):
+            raise Deferred("system group exceeds source-owned scope")
+        # Pure structural validation; no manager observation/effect.
+        systemd.SystemAdapter(row["review"],row["sha256"],None)
+    return bindings
+
+
+def _gate(bundle,policy_raw,mode,now):
+    review=bundle["review"]
+    local,opening,closing,_,_=selected.schedule.window(selected.schedule.policy_module.parse(policy_raw),now)
+    estimate=review["estimated_seconds"]
+    if (type(estimate) is not int or not 0<estimate<=86400
+            or local.date().isoformat()!=review["scheduled_date"]
+            or not opening.astimezone(timezone.utc)<=now<closing.astimezone(timezone.utc)
+            or (closing.astimezone(timezone.utc)-now).total_seconds()<estimate):
+        raise Deferred("outside exact authorized dispatch window")
+    if mode=="scheduled":
+        gate=timer.launch_guard(policy_raw,now,estimated_seconds=estimate,
+              policy_sha256=review["policy_sha256"],scheduled_date=review["scheduled_date"])
+        if (not gate["eligible"] or review["request_id"]!=
+                hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]):
+            raise Deferred("scheduled opportunity unavailable")
+        return gate
+    if not selected.REQUEST.fullmatch(review["request_id"]):
+        raise Deferred("manual request identity invalid")
+    return None
+
+
+def _provider(raw):
+    # Compile the exact authenticated bytes, never a stale .pyc or a
+    # configuration-specified import/path. This is trusted local root code.
+    module=ModuleType("gway_box_reviewed_owner_provider")
+    module.__file__=str(PROVIDER)
+    exec(compile(raw,str(PROVIDER),"exec",dont_inherit=True),module.__dict__)
+    builder=getattr(module,"build_authorities",None)
+    if not callable(builder):
+        raise Deferred("installed owner provider unavailable")
+    return builder
+
+
+class Combined:
+    def __init__(self,*proofs):
+        self.proofs=proofs
+
+    def recheck(self):
+        for proof in self.proofs:
+            selected.supervisor.recheck(proof)
+        return True
+
+
+RESTORE_FLAGS=("installed_identity_verified","group_restoration_scope_held")
+FRESH_FLAGS=(*RESTORE_FLAGS,"stop_intent_attributed","original_attempt_terminated","remote_agentops_scope_held","operator_deploy_lock_held")
+
+
+def _restore_pins(bundle, dispatch_sha256, name, attempt):
+    review=bundle["review"]
+    return {**coordinator.restoration_binding(review,dispatch_sha256),
+            "group":name,"attempt_sha256":attempt,
+            "system_review_sha256":bundle["system_reviews"][name]["sha256"]}
+
+
+class RestoreProof:
+    """A compensation-only witness: never invokes backup admission."""
+    def __init__(self,pins,check_owner,check_group,deadline,flags=RESTORE_FLAGS):
+        self.pins=MappingProxyType(dict(pins))
+        self.check_owner,self.check_group,self.deadline,self.flags=check_owner,check_group,deadline,flags
+
+    def recheck(self):
+        selected.supervisor.remaining(self.deadline)
+        if self.check_owner() is not True:
+            raise Deferred("restoration owner exclusion unavailable")
+        value=self.check_group()
+        if (type(value) is not dict or any(value.get(k)!=v for k,v in self.pins.items())
+                or any(value.get(k) is not True for k in self.flags)):
+            raise Deferred("exact group restoration authority unavailable")
+        selected.supervisor.remaining(self.deadline)
+        return True
+
+
+def _restore_adapter(row,proof,deadline):
+    return systemd.SystemAdapter(row["review"],row["sha256"],proof,
+                                 restoration_only=True,deadline=deadline)
+
+
+def _make_authority(bundle,bindings,builder):
+    # Provider must construct callbacks only, including the separately
+    # reviewed fresh restoration boundary. No fallback to workload admission.
+    authority=builder(selected._freeze(bundle))
+    if type(authority) is not dict or set(authority)!=AUTH_FIELDS:
+        raise Deferred("complete installed owner provider missing")
+    groups={g["id"] for g in bundle["inventory"]["groups"]}
+    captures,verifiers=authority["captures"],authority["verifiers"]
+    required={name for name,binding in bindings.items() if not selected._native(binding)}
+    if (type(captures) is not dict or set(captures)!=required
+            or type(verifiers) is not dict or set(verifiers)!=groups
+            or not all(callable(f) for f in (*captures.values(),*verifiers.values(),
+                     *(authority[k] for k in AUTH_FIELDS-{"captures","verifiers"})))):
+        raise Deferred("complete installed resource contracts missing")
+    return authority
+
+
+def _authorities(bundle,bindings,builder,legacy_check,dispatch_sha256):
+    authority=_make_authority(bundle,bindings,builder)
+    captures,verifiers=authority["captures"],authority["verifiers"]
+    adapters={name:selected.SelectedOwnerAdapter(bindings[name]["owner"],bindings[name]["method"],
+                      digest(bindings[name]),fn) for name,fn in captures.items()}
+
+    @contextmanager
+    def rootscope(pins):
+        with authority["root_scope"](pins) as root:
+            class Held:
+                def recheck(self):
+                    if legacy_check() is not True:
+                        raise Deferred("legacy backup exclusion unavailable")
+                    return root.recheck()
+            yield Held()
+
+    @contextmanager
+    def groupscope(name,directory,attempt,held):
+        # The existing group-specific live owner scope remains mandatory.
+        selected.supervisor.recheck(held)
+        with authority["group_scope_factory"](name,directory,attempt,held) as scope:
+            combined=Combined(held,scope)
+            combined.recheck()
+            row=bundle["system_reviews"].get(name)
+            if row is None:
+                yield combined
+                combined.recheck()
+            else:
+                review=row["review"]
+                adapter=systemd.SystemAdapter(review,row["sha256"],combined)
+                pins=_restore_pins(bundle,dispatch_sha256,name,attempt)
+                owner=getattr(held,"restoration_recheck",None)
+                group=getattr(scope,"restoration_recheck",None)
+                if not callable(owner) or not callable(group):
+                    raise Deferred("independent held restoration boundary required")
+                def proof_until(deadline):
+                    return RestoreProof(pins,owner,lambda:group(MappingProxyType(pins)),deadline)
+                # Establish the independent witness BEFORE the first stop.
+                proof_until(time.monotonic()+coordinator.RESTORATION_SECONDS).recheck()
+
+                @contextmanager
+                def restoration():
+                    deadline=time.monotonic()+coordinator.RESTORATION_SECONDS
+                    proof=proof_until(deadline)
+                    proof.recheck()
+                    yield _restore_adapter(row,proof,deadline),proof
+
+                with systemd.quiescence.pause(directory,attempt=attempt,plan=review["plan"],
+                         allowed=review["unit_sha256"],adapter=adapter,proof=combined,
+                         drain_only=review["drain_only"],effect_groups=review["effect_groups"],
+                         drain_timeout=row["drain_timeout"],restoration=restoration) as quiet:
+                    yield Combined(combined,quiet)
+    return {"root_scope":rootscope, **{k:authority[k] for k in ("media_scope","assembled_verifier")},
+            "group_scope_factory":groupscope,"verifiers":verifiers,"owner_adapters":adapters}
+
+
+def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_directory,
+              loader,execute,legacy_check):
+    bindings=_validate(bundle,policy_raw,provider_raw,mode)
+    gate=_gate(bundle,policy_raw,mode,now)
+    if legacy_check() is not True:
+        raise Deferred("legacy backup exclusion unavailable")
+    review=bundle["review"]
+    if gate is not None:
+        opportunity.claim_dispatch(slot_directory,slot=gate["opportunity_id"],
+             policy_sha256=review["policy_sha256"],estimated_seconds=review["estimated_seconds"],
+             dispatch_sha256=dispatch_sha256,request_id=review["request_id"])
+    authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check,dispatch_sha256)
+    options={k:bundle[k] for k in ("inventory","dependencies","selection","approval","plan",
+                    "enrollment","state","workspace","base_root","base_firmware","owner_import_paths")}
+    return execute(**options,**authority,review=review,review_sha256=digest(review),policy_raw=policy_raw,
+                   dispatch_sha256=dispatch_sha256)
+
+
+def _installed_inputs(pin,mode):
+    if (os.getresuid()!=(0,0,0) or not sys.flags.isolated
+            or socket.gethostname().split(".",1)[0]!="gway-001"):
+        raise Deferred("existing isolated root authority on gway-001 required")
+    selected._sha(pin)
+    raw=_read(DISPATCH,uid=0,private=True)
+    if hashlib.sha256(raw).hexdigest()!=pin:
+        raise Deferred("explicit owner-approved dispatch pin differs")
+    bundle=_parse(raw)
+    policy_raw=_read(POLICY,uid=0,private=True)
+    provider_raw=_read(PROVIDER,uid=0,private=False)
+    _validate(bundle,policy_raw,provider_raw,bundle["review"]["mode"] if mode is None else mode)
+    return bundle,policy_raw,provider_raw
+
+
+def run(pin,mode):
+    bundle,policy_raw,provider_raw=_installed_inputs(pin,mode)
+    return _dispatch(bundle,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
+                     slot_directory=OPPORTUNITIES,loader=_provider,execute=coordinator.execute_recovery,
+                     legacy_check=systemd.verify_legacy_inactive)
+
+
+def _reconcile(bundle,policy_raw,provider_raw,dispatch_sha256,name,*,loader,package_scope):
+    """Recover just one already-attributed system group; no backup continuation."""
+    review=bundle["review"]
+    bindings=_validate(bundle,policy_raw,provider_raw,review["mode"])
+    selected._sha(dispatch_sha256)
+    request=review["request_id"]
+    if not selected.REQUEST.fullmatch(request) or name not in bundle["system_reviews"]:
+        raise Deferred("exact interrupted recovery group required")
+    sv=selected.supervisor
+    state=sv.private_directory(bundle["state"])
+    workspace=sv.private_directory(bundle["workspace"])
+    if sv.overlaps(state,workspace):
+        raise Deferred("restoration paths overlap")
+    attempt_dir=sv.private_directory(workspace/("attempt-"+request))
+    stage=sv.private_directory(attempt_dir/"stage")
+    directory=sv.private_directory(stage/name)
+    row=bundle["system_reviews"][name]
+    expected=coordinator.restoration_binding(review,dispatch_sha256)
+    stage_expected=selected.stage_attempt(bundle["inventory"],bundle["dependencies"],
+                  {k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")})
+    attempt=sv.digest(sv.canonical_json(stage_expected))
+    ledger=coordinator.journal.Journal(state)
+    paths=(state,workspace,attempt_dir,stage,directory)
+    identities={p:(p.lstat().st_dev,p.lstat().st_ino) for p in paths}
+
+    def binding_check():
+        for path,identity in identities.items():
+            info=sv.private_directory(path).lstat()
+            if (info.st_dev,info.st_ino)!=identity:
+                raise Deferred("interrupted restoration directory binding changed")
+        ledger.require_active_maintenance(request)
+        for parent,filename,value in ((attempt_dir,"restoration-binding.json",expected),
+                                      (stage,"attempt.json",stage_expected)):
+            if sv.private_directory(parent)!=parent or _read(parent/filename,uid=os.geteuid(),private=True)!=sv.canonical_json(value):
+                raise Deferred("interrupted restoration binding differs")
+        if sv.private_directory(directory)!=directory:
+            raise Deferred("interrupted group path changed")
+        return True
+
+    binding_check()
+    # Verify exact journal before provider construction and again inside
+    # reconciliation under the fresh held owner boundary.
+    r=row["review"]
+    q=systemd.quiescence
+    order,plan_digest,batches=q.reviewed_batches(r["plan"],r["unit_sha256"],r["drain_only"],
+                                                 r["effect_groups"],row["sha256"])
+    q.read_record(q.journal_path(directory,attempt),attempt,order,plan_digest,r["drain_only"],batches)
+    authority=_make_authority(bundle,bindings,loader(provider_raw))
+    deadline=time.monotonic()+coordinator.RESTORATION_SECONDS
+    pins=_restore_pins(bundle,dispatch_sha256,name,attempt)
+    with package_scope() as packages:
+        with authority["reconciliation_scope_factory"](MappingProxyType(pins),directory,deadline) as scope:
+            def owner():
+                coordinator._proof(packages,{},("root_package_lock_held",))
+                return binding_check()
+            proof=RestoreProof(pins,owner,scope.recheck,deadline,FRESH_FLAGS)
+            proof.recheck()
+            adapter=_restore_adapter(row,proof,deadline)
+            record=q.reconcile(directory,attempt=attempt,plan=r["plan"],allowed=r["unit_sha256"],
+                      adapter=adapter,proof=proof,drain_only=r["drain_only"],effect_groups=r["effect_groups"])
+            proof.recheck()
+    return {"status":"services-reconciled","request_id":request,"group":name,
+            "journal_sha256":digest(record),"backup_resumed":False,"admitted":False,
+            "reservation_released":False,"production_last_good":False}
+
+
+def reconcile(pin,name):
+    bundle,policy_raw,provider_raw=_installed_inputs(pin,None)
+    return _reconcile(bundle,policy_raw,provider_raw,pin,name,
+                      loader=_provider,package_scope=coordinator.system.hold_debian_packages)
+
+
+def _timer_plan(bundle,policy_raw,pin,now):
+    review=bundle["review"]
+    result=timer.plan(policy_raw,now,estimated_seconds=review["estimated_seconds"],
+                      scheduled_date=review["scheduled_date"])
+    # This is only a reviewable unit plan, not the old development unit.
+    # Mount isolation is necessary for the media owner. PrivateDevices and
+    # ProtectHome would prevent the reviewed root/non-root capture. No
+    # capabilities, credentials or permissions are granted by this plan.
+    result["units"][timer.UNIT+".service"]=f"""[Unit]
+Description=GWay Box explicitly reviewed recovery transaction
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B {timer.CLI} backup run-installed --mode scheduled --dispatch-sha256 {pin}
+WorkingDirectory=/
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateMounts=yes
+"""
+    result.update(mode="installed-one-shot",dispatch_sha256=pin,live_runner_available=False,
+                  activation_authorized=False,admitted=False)
+    return result
+
+
+def plan(pin):
+    bundle,policy_raw,_=_installed_inputs(pin,"scheduled")
+    return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
