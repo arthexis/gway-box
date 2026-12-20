@@ -127,6 +127,20 @@ the same plan and attempt digest plus a fresh held owner proof. A process-exit
 fixture verifies that the journal is retained; no production service or startup
 hook is installed. A reconciled journal is never an authorization token.
 
+An explicitly reviewed synthetic service can instead be designated
+drain-only (e.g. a trigger-activated oneshot). The graph and drain role
+are bound to the journal digest. Dependent timer/path triggers stop first;
+the transient producer is observed until inactive under a bounded
+cooperative deadline and held proof, never stopped or restarted by Box.
+The original persistent trigger/daemon state is restored on success,
+timeout, failure or explicit interrupted-attempt reconciliation. A
+transient service's earlier active state is not a persistent desired
+state: initiating a new oneshot to recreate it could duplicate work.
+An active producer or lost owner proof during the capture invalidates the
+quiet witness and prevents sealing, even if reconciliation succeeds.
+Unknown unit state still defers; the fixture does not establish systemd
+oneshot state classification, live dependency closure or uploader admission.
+
 The private PostgreSQL adapter now also captures globals via native
 `pg_dumpall --globals-only --no-role-passwords`. A separate disposable cluster
 integration restores roles and memberships before the native database archive
@@ -158,6 +172,16 @@ edition with a valid manifest defers the Kindle group and prevents the final
 generation seal. No owner production source boundary, systemd/FTP producer
 quiescence, physical USB delivery, protected config/Tome selection or install
 authorization is established by this fixture.
+
+The fixture also checks the actual pinned Kindle unit files (oneshot importer,
+postbox daemon, timer and path activation targets) and maps those roles into
+a synthetic manager. The importer naturally drains after its trigger
+dependencies are inactive; the daemon and timer resume their original
+states while an originally inactive path unit remains inactive. Both
+successful replay and conflicting-edition deferral reconcile the journal
+without starting or terminating the transient importer. Actual producer/
+FTP-upload completion, installed drop-ins, manager permissions, real
+restart and reboot recovery remain independent owner acceptance gates.
 
 ### Remaining production P2 acceptance
 
