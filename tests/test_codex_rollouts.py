@@ -432,7 +432,15 @@ class RolloutTests(unittest.TestCase):
         (workspace/"work.txt").write_text("staged")
         git(workspace,"add","work.txt")
         (workspace/"work.txt").write_text("unfinished")
+        os.link(workspace/"work.txt",workspace/"work-alias.txt")
+        (workspace/"work-link").symlink_to("work.txt")
+        os.setxattr(workspace/"work.txt","user.box.fixture",b"workspace-metadata")
         expected = git(workspace,"status","--porcelain=v1")
+        def restored_metadata(folder):
+            self.assertEqual((folder/"work.txt").stat().st_ino,(folder/"work-alias.txt").stat().st_ino)
+            self.assertEqual((folder/"work.txt").stat().st_nlink,2)
+            self.assertEqual(os.readlink(folder/"work-link"),"work.txt")
+            self.assertEqual(os.getxattr(folder/"work-alias.txt","user.box.fixture"),b"workspace-metadata")
         captured = self.root/"captured"
         result = load("capture-stable-resource").capture(workspace,captured,kind="worktree")
         target = self.root/"restored-workspace"
@@ -491,6 +499,8 @@ class RolloutTests(unittest.TestCase):
                                                decoded["capture_sha256"],**decoded["bindings"])
         self.assertEqual(git(target,"status","--porcelain=v1"),expected)
         self.assertEqual((target/"work.txt").read_text(),"unfinished")
+        restored_metadata(target)
+        self.assertTrue(bound["worktree"]["resource_metadata_verified"])
         self.assertTrue(bound["dispatch"]["projection_checkpoint_verified"])
         self.assertFalse(bound["resume_authorized"])
         self.assertFalse(bound["lease_reconciled"])
@@ -545,6 +555,7 @@ class RolloutTests(unittest.TestCase):
                                          decoded_again["capture_sha256"],**decoded_again["bindings"])
             self.assertEqual(second_result,bound)
             self.assertEqual(git(second_target,"status","--porcelain=v1"),expected)
+            restored_metadata(second_target)
             independent.attach_fixture_evidence(generation,digest,arch,node,(export/"receipt.json").read_bytes(),(export/"receipt.sha256").read_text().strip())
             self.assertEqual(independent.fixture_evidence(generation,digest,arch,node),reopened)
             print("Independent exported Codex-Git generation restore and receipt verified")

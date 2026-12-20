@@ -49,3 +49,46 @@ Still open: live scheduler/runner, verified ordinary mutable-file and metadata c
 The standalone worktree mode includes the ordinary .git directory, index, tracked, dirty, staged, untracked and ignored contents of the selected tree; it refuses linked worktrees, alternates, shallow repositories, nested Git metadata and Git lock files. External Git configuration/filters, submodule/LFS dependencies and full repository portability still require owner-specific inventory/restore acceptance. A disposable real Git test reconstructs a fixture and compares status, staged/unstaged diff and untracked bytes. No arbitrary Git hooks or commands run against the captured source. Generic tree capture must not replace native live DB snapshot adapters or coupled consistency contracts.
 
 One to five attempts within a single cooperative elapsed-time budget (default three attempts / 120 seconds, max 600 seconds), bounded entries, logical bytes, depth and xattrs. Detected source changes discard only the private attempt and retry; exhausted attempts leave an unsealed new directory and return deferred. Unsafe or unsupported resources and timeout reject. Bounds are checked between operations; blocking kernel I/O is not a hard real-time deadline. No existing destination can be reused, no index/last-good pointer is updated, and no operational CLI, service, scheduler or restore runner is enabled. The receipt is a scoped staged result with restore_verified=false, backup_admitted=false and production_last_good=false. P5 remains separate.
+
+## Same-owner staged tree restoration (P2)
+
+The existing `scripts/restore-worktree.py` module exposes
+`restore_tree(capture_root, new_destination, trusted_receipt_sha256,
+expected_source=...)` for ordinary stable-tree captures. The existing
+`restore(..., expected_workspace=...)` worktree API uses the same restore
+implementation and still rejects unsupported Git metadata. The receipt's
+source path binds the reviewed resource identity; it is never opened during
+restore. Use only trusted, immutable private input and a separate private
+staging parent, never a live system, checkout or recovery card.
+
+Restore regular files/directories, internal regular-file hardlink groups,
+symlink text and link mtime without following targets, ordinary mode and
+same effective UID/GID, mtime, Linux `user.*` xattrs and supported POSIX
+access/default ACL xattrs. Default ACLs are applied after children exist.
+All aliases' captured payloads are independently verified, but aliases
+share one restored inode. Before publication, re-scan the actual tree and
+compare content hashes, metadata, link text and link topology. Reject
+unknown/privileged xattr namespaces, special modes, foreign ownership,
+malformed topology, external hardlinks, symlink parents, corrupt/extra
+payloads, unsupported ACL/filesystem behavior and changed inputs rather
+than discarding state. Preserve absolute/dangling symlink text as inert
+staging metadata; do not resolve or attest the target. No arbitrary Git or
+hook execution. Mount/file-system flags, atime, sparse allocation, cross-UID
+ownership translation, security labels/capabilities and bootability remain
+outside this increment.
+
+Publish using Linux atomic no-replace directory rename after verification.
+If no-replace is unavailable or the destination already exists, reject.
+A post-publication sync error leaves the new tree for explicit reconciliation;
+no successful restore receipt is returned. Neither existing generations nor
+original resources are changed. The isolated Codex/Git fixture also imports
+the manifest-bound captured tree, restores dirty/index state plus links and
+metadata, and independently reimports/reverifies the synthetic generation.
+Local UID namespace constraints may prevent named ACL creation; hosted CI
+must exercise real Linux ACL restoration without skipping that test.
+
+This is a resource restore adapter, not admission, installed recovery
+supervision, a database snapshot/replay guarantee, whole-system metadata
+coverage, or production last-good promotion. Required captures still need
+their actual owner boundary and coupled restore invariant; activation and
+physical acceptance remain disabled.

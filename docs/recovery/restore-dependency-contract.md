@@ -170,14 +170,18 @@ inventory and remaining resource dependencies remain open.
 
 ## Worktree and paginated dispatch recovery (bounded fixture)
 
-The existing two-pass worktree capture is now restorable in a private, new
-staging path for same-owner regular files and directories. The exact capture
-receipt and payload hashes are checked; modes, mtime, ownership and logical
-bytes are rechecked before publication. Symlinks, hardlinks, extended
-attributes, special modes and external Git metadata defer. Real disposable
-Git tests compare HEAD, staged index, dirty diff and untracked file bytes.
-No Git commands are executed by the restore library itself; restored Git
-configuration/hooks are not activated. This is not a live worktree restore.
+The existing two-pass worktree capture is restorable in a private, new
+staging path for same-owner resources. See [resource consistency](resource-consistency.md)
+for the shared stable-tree/worktree restore adapter and its limits. The exact
+capture receipt and all payloads are checked; a restored projection rechecks
+mode, mtime, ownership, supported xattrs/ACLs, symlink text, internal hardlink
+topology and logical bytes before no-replace publication. Privileged metadata,
+special modes and external Git metadata still defer. Real disposable Git
+tests compare HEAD, staged index, dirty diff and untracked file bytes; the
+combined Codex/Git generation fixture now also checks links and user xattrs
+after restore and independent import. No Git commands are executed by the
+restore library itself; restored Git configuration/hooks are not activated.
+This is not a live worktree restore.
 
 For non-forked plaintext paginated rollouts, use the upstream pinned
 [projection schema](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/state/thread_history_migrations/0001_thread_history.sql)
