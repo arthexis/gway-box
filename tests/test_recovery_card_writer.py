@@ -50,8 +50,12 @@ class WriterTests(unittest.TestCase):
                 return owner.witness
         self.proof=Proof()
         self.effects=[]
+        # Synthetic partition device bindings must never coincidentally
+        # equal the CI runner's actual temporary filesystem st_dev. Keep
+        # the production overlap guard enabled.
+        fixture_device = self.base.lstat().st_dev
         self.mount_patch=patch.object(writer,"_target_mount",side_effect=lambda p,n,k,r:
-                                     (os.makedev(8,1 if k=="vfat" else 2), 21 if k=="vfat" else 22))
+                                     (fixture_device+(1 if k=="vfat" else 2), 21 if k=="vfat" else 22))
         self.mount_patch.start()
         self.addCleanup(self.mount_patch.stop)
 
