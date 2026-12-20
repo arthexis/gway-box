@@ -257,11 +257,18 @@ jobs:
           ref: 3792887cd3461a1842a5ccf6f2309f77908739e6
           path: acquisition/csms-boundary
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/kindle-postbox
+          ref: 7a08f895b0616e42be00e45856ef27e2b678a740
+          path: acquisition/kindle-boundary
+          persist-credentials: false
       - name: Acquire exact public owner dependencies
         run: |
           test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = 36a01b38fa2c404bbcf3551b80436133fe460bec
           test "$(git -C acquisition/agent-boundary rev-parse HEAD)" = 3416027bc30ca75ca6f257c05c51f70c30eb6df3
           test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 3792887cd3461a1842a5ccf6f2309f77908739e6
+          test "$(git -C acquisition/kindle-boundary rev-parse HEAD)" = 7a08f895b0616e42be00e45856ef27e2b678a740
           mkdir -m 700 "$RUNNER_TEMP/box-boundary-wheels"
           python3 -m pip wheel --disable-pip-version-check --no-cache-dir --wheel-dir "$RUNNER_TEMP/box-boundary-wheels" ./acquisition/csms-boundary
           (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum -- *.whl > SHA256SUMS)
@@ -272,6 +279,10 @@ jobs:
           (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum --strict -c SHA256SUMS)
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -m pip install --no-index --find-links "$RUNNER_TEMP/box-boundary-wheels" ocpp-csms
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PYTHONPATH=$PWD/acquisition/remote-boundary:$PWD/acquisition/agent-boundary:$PWD/acquisition/csms-boundary/src" "$PYTHON" -B tests/integration/owner_boundary.py
+      - name: Compose Kindle owner recovery and offline replay
+        run: |
+          PYTHON="$RUNNER_TEMP/box-boundary-venv/bin/python"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/kindle_recovery.py "$PWD/acquisition/kindle-boundary"
 
   codex-native-offline:
     runs-on: ubuntu-latest
