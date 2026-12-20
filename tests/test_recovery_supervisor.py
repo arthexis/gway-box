@@ -163,6 +163,60 @@ class QuiescenceTests(unittest.TestCase):
         self.assertEqual(len(self.adapter.effects), 2)
         self.assertEqual(self.read()["status"], "pending")
 
+    def test_oneshot_drains_after_triggers_and_is_never_stopped_or_started(self):
+        original_observe = self.adapter.observe
+        observed = []
+        def observe(unit):
+            if (unit == "fixture-worker.service"
+                    and self.adapter.states["fixture-trigger.timer"] == "inactive"
+                    and self.adapter.states[unit] == "active"):
+                self.adapter.states[unit] = "inactive"
+                observed.append("natural-completion")
+            return original_observe(unit)
+        self.adapter.observe = observe
+        self.kw["drain_only"] = ["fixture-worker.service"]
+        with quiescence.pause(self.root, **self.kw) as witness:
+            self.assertTrue(witness.recheck())
+            self.assertEqual(observed, ["natural-completion"])
+            self.assertEqual(self.read()["stop_intent"], ["fixture-trigger.timer"])
+        self.assertEqual(self.adapter.effects, [
+            ("stop", "fixture-trigger.timer"), ("start", "fixture-trigger.timer")])
+        self.assertEqual(self.adapter.states["fixture-worker.service"], "inactive")
+        self.assertEqual(self.read()["status"], "reconciled")
+        # Reconciliation cannot substitute the old persistent-unit role.
+        wrong = {**self.kw, "drain_only": []}
+        with self.assertRaises(ValueError):
+            quiescence.reconcile(self.root, **wrong)
+
+    def test_drain_timeout_restores_triggers_without_interrupting_worker(self):
+        self.kw.update(drain_only=["fixture-worker.service"], drain_timeout=0.001)
+        with self.assertRaisesRegex(ValueError, "drain deadline"):
+            with quiescence.pause(self.root, **self.kw):
+                self.fail("capture admitted before natural drain")
+        self.assertEqual(self.adapter.states["fixture-worker.service"], "active")
+        self.assertEqual(self.adapter.effects, [
+            ("stop", "fixture-trigger.timer"), ("start", "fixture-trigger.timer")])
+        self.assertEqual(self.read()["status"], "reconciled")
+
+    def test_lost_quiet_witness_invalidates_normal_capture_exit(self):
+        self.kw["drain_only"] = ["fixture-worker.service"]
+        self.adapter.states["fixture-worker.service"] = "inactive"
+        with self.assertRaisesRegex(ValueError, "quiescence lost"):
+            with quiescence.pause(self.root, **self.kw):
+                # Simulate a producer independently reactivated mid-copy.
+                self.adapter.states["fixture-worker.service"] = "active"
+        self.assertEqual(self.adapter.effects, [
+            ("stop", "fixture-trigger.timer"), ("start", "fixture-trigger.timer")])
+        self.assertEqual(self.read()["status"], "reconciled")
+
+    def test_drain_only_role_must_be_reviewed_service(self):
+        self.kw["drain_only"] = ["fixture-trigger.timer"]
+        with self.assertRaises(ValueError):
+            with quiescence.pause(self.root, **self.kw):
+                self.fail()
+        self.assertEqual(self.adapter.effects, [])
+        self.assertFalse((self.root / "quiescence.json").exists())
+
 
 class GenerationTests(unittest.TestCase):
     def setUp(self):

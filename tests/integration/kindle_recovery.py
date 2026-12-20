@@ -4,6 +4,7 @@ Only synthetic private data, no systemd, USB, FTP listener or real node state.
 Replay runs on a separate disposable restored copy, never on sealed evidence.
 """
 from contextlib import contextmanager
+from configparser import ConfigParser
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -39,8 +40,66 @@ def fixture_scope(directory, attempt):
     yield FixtureProof()
 
 
+class KindleFixtureManager:
+    """Model source-reviewed unit roles; no systemd manager is contacted."""
+    worker = "fixture-kindle-import.service"
+    daemon = "fixture-kindle-postbox.service"
+    timer = "fixture-kindle-import.timer"
+    path = "fixture-kindle-import.path"
+    triggers = (timer, path)
+
+    def __init__(self, owner_root):
+        def unit(filename):
+            parser = ConfigParser(interpolation=None, strict=True)
+            with (owner_root / "systemd" / filename).open() as stream:
+                parser.read_file(stream)
+            return parser
+
+        # Confirm the actual pinned owner unit roles before constructing the
+        # synthetic graph. Do not assume an idle oneshot or stop/restart it.
+        assert unit("kindle-ftp-import.service")["Service"]["Type"] == "oneshot"
+        assert unit("kindle-postbox.service")["Service"]["Type"] == "simple"
+        assert unit("kindle-ftp-import.timer")["Timer"]["Unit"] == "kindle-ftp-import.service"
+        assert unit("kindle-ftp-import.path")["Path"]["Unit"] == "kindle-ftp-import.service"
+        self.plan = {self.worker: [], self.daemon: [],
+                     self.timer: [self.worker], self.path: [self.worker]}
+        self.states = {name: "active" for name in self.plan}
+        # An inactive timer/path/daemon must not be enabled by recovery.
+        self.states[self.path] = "inactive"
+        self.effects = []
+
+    def observe(self, name):
+        # Simulate natural completion only after both source triggers have
+        # quiesced. The real importer is exercised on the restored copy below.
+        if (name == self.worker and self.states[name] == "active"
+                and all(self.states[t] == "inactive" for t in self.triggers)):
+            self.states[name] = "inactive"
+            self.effects.append(("natural-completion", name))
+        return self.states[name]
+
+    def stop(self, name):
+        assert name != self.worker
+        self.effects.append(("stop", name))
+        self.states[name] = "inactive"
+
+    def start(self, name):
+        assert name != self.worker
+        self.effects.append(("start", name))
+        self.states[name] = "active"
+
+    def verify_restored(self):
+        assert self.states == {self.worker: "inactive", self.daemon: "active",
+                               self.timer: "active", self.path: "inactive"}
+        assert self.effects == [
+            ("stop", self.timer), ("stop", self.daemon),
+            ("natural-completion", self.worker), ("start", self.daemon),
+            ("start", self.timer),
+        ]
+
+
 def compose(owner_root, root, *, collision):
     supervisor = load("box_supervisor", ROOT / "scripts/recovery-supervisor.py")
+    quiescence = load("box_quiescence", ROOT / "scripts/recovery-quiescence.py")
     verifier = load("kindle_stage", owner_root / "bin/verify-recovery-stage.py")
     importer = load("kindle_import", owner_root / "bin/ftp-kindle-import")
     postbox = load("kindle_postbox", owner_root / "bin/kindle-postbox")
@@ -135,10 +194,19 @@ def compose(owner_root, root, *, collision):
 
     adapter = supervisor.OwnerAdapter("kindle-postbox", "owner-contract", capture, restore)
     destination = root / "generation"
+    manager = KindleFixtureManager(owner_root)
+
+    @contextmanager
+    def kindle_scope(directory, attempt):
+        with quiescence.pause(directory, attempt=attempt, plan=manager.plan,
+                              allowed=set(manager.plan), adapter=manager,
+                              proof=FixtureProof(), drain_only={manager.worker}) as proof:
+            yield proof
+
     kwargs = dict(
         source_root=source, inventory=inventory, dependencies=dependencies,
         sources={"config": config}, owner_adapters={"kindle-state": adapter},
-        scopes={g["id"]: fixture_scope for g in inventory["groups"]},
+        scopes={"system-rebuild": fixture_scope, "kindle-replay": kindle_scope},
         verifiers={"system-rebuild": lambda restored, deps:
                    (restored["config"] / "extensions").read_text() == ".epub",
                    "kindle-replay": verify_group},
@@ -164,6 +232,10 @@ def compose(owner_root, root, *, collision):
             assert result[key] is False
         assert hashlib.sha256((destination / "receipt.json").read_bytes()).hexdigest() == result["receipt_sha256"]
         assert not (kindle / "public/pending.epub").exists()
+    manager.verify_restored()
+    journal = json.loads((destination / "kindle-replay/quiescence.json").read_text())
+    assert journal["status"] == "reconciled"
+    assert manager.worker not in journal["stop_intent"]
 
 
 def main(owner_root):
@@ -171,7 +243,7 @@ def main(owner_root):
     for collision in (False, True):
         with tempfile.TemporaryDirectory(prefix="box-kindle-") as tmp:
             compose(owner_root, Path(tmp).resolve(), collision=collision)
-    print("Kindle owner recovery: verified fixture seal, replay/no-op, conflict deferral")
+    print("Kindle owner recovery: fixture drain, trigger restoration, seal, replay/no-op, conflict deferral")
 
 
 if __name__ == "__main__":
