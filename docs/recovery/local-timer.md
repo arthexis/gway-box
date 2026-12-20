@@ -68,8 +68,37 @@ device access. It is not suitable for a real backup writer unchanged.
   retries within the approved window, crash recovery, and verified last-good
   receipts remain runner integration work. This timer has no automatic retries.
 
-Before deployment: reconcile the live legacy timer, package reviewed units
+Before activation: reconcile the live legacy timer, package reviewed units
 idempotently, validate exact owner reservations, implement the real backup
 runner and durable scheduled outcomes, and explicitly approve installation,
 activation, and the selected media strategy. No live service or nightly
 activation is authorized by rendering the plan.
+
+## Split Ansible installation (inactive development package)
+
+`packaging/ansible/install-timer-runtime.yml` copies only the four timer CLI
+sources and schema to the reviewed fixed path. It does not read a private
+policy or install any service/timer. `install-timer.yml` independently
+preflights a private policy and future calendar, copies exactly those policy
+bytes (0600), renders/verifies the two units and leaves the timer disabled
+and inactive. Both plays can be staged offline in an existing private 0700
+directory owned by the invoking operator, with `box_timer_stage_root` rather
+than `box_timer_install`. Check mode is preflight-only, never writes. For
+example (private policy input must be a regular 0600 file):
+
+```sh
+ansible-playbook -i localhost, packaging/ansible/install-timer-runtime.yml \
+  -e '{"box_timer_stage_root":"/private/timer-stage"}'
+ansible-playbook -i localhost, packaging/ansible/install-timer.yml \
+  -e '{"box_timer_stage_root":"/private/timer-stage","box_timer_policy":"/private/policy.json","box_timer_estimated_seconds":7200,"box_timer_scheduled_date":"2030-01-15"}'
+```
+
+System install requires an explicitly authorized existing root deployment
+operator on `gway-001`, a verified review/CI-pinned source checkout and
+`box_timer_install: true` instead of the stage root. The playbooks neither
+request privilege escalation nor create a sudo grant. They reject an active
+or enabled GWay Box timer/service, unsafe filesystem paths, and policy drift.
+No change to the legacy one-shot timer is made. A real unit installation
+reloads systemd only after unit verification, then verifies the new timer
+remains inactive and disabled. Unit activation and the actual backup writer
+are still separate acceptance gates; installing this package is not a backup.

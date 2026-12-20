@@ -1,0 +1,16 @@
+---
+- name: Refuse to replace an active or enabled timer or service
+  ansible.builtin.command:
+    argv: ['/usr/bin/systemctl', 'show', '--no-pager', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', '{{ item }}']
+  loop: ['gway-box-backup.timer', 'gway-box-backup.service']
+  register: box_timer_manager_before
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    box_timer_manager_before.rc not in [0, 1] or
+    'ActiveState=inactive' not in box_timer_manager_before.stdout_lines or
+    not (('LoadState=not-found' in box_timer_manager_before.stdout_lines) or
+         ('LoadState=loaded' in box_timer_manager_before.stdout_lines and
+          ('UnitFileState=disabled' in box_timer_manager_before.stdout_lines or
+           'UnitFileState=static' in box_timer_manager_before.stdout_lines)))
+  when: box_timer_install | default(false)

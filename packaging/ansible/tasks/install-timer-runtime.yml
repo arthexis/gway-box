@@ -1,0 +1,28 @@
+---
+- name: Create private staging parent for timer sources
+  ansible.builtin.file:
+    path: "{{ box_timer_prefix }}/opt"
+    state: directory
+    mode: '0755'
+  when: not (box_timer_install | default(false))
+- name: Create managed code directories
+  ansible.builtin.file:
+    path: "{{ box_timer_prefix }}/{{ item }}"
+    state: directory
+    mode: '0755'
+    owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+    group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+  loop: [opt/gway-box, opt/gway-box/scripts, opt/gway-box/docs, opt/gway-box/docs/recovery]
+- name: Install reviewed timer-only CLI and schema sources
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../{{ item }}"
+    dest: "{{ box_timer_prefix }}/opt/gway-box/{{ item }}"
+    mode: '0644'
+    owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+    group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+  loop:
+    - scripts/gway-box.py
+    - scripts/recovery-timer.py
+    - scripts/recovery-schedule.py
+    - scripts/recovery-policy.py
+    - docs/recovery/policy-v1.schema.json

@@ -1,0 +1,154 @@
+---
+# Inactive development timer package. No backup execution or activation.
+# A system installation requires an explicit root operator; CI uses a private
+# stage root and never communicates with a live systemd manager.
+- name: Install or stage the inactive GWay Box timer
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Require explicit policy, duration, and scheduling mode
+      ansible.builtin.assert:
+        that:
+          - box_timer_policy is defined
+          - box_timer_policy is string
+          - box_timer_estimated_seconds is defined
+          - box_timer_estimated_seconds is integer
+          - box_timer_estimated_seconds > 0
+          - (box_timer_install | default(false)) is boolean
+          - (box_timer_scheduled_daily | default(false)) is boolean
+          - (box_timer_scheduled_date is defined) != (box_timer_scheduled_daily | default(false))
+          - (box_timer_stage_root is defined) != (box_timer_install | default(false))
+        quiet: true
+    - name: Select fixed installation root or private fixture root
+      ansible.builtin.set_fact:
+        box_timer_prefix: "{{ '' if (box_timer_install | default(false)) else box_timer_stage_root }}"
+        box_timer_selector: "{{ ['--scheduled-daily'] if (box_timer_scheduled_daily | default(false)) else ['--scheduled-date', box_timer_scheduled_date] }}"
+    - name: Preflight private policy and trusted target before writes
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/check-timer-install-target.py', '--policy', box_timer_policy] + (['--install'] if (box_timer_install | default(false)) else ['--stage-root', box_timer_stage_root]) }}"
+      changed_when: false
+      check_mode: false
+      no_log: true
+    - name: Render the exact policy-bound timer plan before writes
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/gway-box.py', 'backup', 'timer-plan', '--policy', box_timer_policy, '--estimated-seconds', box_timer_estimated_seconds | string] + box_timer_selector }}"
+      register: box_timer_rendered
+      changed_when: false
+      check_mode: false
+      no_log: true
+    - name: Parse the inactive timer plan
+      ansible.builtin.set_fact:
+        box_timer_plan: "{{ box_timer_rendered.stdout | from_json }}"
+      no_log: true
+    - name: Reject anything other than an inactive development plan
+      ansible.builtin.assert:
+        that:
+          - box_timer_plan.status == 'timer-plan'
+          - not box_timer_plan.admitted
+          - not box_timer_plan.activation_authorized
+          - not box_timer_plan.live_runner_available
+          - box_timer_plan.units.keys() | list | sort == ['gway-box-backup.service', 'gway-box-backup.timer']
+        quiet: true
+    - name: Validate calendar with local systemd parser
+      ansible.builtin.command:
+        argv: ['/usr/bin/systemd-analyze', 'calendar', '{{ box_timer_plan.on_calendar }}']
+      changed_when: false
+      check_mode: false
+    - name: Read private policy for independent digest comparison
+      ansible.builtin.slurp:
+        src: "{{ box_timer_policy }}"
+      register: box_timer_policy_bytes
+      no_log: true
+      check_mode: false
+    - name: Require the policy bytes to match the rendered plan
+      ansible.builtin.assert:
+        that:
+          - (box_timer_policy_bytes.content | b64decode | hash('sha256')) == box_timer_plan.policy_sha256
+        quiet: true
+      no_log: true
+    - name: Require inactive units before replacing code or configuration
+      ansible.builtin.import_tasks: tasks/require-inactive-timer.yml
+    - name: Explain that check mode only validates the requested package
+      ansible.builtin.debug:
+        msg: "Timer package preflight passed; no unit installed, enabled or started in check mode."
+      when: ansible_check_mode
+    - name: Copy only the fixed inactive timer package
+      when: not ansible_check_mode
+      block:
+        - name: Create fixture system directories only in private staging
+          ansible.builtin.file:
+            path: "{{ box_timer_prefix }}/{{ item }}"
+            state: directory
+            mode: '0755'
+          loop: [etc, etc/systemd, etc/systemd/system]
+          when: not (box_timer_install | default(false))
+        - name: Install reviewed timer runtime only
+          ansible.builtin.import_tasks: tasks/install-timer-runtime.yml
+        - name: Create protected policy directory
+          ansible.builtin.file:
+            path: "{{ box_timer_prefix }}/etc/gway-box"
+            state: directory
+            mode: '0700'
+            owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+            group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+        - name: Copy exact private policy without exposing its contents
+          ansible.builtin.copy:
+            src: "{{ box_timer_policy }}"
+            dest: "{{ box_timer_prefix }}/etc/gway-box/recovery-policy.json"
+            checksum: "{{ box_timer_policy_bytes.content | b64decode | hash('sha1') }}"
+            mode: '0600'
+            owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+            group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+          no_log: true
+          diff: false
+        - name: Reverify the installed exact policy digest
+          ansible.builtin.stat:
+            path: "{{ box_timer_prefix }}/etc/gway-box/recovery-policy.json"
+            checksum_algorithm: sha256
+          register: box_timer_installed_policy
+          no_log: true
+        - name: Reject an installed policy mismatch before installing units
+          ansible.builtin.assert:
+            that:
+              - box_timer_installed_policy.stat.checksum == box_timer_plan.policy_sha256
+              - box_timer_installed_policy.stat.mode == '0600'
+            quiet: true
+          no_log: true
+        - name: Install the two inactive units
+          ansible.builtin.copy:
+            content: "{{ item.value }}"
+            dest: "{{ box_timer_prefix }}/etc/systemd/system/{{ item.key }}"
+            mode: '0644'
+            owner: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+            group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
+          loop: "{{ box_timer_plan.units | dict2items }}"
+          notify: Reload systemd without activation
+          no_log: true
+          diff: false
+        - name: Verify the installed unit pair without starting it
+          ansible.builtin.command:
+            argv: ['/usr/bin/systemd-analyze', 'verify', '{{ box_timer_prefix }}/etc/systemd/system/gway-box-backup.service', '{{ box_timer_prefix }}/etc/systemd/system/gway-box-backup.timer']
+          changed_when: false
+        - name: Flush daemon-reload only after unit verification
+          ansible.builtin.meta: flush_handlers
+        - name: Verify the new timer remains inactive and disabled
+          ansible.builtin.command:
+            argv: ['/usr/bin/systemctl', 'show', '--no-pager', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', 'gway-box-backup.timer']
+          register: box_timer_manager_after
+          changed_when: false
+          failed_when: >-
+            box_timer_manager_after.rc != 0 or
+            'LoadState=loaded' not in box_timer_manager_after.stdout_lines or
+            'ActiveState=inactive' not in box_timer_manager_after.stdout_lines or
+            'UnitFileState=disabled' not in box_timer_manager_after.stdout_lines
+          when: box_timer_install | default(false)
+        - name: Report an installed but inactive development package
+          ansible.builtin.debug:
+            msg: "Timer package configured but not enabled or started; no live backup runner is available."
+  handlers:
+    - name: Reload systemd without activation
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: box_timer_install | default(false)
