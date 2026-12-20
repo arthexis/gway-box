@@ -30,7 +30,15 @@ Only use narrow, owner-approved suspension where native capture or replay cannot
 
 Every required resource and coupled group must pass its own verification, and all temporary service changes must be safely reconciled, before publishing a verified generation. Keep the last-good generation and historical receipts unchanged on failure. Optional omissions must be explicit. Resource-level evidence is not a production admission or physical boot receipt.
 
-Existing draft owner PRs remain useful: Remote #1085 protects managed admission and publication; AgentOps #227 preserves incompatible writer/lease evidence; CSMS #418 captures one active WAL database with canonical schema handoff exclusion while customer writers continue. None claims global write exclusion. No system-wide exclusion is required for the scoped design.
+The three owner PRs are merged: Remote #1085 protects managed admission and publication; AgentOps #227 preserves incompatible writer/lease evidence; CSMS #418 captures one active WAL database with canonical schema handoff exclusion while compatible customer writers continue. The exact merged revisions used by Box's network-isolated `owner-boundary-offline` CI job are:
+
+- Remote: `36a01b38fa2c404bbcf3551b80436133fe460bec` (#1085; ordinary rollout verified on gway-001 and Watchtower).
+- AgentOps: `3416027bc30ca75ca6f257c05c51f70c30eb6df3` (#227).
+- CSMS: `3792887cd3461a1842a5ccf6f2309f77908739e6` (#418).
+
+The fixture derives the selected executor's canonical disposable home, ledger, broker and owner roots using the actual non-root test UID. Only installed identity/configuration and supervisor observations are simulated. The real owner locks, ledger, SQLite captures, restore and CSMS durable standalone capture receipt are checked. Noncanonical roots, incompatible writers, stale final observations, changed owner lock identity, interrupted gate ownership and unverified supervisor cleanup must defer or leave no sealed staged receipt. The witness is rechecked while its owner context is held; the sealed Box fixture receipt records the verified private staged set, not a reusable authority. The original operator and root-package lock owners are not impersonated or attested by this fixture.
+
+This completes the source-level owner-contract reconciliation for P1. No system-wide exclusion is required. Live backup admission still requires the Box supervisor to acquire any relevant original operator/package locks in the documented order, attest actual installed provenance and account, and integrate the selected resource contracts and recovery lifecycle. Runtime admission, scheduling, last-good promotion and physical acceptance remain disabled.
 
 Still open: live scheduler/runner, verified ordinary mutable-file and metadata capture, complete selected resource inventory and coupled restore/replay, actual owner artifacts/base image and physical acceptance. P5, activation and production media access require separate authorization. Historical evidence remains valid within its original scope.
 
