@@ -24,7 +24,12 @@ ATTEMPT = re.compile(r"[a-f0-9]{64}\Z")
 LIMIT = 65536
 
 
-def reviewed_plan(plan, allowed, drain_only=()):
+def reviewed_plan(plan, allowed, drain_only=(), effect_groups=None):
+    order, digest, _ = reviewed_batches(plan, allowed, drain_only, effect_groups)
+    return order, digest
+
+
+def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None):
     """Require the entire reviewed synthetic dependency graph, no extras."""
     if not isinstance(plan, dict) or not 1 <= len(plan) <= 100 or set(plan) != set(allowed):
         raise ValueError("explicit unit allowlist and dependency graph required")
@@ -49,10 +54,69 @@ def reviewed_plan(plan, allowed, drain_only=()):
         if not ready:
             raise ValueError("quiescence dependency cycle")
         order += ready
-    # Keep old synthetic journals compatible when no drain role is selected;
-    # a drain policy must not be substituted on reconciliation.
-    bound = {"graph": graph, "drain_only": sorted(drain_only)} if drain_only else graph
-    return order, supervisor.digest(supervisor.canonical_json(bound))
+    # Contract reviewed coupled persistent services into indivisible effects.
+    # Each mapping key is the only permitted stop/start anchor. All group
+    # members must be explicit, including the anchor itself.
+    groups = {} if effect_groups is None else effect_groups
+    if not isinstance(groups, dict):
+        raise ValueError("explicit effect-group mapping required")
+    anchors = {unit: unit for unit in graph}
+    assigned = set()
+    normalized = {}
+    for anchor, members in groups.items():
+        if (not isinstance(anchor, str) or anchor not in graph
+                or not isinstance(members, (list, tuple)) or len(members) < 2
+                or any(not isinstance(unit, str) or unit not in graph
+                       or not unit.endswith(".service") or unit in drain_only for unit in members)
+                or len(members) != len(set(members)) or anchor not in members
+                or assigned.intersection(members)):
+            raise ValueError("invalid or overlapping persistent effect group")
+        assigned.update(members)
+        normalized[anchor] = sorted(members)
+        anchors.update({unit: anchor for unit in members})
+    # Contracting an acyclic unit graph can expose a cycle between groups.
+    # Never move a group past an external dependency to make it fit.
+    dependencies = {anchor: set() for anchor in anchors.values()}
+    for unit, required in graph.items():
+        dependencies[anchors[unit]].update(
+            anchors[dep] for dep in required if anchors[dep] != anchors[unit])
+    batches = []
+    ordered_anchors = []
+    while len(ordered_anchors) < len(dependencies):
+        ready = sorted(anchor for anchor in dependencies if anchor not in ordered_anchors
+                       and dependencies[anchor] <= set(ordered_anchors))
+        if not ready:
+            raise ValueError("quiescence effect-group dependency cycle")
+        for anchor in ready:
+            batches.append((anchor, tuple(unit for unit in order if anchors[unit] == anchor)))
+        ordered_anchors += ready
+    order = [unit for _, members in batches for unit in members]
+    # Preserve exact legacy plan digests and ordering. Group membership and
+    # stop/start anchor cannot be changed on reconciliation.
+    bound = {"graph": graph, "drain_only": sorted(drain_only)} if drain_only or normalized else graph
+    if normalized:
+        bound["effect_groups"] = normalized
+    return order, supervisor.digest(supervisor.canonical_json(bound)), batches
+
+
+def uniform_original(original, batches):
+    for _, members in batches:
+        if len({original[unit] for unit in members}) != 1:
+            raise supervisor.Deferred("mixed original effect-group state")
+
+
+def stop_batches(batches, original, drain_only):
+    return [(anchor, tuple(reversed(members))) for anchor, members in reversed(batches)
+            if anchor not in drain_only and original[anchor] == "active"]
+
+
+def observe_persistent(adapter, order, drain_only):
+    return {unit: state(adapter, unit) for unit in order if unit not in drain_only}
+
+
+def require_states(adapter, expected):
+    if observe_persistent(adapter, expected, ()) != expected:
+        raise supervisor.Deferred("unattributed fixture unit change")
 
 
 def state(adapter, unit):
@@ -89,7 +153,7 @@ def journal_path(directory, attempt):
     return supervisor.private_directory(directory) / "quiescence.json"
 
 
-def read_record(path, attempt, order, plan_digest, drain_only=()):
+def read_record(path, attempt, order, plan_digest, drain_only=(), batches=None):
     st = path.lstat()
     if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
             or st.st_uid != os.geteuid() or st.st_mode & 0o077):
@@ -114,20 +178,29 @@ def read_record(path, attempt, order, plan_digest, drain_only=()):
             or not isinstance(record["stop_intent"], list)
             or any(not isinstance(u, str) for u in record["stop_intent"])):
         raise ValueError("quiescence journal/attempt mismatch")
-    planned_stops = [unit for unit in reversed(order)
-                     if unit not in drain_only and record["original"][unit] == "active"]
-    if record["stop_intent"] != planned_stops[:len(record["stop_intent"])]:
+    if batches is None:
+        batches = [(unit, (unit,)) for unit in order]
+    uniform_original(record["original"], batches)
+    # Only complete batches are legal journal prefixes. A crash after writing
+    # intent but before the effect must attribute all possible propagated stops.
+    prefix = []
+    valid = record["stop_intent"] == prefix
+    for _, members in stop_batches(batches, record["original"], drain_only):
+        prefix.extend(members)
+        valid = valid or record["stop_intent"] == prefix
+    if not valid:
         raise ValueError("invalid quiescence stop intent")
     return record
 
 
-def reconcile(directory, *, attempt, plan, allowed, adapter, proof, drain_only=()):
+def reconcile(directory, *, attempt, plan, allowed, adapter, proof, drain_only=(),
+              effect_groups=None):
     """Resume exact journal explicitly; never stop or start an unrelated unit."""
     path = journal_path(directory, attempt)
-    order, plan_digest = reviewed_plan(plan, allowed, drain_only)
+    order, plan_digest, batches = reviewed_batches(plan, allowed, drain_only, effect_groups)
     drain_only = frozenset(drain_only)
     supervisor.recheck(proof)
-    record = read_record(path, attempt, order, plan_digest, drain_only)
+    record = read_record(path, attempt, order, plan_digest, drain_only, batches)
     original, possible = record["original"], set(record["stop_intent"])
     # Read every unit before making any repair; unknown or unowned transitions
     # must not provoke start/stop operations. A reconciled attempt never acts.
@@ -143,21 +216,26 @@ def reconcile(directory, *, attempt, plan, allowed, adapter, proof, drain_only=(
             raise supervisor.Deferred("unattributed fixture unit change")
     if record["status"] == "reconciled":
         return record
-    for unit in order:
+    # A still-active anchor cannot be safely restarted merely to repair a
+    # missing peer. Detect this before performing any restoration effects.
+    for anchor, members in batches:
+        if anchor not in drain_only and observed[anchor] == "active" and any(
+                observed[unit] != original[unit] for unit in members):
+            raise supervisor.Deferred("partially restored effect group with active anchor")
+    expected = {unit: observed[unit] for unit in order if unit not in drain_only}
+    for anchor, members in batches:
         supervisor.recheck(proof)
-        current = state(adapter, unit)
-        if unit in drain_only:
+        require_states(adapter, expected)
+        if anchor in drain_only or all(expected[unit] == original[unit] for unit in members):
             continue
-        if current == original[unit]:
-            continue
-        if unit not in possible or original[unit] != "active" or current != "inactive":
+        if (not set(members) <= possible or original[anchor] != "active"
+                or expected[anchor] != "inactive"):
             raise supervisor.Deferred("unattributed fixture unit change")
-        adapter.start(unit)
-        if state(adapter, unit) != "active":
-            raise supervisor.Deferred("fixture unit restart unconfirmed")
+        adapter.start(anchor)
+        expected.update({unit: original[unit] for unit in members})
+        require_states(adapter, expected)
     supervisor.recheck(proof)
-    if any(state(adapter, unit) != original[unit] for unit in order if unit not in drain_only):
-        raise supervisor.Deferred("original unit state not restored")
+    require_states(adapter, {unit: original[unit] for unit in order if unit not in drain_only})
     record["status"] = "reconciled"
     persist(path, record)
     return record
@@ -190,15 +268,16 @@ class QuietWitness:
 
 @contextmanager
 def pause(directory, *, attempt, plan, allowed, adapter, proof,
-          drain_only=(), drain_timeout=5):
+          drain_only=(), drain_timeout=5, effect_groups=None):
     """Stop only originally active synthetic units, then restore their states."""
     path = journal_path(directory, attempt)
-    order, plan_digest = reviewed_plan(plan, allowed, drain_only)
+    order, plan_digest, batches = reviewed_batches(plan, allowed, drain_only, effect_groups)
     drain_only = frozenset(drain_only)
     if type(drain_timeout) not in (int, float) or not 0 < drain_timeout <= 60:
         raise ValueError("bounded drain timeout required")
     supervisor.recheck(proof)
     original = {unit: state(adapter, unit) for unit in order}
+    uniform_original(original, batches)
     supervisor.recheck(proof)
     record = {"schema_version": 1, "attempt_sha256": attempt, "plan_sha256": plan_digest,
               "order": order, "original": original, "stop_intent": [], "status": "pending"}
@@ -207,22 +286,25 @@ def pause(directory, *, attempt, plan, allowed, adapter, proof,
     persist(path, record, create=True)
     try:
         deadline = time.monotonic() + drain_timeout
-        for unit in reversed(order):
+        expected = {unit: original[unit] for unit in order if unit not in drain_only}
+        for anchor, members in reversed(batches):
             supervisor.recheck(proof)
-            if unit in drain_only:
+            require_states(adapter, expected)
+            if anchor in drain_only:
                 # Its dependent triggers have been handled first by graph
                 # order. Observe natural completion; no stop or restart.
-                drain(adapter, unit, proof, deadline)
+                drain(adapter, anchor, proof, deadline)
                 continue
-            if state(adapter, unit) != original[unit]:
-                raise supervisor.Deferred("fixture unit changed before stop")
-            if original[unit] == "active":
-                record["stop_intent"].append(unit)
+            if original[anchor] == "active":
+                # Persist the complete effect set atomically before invoking
+                # the single reviewed anchor, including propagated stops.
+                record["stop_intent"].extend(reversed(members))
                 persist(path, record)
                 supervisor.recheck(proof)
-                adapter.stop(unit)
-                if state(adapter, unit) != "inactive":
-                    raise supervisor.Deferred("fixture unit stop unconfirmed")
+                require_states(adapter, expected)
+                adapter.stop(anchor)
+                expected.update({unit: "inactive" for unit in members})
+                require_states(adapter, expected)
         quiet = QuietWitness(proof, adapter, order)
         quiet.recheck()
         yield quiet
@@ -231,4 +313,4 @@ def pause(directory, *, attempt, plan, allowed, adapter, proof,
         quiet.recheck()
     finally:
         reconcile(directory, attempt=attempt, plan=plan, allowed=allowed,
-                  adapter=adapter, proof=proof, drain_only=drain_only)
+                  adapter=adapter, proof=proof, drain_only=drain_only, effect_groups=effect_groups)
