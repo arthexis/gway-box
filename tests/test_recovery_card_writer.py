@@ -1,0 +1,148 @@
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("writer", ROOT/"scripts/recovery-card-writer.py")
+writer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(writer)
+
+
+class WriterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.root, self.firmware, self.state, self.dst_root, self.dst_fw = (
+            self.base/name for name in ("root", "firmware", "state", "dst-root", "dst-fw"))
+        for path in (self.root,self.firmware,self.state,self.dst_root,self.dst_fw):
+            path.mkdir(mode=0o700)
+        self.media = {"schema_version":1, "box_id":"gway-001", "size_bytes":250000000,
+            "model":"fixture", "reader_serial":"fixture-reader", "partitions":[
+                {"number":1,"size_bytes":10000000,"fstype":"vfat","uuid":"1234-5678","partuuid":"12345678-01"},
+                {"number":2,"size_bytes":200000000,"fstype":"ext4","uuid":"12345678-1234-1234-1234-123456789abc","partuuid":"12345678-02"}]}
+        (self.root/"etc").mkdir()
+        (self.root/"etc/fstab").write_text("PARTUUID=12345678-02 / ext4 defaults 0 1\nPARTUUID=12345678-01 /boot/firmware vfat defaults 0 2\n")
+        (self.root/"usr/lib/systemd").mkdir(parents=True)
+        init=self.root/"usr/lib/systemd/systemd"
+        init.write_bytes(b"\x7fELF\x02\x01"+b"\x00"*12+(183).to_bytes(2,"little")+b"fixture")
+        init.chmod(0o755)
+        (self.root/"state.txt").write_text("private fixture")
+        (self.root/"link").symlink_to("state.txt")
+        (self.firmware/"cmdline.txt").write_text("root=PARTUUID=12345678-02 rootwait\n")
+        (self.firmware/"config.txt").write_text("arm_64bit=1\n")
+        (self.firmware/"kernel8.img").write_bytes(b"fixture kernel")
+        self.pins = dict.fromkeys(writer.BINDINGS, "a"*64)
+        self.pins["request_id"] = "b"*32
+        self.pins["enrollment_sha256"] = writer.media.digest(writer.media.normalize_enrollment(self.media))
+        self.refresh()
+        self.witness={**self.pins, **dict.fromkeys(writer.HELD,True),
+                      "partition_device_numbers":("8:1","8:2"),
+                      "protected_device_numbers":("179:2","8:9"), "prior_device_number":"9:1"}
+        owner=self
+        class Proof:
+            def recheck(self):
+                return owner.witness
+        self.proof=Proof()
+        self.effects=[]
+        self.mount_patch=patch.object(writer,"_target_mount",side_effect=lambda p,n,k,r:
+                                     (os.makedev(8,1 if k=="vfat" else 2), 21 if k=="vfat" else 22))
+        self.mount_patch.start()
+        self.addCleanup(self.mount_patch.stop)
+
+    def refresh(self):
+        assembled=writer.assembly(self.root,self.firmware,self.media,time.monotonic()+10)
+        self.pins["assembly_sha256"]=writer.supervisor.digest(writer.supervisor.canonical_json(assembled))
+
+    def copy(self, source, target, firmware, remaining, *bindings):
+        self.effects.append("copy")
+        shutil.copytree(source,target,dirs_exist_ok=True,symlinks=True)
+
+    def sync(self, path):
+        self.effects.append("sync")
+
+    def run_write(self):
+        return writer._write_candidate(self.state,self.root,self.firmware,self.dst_root,self.dst_fw,
+                    enrollment=self.media,pins=self.pins,
+                    partition_device_numbers=("8:1","8:2"),protected_device_numbers=("179:2","8:9"),
+                    prior_devno="9:1",proof=self.proof,timeout=20,reserve_bytes=1,reserve_inodes=1,
+                    mount_rows=lambda:[],copy=self.copy,sync=self.sync)
+
+    def test_actual_payload_copy_verification_and_receipt(self):
+        result=self.run_write()
+        self.assertEqual(result["status"],"candidate-filesystems-verified")
+        self.assertFalse(result["boot_tested"])
+        self.assertFalse(result["production_last_good"])
+        self.assertTrue(result["prior_generation_preserved"])
+        self.assertEqual(self.effects,["copy","sync","copy","sync"])
+        self.assertEqual((self.dst_root/"state.txt").read_text(),"private fixture")
+        self.assertTrue((self.dst_root/"link").is_symlink())
+        self.assertTrue((self.state/("candidate-"+self.pins["request_id"])/"receipt.json").is_file())
+        with self.assertRaises(ValueError):
+            self.run_write()
+
+    def test_existing_target_preserved(self):
+        old=self.dst_root/"old-good"
+        old.write_text("previous")
+        with self.assertRaises(ValueError):
+            self.run_write()
+        self.assertEqual(old.read_text(),"previous")
+        self.assertEqual(self.effects,[])
+
+    def test_missing_prior_guard_prevents_write(self):
+        self.witness["prior_generation_independent"]=False
+        with self.assertRaises(ValueError):
+            self.run_write()
+        self.assertEqual(self.effects,[])
+        self.assertFalse(any(self.state.iterdir()))
+
+    def test_bad_boot_reference_no_write(self):
+        (self.firmware/"cmdline.txt").write_text("root=/dev/mmcblk0p2\n")
+        with self.assertRaises(ValueError):
+            self.run_write()
+        self.assertEqual(self.effects,[])
+
+    def test_assembly_changed_no_write(self):
+        (self.root/"state.txt").write_text("changed")
+        with self.assertRaises(ValueError):
+            self.run_write()
+        self.assertEqual(self.effects,[])
+
+    def test_copy_corruption_leaves_only_intent(self):
+        original=self.copy
+        def damaged(source,target,firmware,*rest):
+            original(source,target,firmware,*rest)
+            if not firmware:
+                (target/"state.txt").write_text("corrupt")
+        self.copy=damaged
+        with self.assertRaises(ValueError):
+            self.run_write()
+        journal=self.state/("candidate-"+self.pins["request_id"])
+        self.assertTrue((journal/"intent.json").exists())
+        self.assertFalse((journal/"receipt.json").exists())
+
+    @unittest.skipUnless(Path("/usr/bin/rsync").is_file(), "rsync not installed in local tool environment")
+    def test_real_rsync_copy_by_pinned_directory_descriptors(self):
+        deadline=time.monotonic()+20
+        for source,target,firmware in ((self.root,self.dst_root,False),(self.firmware,self.dst_fw,True)):
+            before=writer.manifest(source,firmware=firmware,deadline=deadline)
+            src,dst=source.lstat(),target.lstat()
+            writer._copy(source,target,firmware,10,(src.st_dev,src.st_ino),(dst.st_dev,dst.st_ino))
+            self.assertEqual(writer.manifest(target,firmware=firmware,deadline=deadline),before)
+
+    def test_fat_collision_and_external_hardlink_reject(self):
+        (self.firmware/"CONFIG.TXT").write_text("collision")
+        with self.assertRaises(ValueError):
+            writer.manifest(self.firmware,firmware=True,deadline=time.monotonic()+10)
+        os.link(self.root/"state.txt",self.base/"outside")
+        with self.assertRaises(ValueError):
+            writer.manifest(self.root,firmware=False,deadline=time.monotonic()+10)
+
+
+if __name__ == "__main__":
+    unittest.main()

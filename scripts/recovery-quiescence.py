@@ -1,7 +1,7 @@
-"""Durable owner-scoped quiescence protocol for synthetic fixture units only.
+"""Durable owner-scoped quiescence protocol for fixture or reviewed system units.
 
-No systemd adapter, live unit discovery, new reservation or automatic startup
-hook. The trusted caller must hold/recheck the existing owner boundary. The
+No unit discovery, new reservation or automatic startup hook. The system
+adapter is separately reviewed and requires an authenticated owner binding. The trusted caller must hold/recheck the existing owner boundary. The
 journal records stop intent before an effect; explicit reconciliation under a
 fresh owner boundary restores only originally active, possibly stopped units.
 """
@@ -22,6 +22,13 @@ spec.loader.exec_module(supervisor)
 UNIT = re.compile(r"fixture-[a-z0-9][a-z0-9-]{0,60}\.(service|timer|path)\Z")
 ATTEMPT = re.compile(r"[a-f0-9]{64}\Z")
 LIMIT = 65536
+# Narrow source-owned scope; not a policy authorization. Never include
+# remote connectivity, charging control, PostgreSQL or host infrastructure.
+SYSTEM_UNITS = frozenset({
+    "ocpp-reports-ingest.service", "ocpp-reports-csms-reader.service",
+    "ocpp-reports-diagnostics-import.timer", "kindle-ftp-import.timer",
+    "kindle-ftp-import.path", "kindle-postbox.service", "kindle-ftp-import.service",
+})
 
 
 def reviewed_plan(plan, allowed, drain_only=(), effect_groups=None):
@@ -29,8 +36,13 @@ def reviewed_plan(plan, allowed, drain_only=(), effect_groups=None):
     return order, digest
 
 
-def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None):
-    """Require the entire reviewed synthetic dependency graph, no extras."""
+def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None, review_binding=None):
+    """Require the entire reviewed dependency graph, no extras."""
+    system_scope = review_binding is not None
+    if system_scope and (not isinstance(review_binding, str)
+                         or not ATTEMPT.fullmatch(review_binding)
+                         or not set(allowed) <= SYSTEM_UNITS):
+        raise ValueError("unknown or unreviewed system unit scope")
     if not isinstance(plan, dict) or not 1 <= len(plan) <= 100 or set(plan) != set(allowed):
         raise ValueError("explicit unit allowlist and dependency graph required")
     if (not isinstance(drain_only, (tuple, list, set, frozenset))
@@ -38,9 +50,11 @@ def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None):
                    or not unit.endswith(".service") for unit in drain_only)
             or len(drain_only) != len(set(drain_only))):
         raise ValueError("exact drain-only service subset required")
+    if system_scope and "kindle-ftp-import.service" in plan and "kindle-ftp-import.service" not in drain_only:
+        raise ValueError("source-reviewed Kindle importer is drain-only")
     graph = {}
     for unit, dependencies in plan.items():
-        if (not isinstance(unit, str) or not UNIT.fullmatch(unit)
+        if (not isinstance(unit, str) or not (unit in SYSTEM_UNITS if system_scope else UNIT.fullmatch(unit))
                 or not isinstance(dependencies, (list, tuple))
                 or any(not isinstance(dep, str) for dep in dependencies)
                 or len(set(dependencies)) != len(dependencies)
@@ -96,6 +110,8 @@ def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None):
     bound = {"graph": graph, "drain_only": sorted(drain_only)} if drain_only or normalized else graph
     if normalized:
         bound["effect_groups"] = normalized
+    if system_scope:
+        bound = {"system_review_sha256": review_binding, "plan": bound}
     return order, supervisor.digest(supervisor.canonical_json(bound)), batches
 
 
@@ -197,7 +213,11 @@ def reconcile(directory, *, attempt, plan, allowed, adapter, proof, drain_only=(
               effect_groups=None):
     """Resume exact journal explicitly; never stop or start an unrelated unit."""
     path = journal_path(directory, attempt)
-    order, plan_digest, batches = reviewed_batches(plan, allowed, drain_only, effect_groups)
+    # Only trusted adapter code may attest a reviewed installed system plan.
+    # Fixture callers retain the exact original digest and behavior.
+    review = getattr(adapter, "review_plan", None)
+    binding = review(plan, allowed, drain_only, effect_groups) if callable(review) else None
+    order, plan_digest, batches = reviewed_batches(plan, allowed, drain_only, effect_groups, binding)
     drain_only = frozenset(drain_only)
     supervisor.recheck(proof)
     record = read_record(path, attempt, order, plan_digest, drain_only, batches)
@@ -269,9 +289,13 @@ class QuietWitness:
 @contextmanager
 def pause(directory, *, attempt, plan, allowed, adapter, proof,
           drain_only=(), drain_timeout=5, effect_groups=None):
-    """Stop only originally active synthetic units, then restore their states."""
+    """Stop only originally active reviewed units, then restore their states."""
     path = journal_path(directory, attempt)
-    order, plan_digest, batches = reviewed_batches(plan, allowed, drain_only, effect_groups)
+    # Only trusted adapter code may attest a reviewed installed system plan.
+    # Fixture callers retain the exact original digest and behavior.
+    review = getattr(adapter, "review_plan", None)
+    binding = review(plan, allowed, drain_only, effect_groups) if callable(review) else None
+    order, plan_digest, batches = reviewed_batches(plan, allowed, drain_only, effect_groups, binding)
     drain_only = frozenset(drain_only)
     if type(drain_timeout) not in (int, float) or not 0 < drain_timeout <= 60:
         raise ValueError("bounded drain timeout required")

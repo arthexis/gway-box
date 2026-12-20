@@ -60,6 +60,33 @@ def main():
         assert (stage / "opt/gway-box/scripts/recovery-opportunity.py").is_file()
         assert not (stage / "var").exists()
         assert "changed=0" in run_runtime().stdout
+        # Stage the larger inactive recovery source closure separately. No
+        # system service, policy, device or owner state may be touched.
+        recovery_stage = tmp / "recovery-stage"
+        recovery_stage.mkdir(mode=0o700)
+        recovery = ["ansible-playbook", "-i", "localhost,",
+                    str(ROOT / "packaging/ansible/install-recovery-runtime.yml"), "--extra-vars",
+                    json.dumps({"box_timer_stage_root": str(recovery_stage), "ansible_python_interpreter": sys.executable})]
+        def run_recovery(*extra):
+            result = subprocess.run([*recovery, *extra], env=env, capture_output=True, text=True, timeout=180)
+            assert result.returncode == 0, result.stdout + "\n" + result.stderr
+            return result
+        assert "changed=0" in run_recovery("--check").stdout
+        assert not list(recovery_stage.iterdir())
+        run_recovery()
+        recovery_prefix = recovery_stage / "opt/gway-box"
+        sources = json.loads(subprocess.check_output([sys.executable, "-B",
+                        str(ROOT / "scripts/check-timer-install-target.py"), "--recovery-runtime-only",
+                        "--stage-root", str(recovery_stage)]))
+        for name in sources:
+            assert (recovery_prefix / name).read_bytes() == (ROOT / name).read_bytes()
+        for module in ("recovery-selected-stage", "recovery-card-writer", "recovery-systemd",
+                       "recovery-system-admission"):
+            subprocess.run([sys.executable, "-B", "-c",
+                           "import runpy,sys; runpy.run_path(sys.argv[1])",
+                           str(recovery_prefix/"scripts"/(module+".py"))], check=True)
+        assert not (recovery_stage / "etc").exists() and not (recovery_stage / "var").exists()
+        assert "changed=0" in run_recovery().stdout
         run()
         installed_policy = stage / "etc/gway-box/recovery-policy.json"
         assert installed_policy.read_bytes() == raw
