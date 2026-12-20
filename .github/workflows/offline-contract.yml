@@ -260,7 +260,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/kindle-postbox
-          ref: 7a08f895b0616e42be00e45856ef27e2b678a740
+          ref: 50c110c82505c8bd81a5c6c0d43fdf1d2eb94c64
           path: acquisition/kindle-boundary
           persist-credentials: false
       - name: Acquire exact public owner dependencies
@@ -268,7 +268,7 @@ jobs:
           test "$(git -C acquisition/remote-boundary rev-parse HEAD)" = 36a01b38fa2c404bbcf3551b80436133fe460bec
           test "$(git -C acquisition/agent-boundary rev-parse HEAD)" = 3416027bc30ca75ca6f257c05c51f70c30eb6df3
           test "$(git -C acquisition/csms-boundary rev-parse HEAD)" = 3792887cd3461a1842a5ccf6f2309f77908739e6
-          test "$(git -C acquisition/kindle-boundary rev-parse HEAD)" = 7a08f895b0616e42be00e45856ef27e2b678a740
+          test "$(git -C acquisition/kindle-boundary rev-parse HEAD)" = 50c110c82505c8bd81a5c6c0d43fdf1d2eb94c64
           mkdir -m 700 "$RUNNER_TEMP/box-boundary-wheels"
           python3 -m pip wheel --disable-pip-version-check --no-cache-dir --wheel-dir "$RUNNER_TEMP/box-boundary-wheels" ./acquisition/csms-boundary
           (cd "$RUNNER_TEMP/box-boundary-wheels" && sha256sum -- *.whl > SHA256SUMS)
