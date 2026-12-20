@@ -183,6 +183,30 @@ without starting or terminating the transient importer. Actual producer/
 FTP-upload completion, installed drop-ins, manager permissions, real
 restart and reboot recovery remain independent owner acceptance gates.
 
+### Coupled service effects
+
+The synthetic quiescence API accepts an optional reviewed mapping
+`effect_groups={anchor: [anchor, peer, ...]}` for persistent service units.
+An owner must establish that stopping and starting this one anchor has exactly
+the declared effect on its group. The unit dependency graph is contracted
+into these disjoint groups before ordering; a contracted cycle, overlapping
+group, drain-only member, uncertain manager or mixed original group state
+defers. Without groups, legacy journal digests and ordering are unchanged.
+
+Before a stop, fsync the entire group stop-intent prefix in one journal
+replacement. Verify all reviewed persistent units against expected states
+before and after effects, and verify the full quiet witness before capture.
+Reconcile only complete durable prefixes, restore a previously active group
+through its anchor alone, and confirm every member. If propagation is
+incomplete and the anchor is still active, leave the journal pending rather
+than restarting it or independently operating a peer. Originally inactive
+groups and transient drain-only services are never started to recreate state.
+
+This models the Reports Ingest/CSMS Reader requires/part-of relationship as
+a reviewed group, with CSMS outside the suspension boundary. It does not
+infer or attest the live manager's propagation outside the reviewed graph,
+install systemd control, establish owner locks or authorize service effects.
+
 ### Remaining production P2 acceptance
 
 - Resolve the proposed 23-resource inventory and nine groups for the installed node,
