@@ -249,3 +249,53 @@ continued writer from invalidating the selected capture.
 - Installed scheduler/runner, resource-pressure admission, transactional media
   publication and operational acceptance remain P3/P4/P5 work or separate explicit
   authorization. Existing gway-001 media, services and nightly timer are untouched.
+
+### Held selected-owner reservation and logical selected staging
+
+`scripts/recovery-owner-reservation.py` binds the existing selected non-root
+Remote/AgentOps admission gate to the existing operator deployment-lock inode.
+It does not install an alternative admission mechanism or initialize/migrate a
+missing Remote ledger. The independently provisioned private state directory
+holds an exclusive durable intent before gate acquisition, a release intent
+before exact-owner thaw, and an immutable token-free terminal receipt. A
+known busy boundary defers; an uncertain acquisition, interrupted capture,
+lost witness or incomplete owner release retains the private active marker.
+It does not automatically thaw or clear uncertain previous attempts.
+The actual Remote/AgentOps integration test exercises that lifecycle with
+disposable owner state and a real SQLite snapshot and restore.
+
+`scripts/recovery-selected-stage.py` adds a trusted Python capture API (no
+CLI or timer installation). It binds a policy digest, exact inventory and group
+graph, owner-source explicit selections, and an independently authenticated
+private approval digest covering all resource and group obligations. Historical
+paths, discovery roots, incomplete approvals and owner adapter mismatches
+defer. Exact selections must be contained in the approved policy include
+scope; possible intersections with exclusions defer instead of silently
+capturing an unfiltered subtree. The complete held admission witness must
+cover all listed owner and system boundaries, installed identity, customer
+impact, pressure and private staging storage; the partial Remote/AgentOps
+adapter above cannot satisfy it alone.
+
+The implementation performs native SQLite capture and independent restore,
+stable-directory round trips, and Git worktree round trips on explicit
+selectors under group-specific held scopes. Other methods require exact
+source-owned trusted capture/restore adapters; a plan cannot provide shell
+commands or implement an owner contract. It checks the capture window,
+bounded runtime, source inode identity, free staging space and group owner
+restore invariants. Group receipts bind capture/restore artifact hashes,
+dependencies and any reconciled quiescence journal. Only after complete
+outer-scope exit and rehashing the group evidence can it record an immutable
+selected-stage execution receipt. This is staged logical resource evidence,
+not whole-box backup admission, install authorization, a media generation,
+or boot verification.
+
+Still required before any live run: authenticate private selections and
+reviewed installed owner adapters; implement the remaining complete admission
+and service reconciliation coordinator including root package exclusion,
+PostgreSQL and each remaining owner-specific resource/restore invariant;
+provide a measured capacity budget and isolated staging; implement and
+verify stable target enrollment, bootable independent-media creation and
+transactional generation publication; wire the reviewed caller into the
+dedicated deployment and approved one-shot timer. Neither of these Python
+modules is a live timer target. Do not run them against real node data on the
+basis of fixture evidence or use the old legacy backup path.
