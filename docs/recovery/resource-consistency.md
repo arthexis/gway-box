@@ -130,7 +130,10 @@ hook is installed. A reconciled journal is never an authorization token.
 The private PostgreSQL adapter now also captures globals via native
 `pg_dumpall --globals-only --no-role-passwords`. A separate disposable cluster
 integration restores roles and memberships before the native database archive
-and checks actual ownership, ACL, membership and data. Password verifiers are
+and checks actual ownership, ACL, membership, grantor and data. The fixture initializes
+the same bootstrap role on the destination and reconciles only its exact
+already-existing CREATE ROLE statement in a separate private replay copy; the
+original dump is preserved and all remaining SQL errors fail the test. Password verifiers are
 deliberately excluded from this method: the protected credential/identity capture
 and restore contract remains necessary for operational recovery. Globals and
 database captures need an owner consistency boundary; neither successful dump

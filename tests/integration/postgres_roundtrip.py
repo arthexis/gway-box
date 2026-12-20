@@ -85,12 +85,25 @@ def main():
             second_data, second_sock = root / "second-data", root / "second-socket"
             second_sock.mkdir(mode=0o700)
             second_port = 55433
-            run("initdb", "-D", second_data, "--auth=trust", "--username=fixture_restore", "--no-locale")
+            run("initdb", "-D", second_data, "--auth=trust", "--username=fixture_owner", "--no-locale")
             run("pg_ctl", "-D", second_data, "-l", root / "second-postgres.log",
                 "-o", f"-c listen_addresses='' -k {second_sock} -p {second_port}", "-w", "start")
             try:
-                second = ("-h", second_sock, "-p", second_port, "-U", "fixture_restore")
-                run("psql", *second, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", globals_path)
+                second = ("-h", second_sock, "-p", second_port, "-U", "fixture_owner")
+                # Preserve the bootstrap grantor identity (OID 10) on the
+                # disposable destination. pg_dumpall emits CREATE ROLE for
+                # that already-existing role, too. Reconcile only that exact
+                # known duplicate, preserving ALTER ROLE and all grants;
+                # fail on any other SQL error. Never alter the captured dump.
+                bootstrap = b"CREATE ROLE fixture_owner;\n"
+                raw = globals_path.read_bytes()
+                lines = raw.splitlines(keepends=True)
+                assert lines.count(bootstrap) == 1, "unexpected bootstrap role declaration"
+                replay = stage / "fixture-globals-replay.sql"
+                fd = os.open(replay, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    out.write(b"".join(line for line in lines if line != bootstrap))
+                run("psql", *second, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", replay)
                 run("createdb", *second, "-O", "fixture_owner", "owned_restored")
                 run("pg_restore", *second, "-d", "owned_restored", "--exit-on-error", acl_archive)
                 checked = run("psql", *second, "-d", "owned_restored", "-At", "-c",
@@ -99,6 +112,11 @@ def main():
                     "pg_has_role('fixture_member', 'fixture_reader', 'MEMBER') "
                     "FROM pg_class WHERE oid = 'sample'::regclass;", capture=True).stdout.strip()
                 assert checked == "fixture_owner|t|t", checked
+                grantor = run("psql", *second, "-d", "owned_restored", "-At", "-c",
+                    "SELECT pg_get_userbyid(grantor) FROM pg_auth_members "
+                    "WHERE roleid = 'fixture_reader'::regrole AND member = 'fixture_member'::regrole;",
+                    capture=True).stdout.strip()
+                assert grantor == "fixture_owner", grantor
                 assert run("psql", *second, "-d", "owned_restored", "-At", "-c",
                            "SELECT value FROM sample;", capture=True).stdout.strip() == "after"
             finally:
