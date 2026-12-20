@@ -219,6 +219,16 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
         if digest(base)!=plan["base_sha256"]:
             raise Deferred("reviewed base content differs")
         card.boot_references(base_root,base_firmware,enrollment)
+        # The authenticated budget must cover simultaneous capture, restored
+        # staging, assembled base/overlays and owner temporary peak. Recheck
+        # measured capacity after hashing the actual base and before the first
+        # reservation/group effect.
+        projection=budget.verify_projection(bindings,base,workspace)
+        measured=budget.observe(workspace,binding=workspace_binding,initial=True)
+        if (projection.get("projection_verified") is not True
+                or any(measured.get(k) is not True for k in ("initial_budget_verified",
+                         "resource_pressure_clear","private_staging_storage_verified"))):
+            raise Deferred("staging generation projection unavailable")
         unmounted()
         token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)

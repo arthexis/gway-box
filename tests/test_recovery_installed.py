@@ -35,6 +35,7 @@ class InstalledTests(unittest.TestCase):
                            system_reviews={})
         self.refresh()
         self.calls=[]
+        self.legacy_check=lambda:True
         for module in (installed.coordinator,installed.selected):
             clock=patch.object(module,"datetime",wraps=datetime)
             clock.start().now.side_effect=lambda *args:f.now
@@ -74,13 +75,33 @@ class InstalledTests(unittest.TestCase):
     def dispatch(self):
         return installed._dispatch(self.bundle,self.f.f.kw["policy_raw"],self.provider,self.pin,
               self.bundle["review"]["mode"],now=self.f.now,slot_directory=self.slot,
-              loader=self.loader,execute=self.execute)
+              loader=self.loader,execute=self.execute,legacy_check=self.legacy_check)
 
     def scheduled(self):
         self.f.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
         self.bundle["review"].update(mode="scheduled",
              request_id=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32])
         self.refresh()
+
+    def test_live_legacy_blocks_before_claim_or_provider(self):
+        self.scheduled()
+        def blocked():
+            raise ValueError("legacy enabled")
+        self.legacy_check=blocked
+        with self.assertRaisesRegex(ValueError,"legacy enabled"):
+            self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(list(self.slot.iterdir()),[])
+
+    def test_malformed_projection_blocks_before_provider(self):
+        self.scheduled()
+        for row in self.bundle["review"]["budget"]["capacity_projection"]["resources"].values():
+            row["temporary_bytes"]=-1
+        self.refresh()
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(list(self.slot.iterdir()),[])
 
     def test_manual_dispatch_real_coordinator(self):
         outcome=self.dispatch()
@@ -167,7 +188,7 @@ class InstalledTests(unittest.TestCase):
                 "review":sf.review,"sha256":sf.pin,"drain_timeout":5}}
             bindings=installed.selected._review(self.bundle["inventory"],self.bundle["dependencies"],
                           self.bundle["selection"],self.bundle["approval"],self.bundle["review"]["approval_sha256"])
-            authority=installed._authorities(self.bundle,bindings,self.builder)
+            authority=installed._authorities(self.bundle,bindings,self.builder,self.legacy_check)
             with authority["group_scope_factory"]("reports-replay",sf.root,"b"*64,
                                       fixture.Proof({"root_package_lock_held":True})) as proof:
                 self.assertTrue(proof.recheck())

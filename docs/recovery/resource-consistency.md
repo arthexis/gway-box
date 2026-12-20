@@ -495,3 +495,47 @@ and fixed future unit rendering. The installed root/media provider and
 owner-selected private resource contracts still need real independently
 reviewed evidence; a populated card or absence of an independent prior
 generation blocks media acceptance. No live node or card was accessed here.
+
+### Installed topology and admission corrections
+
+The Reports diagnostics import service is a mandatory drain-only oneshot
+whenever it is in the reviewed system group; the graph must contain its
+timer, with the exact timer-to-importer edge. Kindle likewise requires both
+its timer and path triggers. Stop the triggers before waiting for an active
+importer to finish naturally; never stop or restart the importer itself.
+The coupled Reports ingest and reader still require the exact reviewed
+effect group and installed unit hashes. Review schema 2 supports an explicit
+`absent_optional_wants: ["tmp.mount"]` exception only for that fixed optional
+dependency: it must still be absent, inactive, have no fragment/drop-ins or
+pending daemon reload, and have no strong or conflict edge. A loaded unit,
+changed topology or unreviewed absence fails closed. Schema 1 has no
+exception. Recheck the topology after each effect as well as before it.
+
+The installed resource budget requires an exact capacity projection for
+every selected resource: capture bytes/inodes, restore bytes/inodes,
+temporary peak bytes/inodes, plus reviewed metadata bytes/inodes. The
+coordinator checks the actual base manifests, conservatively counts both
+the restored staging and assembled copies, rounds allocation per entry,
+and verifies the measured initial capacity plus reserve before reservation
+or capture. This is a reviewed peak budget, not a filesystem quota or a
+guarantee about unbounded owner output.
+
+PSI remains the default. For a host with unavailable PSI an owner may
+explicitly review `pressure_mode: "activity"` and independent
+`activity_limits`: cpu_busy_pct, cpu_iowait_pct, disk_busy_pct, disk_queue,
+runnable_per_cpu, blocked_tasks, major_faults_per_second,
+swap_pages_per_second, direct_reclaim_pages_per_second. This is not PSI
+stall time or an equivalent conversion. The admission checks actual
+per-CPU, task, memory paging/reclaim and all visible block counters in
+short monotonic windows, root/staging block identity, available memory,
+topology and resets; unavailable or excessive activity defers. It never
+automatically falls back or mixes PSI thresholds. This does not replace
+owner power, customer-impact, or media evidence.
+
+The installed dispatch also independently checks the fixed legacy gway-001
+backup timer/service are inactive, retired and without an unexpected
+trigger before claim/provider import and at held root checks. An enabled
+or elapsed timer fails closed. Box does not disable, mask or stop those
+units itself. The new one-shot plan remains review-only until separately
+authorized and installed; neither this guard nor an inactive runtime
+constitutes operational acceptance.

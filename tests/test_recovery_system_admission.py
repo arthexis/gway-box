@@ -114,5 +114,124 @@ class BudgetTests(unittest.TestCase):
             self.observe(binding=(0,0))
 
 
+class ActivityTests(unittest.TestCase):
+    """Deterministic kernel-counter fixtures: no actual pressure is generated."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.stage=Path(self.tmp.name).resolve()
+        self.t=100.0
+        self.cpu=[1000,0,500,8000,100,0,0,0]
+        self.vm={"pgmajfault":10,"pswpin":0,"pswpout":0,"pgscan_direct":0}
+        self.devnos=sorted({(os.major(d),os.minor(d)) for d in
+                           (self.stage.stat().st_dev,os.stat("/").st_dev)})
+        self.disk_busy=100
+        self.disk_weight=200
+        self.inflight=0
+        self.running=1
+        self.blocked=0
+        self.advance_hook=lambda:None
+        self.limits={"cpu_busy_pct":60,"cpu_iowait_pct":10,"disk_busy_pct":60,
+                     "disk_queue":3,"runnable_per_cpu":3,"blocked_tasks":0,
+                     "major_faults_per_second":5,"swap_pages_per_second":0,
+                     "direct_reclaim_pages_per_second":0}
+        self.fs=SimpleNamespace(f_bavail=100000, f_frsize=512, f_favail=10000)
+        self.kw={"min_memory_bytes":1024,"required_bytes":1000,"reserve_bytes":100,
+                 "required_inodes":10,"reserve_inodes":5}
+        self.budget=system.ResourceBudget(**self.kw,pressure_mode="activity",activity_limits=self.limits)
+
+    def read(self,path):
+        if path=="/proc/meminfo":
+            return "MemAvailable: 2048 kB\n"
+        if path=="/proc/stat":
+            return ("cpu0 "+" ".join(str(v) for v in self.cpu)+"\n"
+                    +f"procs_running {self.running}\nprocs_blocked {self.blocked}\n")
+        if path=="/proc/vmstat":
+            return "\n".join(f"{k} {v}" for k,v in self.vm.items())+"\n"
+        if path=="/proc/diskstats":
+            return "\n".join(f"{a} {b} disk{i} 1 0 1 0 1 0 1 0 {self.inflight} {self.disk_busy} {self.disk_weight}"
+                             for i,(a,b) in enumerate(self.devnos))+"\n"
+        raise system.Deferred("PSI unavailable")
+
+    def advance(self,seconds):
+        self.t+=seconds
+        self.cpu=[v+d for v,d in zip(self.cpu,[10,0,10,80,0,0,0,0])]
+        self.disk_busy+=100
+        self.disk_weight+=100
+        self.advance_hook()
+
+    def observe(self,**kw):
+        return self.budget.observe(self.stage,read=self.read,statvfs=lambda _:self.fs,
+                 clock=lambda:self.t,sleep=self.advance,**kw)
+
+    def test_explicit_alternative_without_psi(self):
+        first=self.observe(initial=True)
+        self.assertEqual(first["pressure_mode"],"activity")
+        self.assertTrue(first["resource_pressure_clear"])
+        self.assertFalse(first["whole_box_admitted"])
+        self.t+=0.1
+        self.assertTrue(self.observe(binding=first["staging_binding"])["resource_pressure_clear"])
+        self.advance(1.1)
+        self.assertTrue(self.observe()["resource_pressure_clear"])
+        self.advance(5)
+        before=self.t
+        self.assertTrue(self.observe()["resource_pressure_clear"])
+        self.assertGreater(self.t,before+1)
+
+    def test_absent_psi_does_not_fall_back(self):
+        self.budget=system.ResourceBudget(**self.kw,cpu_some_avg10=30,io_some_avg10=20,
+                        io_full_avg10=10,memory_full_avg10=5)
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+        with self.assertRaises(ValueError):
+            system.ResourceBudget(**self.kw,pressure_mode="activity",activity_limits=self.limits,
+                                  cpu_some_avg10=30)
+
+    def test_cpu_activity_limit(self):
+        self.advance_hook=lambda:self.cpu.__setitem__(0,self.cpu[0]+1000)
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+
+    def test_paging_disk_and_blocked_tasks(self):
+        self.advance_hook=lambda:self.vm.__setitem__("pswpout",1)
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+        self.advance_hook=lambda:setattr(self,"disk_weight",self.disk_weight+100000)
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+        self.advance_hook=lambda:None
+        self.blocked=1
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+
+    def test_counter_reset_or_topology_change_rejected_even_during_cache(self):
+        self.observe(initial=True)
+        self.t+=0.1
+        self.cpu[0]=0
+        with self.assertRaises(system.Deferred): self.observe()
+        self.cpu[0]=100000
+        self.devnos=[]
+        with self.assertRaises(system.Deferred): self.observe()
+
+    def test_missing_memory_activity_or_block_binding_denied(self):
+        self.vm.pop("pgscan_direct")
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+        self.vm["pgscan_direct"]=0
+        self.devnos=[(99999,99999)]
+        with self.assertRaises(system.Deferred): self.observe(initial=True)
+
+    def test_projection_requires_exact_complete_resource_and_peak(self):
+        row={"capture_bytes":100,"restore_bytes":200,"temporary_bytes":300,
+             "capture_inodes":2,"restore_inodes":3,"temporary_inodes":4}
+        projection={"resources":{"a":row},"metadata_bytes":100,"metadata_inodes":2}
+        config={**self.kw,"required_bytes":1000000,"required_inodes":1000}
+        budget=system.ResourceBudget(**config,pressure_mode="activity",activity_limits=self.limits,
+                                    capacity_projection=projection)
+        base={"root":{"bytes":1000,"entries":3},"firmware":{"bytes":500,"entries":4}}
+        result=budget.verify_projection({"a":{}},base,self.stage,statvfs=lambda _:self.fs)
+        self.assertEqual(result["minimum_projected_inodes"],21)
+        self.assertEqual(result["minimum_projected_bytes"],2400+21*512)
+        with self.assertRaises(system.Deferred):
+            budget.verify_projection({"a":{},"b":{}},base,self.stage,statvfs=lambda _:self.fs)
+        budget.required_bytes=1000
+        with self.assertRaises(system.Deferred):
+            budget.verify_projection({"a":{}},base,self.stage,statvfs=lambda _:self.fs)
+
+
 if __name__ == "__main__":
     unittest.main()

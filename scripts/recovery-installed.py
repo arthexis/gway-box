@@ -40,7 +40,7 @@ digest=coordinator.digest
 # A source-owned group may only suspend its own documented candidates.
 SYSTEM_GROUPS={
     "reports-replay":{"ocpp-reports-ingest.service","ocpp-reports-csms-reader.service",
-                      "ocpp-reports-diagnostics-import.timer"},
+                      "ocpp-reports-diagnostics-import.timer","ocpp-reports-diagnostics-import.service"},
     "kindle-replay":{"kindle-ftp-import.timer","kindle-ftp-import.path",
                      "kindle-postbox.service","kindle-ftp-import.service"},
 }
@@ -122,6 +122,10 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             raise Deferred("exact private recovery paths required")
     inventory,dependencies,selection,approval=(bundle[k] for k in ("inventory","dependencies","selection","approval"))
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    # Pure review validation before any provider import, slot claim or unit
+    # effect. Actual base hashes/space are verified again by the coordinator.
+    budget=coordinator.system.ResourceBudget(**review["budget"])
+    budget.validate_projection(bindings)
     if (review.get("inventory_sha256")!=digest(inventory) or review.get("dependencies_sha256")!=digest(dependencies)
             or review.get("selection_sha256")!=digest(selection) or review.get("assembly_plan_sha256")!=digest(bundle["plan"])
             or review.get("enrollment_sha256")!=coordinator.card.media.digest(coordinator.card.media.normalize_enrollment(bundle["enrollment"]))):
@@ -191,7 +195,7 @@ class Combined:
         return True
 
 
-def _authorities(bundle,bindings,builder):
+def _authorities(bundle,bindings,builder,legacy_check):
     # Provider contract: factory validates installed provenance and constructs
     # callbacks only. No effects until entering the held owner scopes.
     authority=builder(selected._freeze(bundle))
@@ -207,6 +211,16 @@ def _authorities(bundle,bindings,builder):
         raise Deferred("complete installed resource contracts missing")
     adapters={name:selected.SelectedOwnerAdapter(bindings[name]["owner"],bindings[name]["method"],
                       digest(bindings[name]),fn) for name,fn in captures.items()}
+
+    @contextmanager
+    def rootscope(pins):
+        with authority["root_scope"](pins) as root:
+            class Held:
+                def recheck(self):
+                    if legacy_check() is not True:
+                        raise Deferred("legacy backup exclusion unavailable")
+                    return root.recheck()
+            yield Held()
 
     @contextmanager
     def groupscope(name,directory,attempt,held):
@@ -229,20 +243,22 @@ def _authorities(bundle,bindings,builder):
                          drain_only=review["drain_only"],effect_groups=review["effect_groups"],
                          drain_timeout=row["drain_timeout"]) as quiet:
                     yield Combined(combined,quiet)
-    return {**{k:authority[k] for k in ("root_scope","media_scope","assembled_verifier")},
+    return {"root_scope":rootscope, **{k:authority[k] for k in ("media_scope","assembled_verifier")},
             "group_scope_factory":groupscope,"verifiers":verifiers,"owner_adapters":adapters}
 
 
 def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_directory,
-              loader,execute):
+              loader,execute,legacy_check):
     bindings=_validate(bundle,policy_raw,provider_raw,mode)
     gate=_gate(bundle,policy_raw,mode,now)
+    if legacy_check() is not True:
+        raise Deferred("legacy backup exclusion unavailable")
     review=bundle["review"]
     if gate is not None:
         opportunity.claim_dispatch(slot_directory,slot=gate["opportunity_id"],
              policy_sha256=review["policy_sha256"],estimated_seconds=review["estimated_seconds"],
              dispatch_sha256=dispatch_sha256,request_id=review["request_id"])
-    authority=_authorities(bundle,bindings,loader(provider_raw))
+    authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check)
     options={k:bundle[k] for k in ("inventory","dependencies","selection","approval","plan",
                     "enrollment","state","workspace","base_root","base_firmware","owner_import_paths")}
     return execute(**options,**authority,review=review,review_sha256=digest(review),policy_raw=policy_raw)
@@ -266,7 +282,8 @@ def _installed_inputs(pin,mode):
 def run(pin,mode):
     bundle,policy_raw,provider_raw=_installed_inputs(pin,mode)
     return _dispatch(bundle,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
-                     slot_directory=OPPORTUNITIES,loader=_provider,execute=coordinator.execute_recovery)
+                     slot_directory=OPPORTUNITIES,loader=_provider,execute=coordinator.execute_recovery,
+                     legacy_check=systemd.verify_legacy_inactive)
 
 
 def _timer_plan(bundle,policy_raw,pin,now):

@@ -26,9 +26,14 @@ LIMIT = 65536
 # remote connectivity, charging control, PostgreSQL or host infrastructure.
 SYSTEM_UNITS = frozenset({
     "ocpp-reports-ingest.service", "ocpp-reports-csms-reader.service",
-    "ocpp-reports-diagnostics-import.timer", "kindle-ftp-import.timer",
+    "ocpp-reports-diagnostics-import.timer", "ocpp-reports-diagnostics-import.service",
+    "kindle-ftp-import.timer",
     "kindle-ftp-import.path", "kindle-postbox.service", "kindle-ftp-import.service",
 })
+SYSTEM_DRAIN_TRIGGERS = {
+    "ocpp-reports-diagnostics-import.service": frozenset({"ocpp-reports-diagnostics-import.timer"}),
+    "kindle-ftp-import.service": frozenset({"kindle-ftp-import.timer", "kindle-ftp-import.path"}),
+}
 
 
 def reviewed_plan(plan, allowed, drain_only=(), effect_groups=None):
@@ -50,8 +55,8 @@ def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None, review_bi
                    or not unit.endswith(".service") for unit in drain_only)
             or len(drain_only) != len(set(drain_only))):
         raise ValueError("exact drain-only service subset required")
-    if system_scope and "kindle-ftp-import.service" in plan and "kindle-ftp-import.service" not in drain_only:
-        raise ValueError("source-reviewed Kindle importer is drain-only")
+    if system_scope and set(plan) & (set(SYSTEM_DRAIN_TRIGGERS) - set(drain_only)):
+        raise ValueError("source-reviewed importer is drain-only")
     graph = {}
     for unit, dependencies in plan.items():
         if (not isinstance(unit, str) or not (unit in SYSTEM_UNITS if system_scope else UNIT.fullmatch(unit))
@@ -61,6 +66,13 @@ def reviewed_batches(plan, allowed, drain_only=(), effect_groups=None, review_bi
                 or not set(dependencies) <= set(plan) or unit in dependencies):
             raise ValueError("invalid synthetic unit dependency")
         graph[unit] = sorted(dependencies)
+    if system_scope:
+        for target, triggers in SYSTEM_DRAIN_TRIGGERS.items():
+            if target in graph or triggers.intersection(graph):
+                if (target not in graph or target not in drain_only
+                        or not triggers <= set(graph)
+                        or any(target not in graph[trigger] for trigger in triggers)):
+                    raise ValueError("reviewed trigger must stop before its drain-only importer")
     order = []
     while len(order) < len(graph):
         ready = sorted(unit for unit in graph if unit not in order
