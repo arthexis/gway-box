@@ -66,6 +66,62 @@ def main():
             else:
                 raise AssertionError("existing archive was not protected")
             print("PostgreSQL offline archive/restore round-trip passed")
+            # Exercise native globals and ownership/ACL restoration on a
+            # different empty, disposable local cluster. No real passwords
+            # are introduced or exported.
+            run("psql", *connect, "-d", "original", "-v", "ON_ERROR_STOP=1", "-c",
+                "CREATE ROLE fixture_reader NOLOGIN; "
+                "CREATE ROLE fixture_member LOGIN; "
+                "GRANT fixture_reader TO fixture_member; "
+                "GRANT SELECT ON sample TO fixture_reader;")
+            globals_path = stage / "globals.sql"
+            globals_receipt = module.snapshot_globals(sock, port, "fixture_owner",
+                "original", globals_path, args.bindir)
+            assert globals_receipt["globals_included"]
+            assert not globals_receipt["role_passwords_included"]
+            assert not globals_receipt["restore_tested"]
+            acl_archive = stage / "owned.dump"
+            module.snapshot(sock, port, "fixture_owner", "original", acl_archive, args.bindir)
+            second_data, second_sock = root / "second-data", root / "second-socket"
+            second_sock.mkdir(mode=0o700)
+            second_port = 55433
+            run("initdb", "-D", second_data, "--auth=trust", "--username=fixture_owner", "--no-locale")
+            run("pg_ctl", "-D", second_data, "-l", root / "second-postgres.log",
+                "-o", f"-c listen_addresses='' -k {second_sock} -p {second_port}", "-w", "start")
+            try:
+                second = ("-h", second_sock, "-p", second_port, "-U", "fixture_owner")
+                # Preserve the bootstrap grantor identity (OID 10) on the
+                # disposable destination. pg_dumpall emits CREATE ROLE for
+                # that already-existing role, too. Reconcile only that exact
+                # known duplicate, preserving ALTER ROLE and all grants;
+                # fail on any other SQL error. Never alter the captured dump.
+                bootstrap = b"CREATE ROLE fixture_owner;\n"
+                raw = globals_path.read_bytes()
+                lines = raw.splitlines(keepends=True)
+                assert lines.count(bootstrap) == 1, "unexpected bootstrap role declaration"
+                replay = stage / "fixture-globals-replay.sql"
+                fd = os.open(replay, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    out.write(b"".join(line for line in lines if line != bootstrap))
+                run("psql", *second, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", replay)
+                run("createdb", *second, "-O", "fixture_owner", "owned_restored")
+                run("pg_restore", *second, "-d", "owned_restored", "--exit-on-error", acl_archive)
+                checked = run("psql", *second, "-d", "owned_restored", "-At", "-c",
+                    "SELECT pg_get_userbyid(relowner), "
+                    "has_table_privilege('fixture_reader', 'sample', 'SELECT'), "
+                    "pg_has_role('fixture_member', 'fixture_reader', 'MEMBER') "
+                    "FROM pg_class WHERE oid = 'sample'::regclass;", capture=True).stdout.strip()
+                assert checked == "fixture_owner|t|t", checked
+                grantor = run("psql", *second, "-d", "owned_restored", "-At", "-c",
+                    "SELECT pg_get_userbyid(grantor) FROM pg_auth_members "
+                    "WHERE roleid = 'fixture_reader'::regrole AND member = 'fixture_member'::regrole;",
+                    capture=True).stdout.strip()
+                assert grantor == "fixture_owner", grantor
+                assert run("psql", *second, "-d", "owned_restored", "-At", "-c",
+                           "SELECT value FROM sample;", capture=True).stdout.strip() == "after"
+            finally:
+                run("pg_ctl", "-D", second_data, "-m", "fast", "-w", "stop")
+            print("PostgreSQL globals, roles, membership, owner and ACL restore passed")
             # A coupled application fixture: both stores encode the same
             # committed epoch. All fixture writes use one shared boundary.
             sqlite_snapshot = load("snapshot-sqlite")

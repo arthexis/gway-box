@@ -57,8 +57,10 @@ def main():
         lock=root/"csms-deploy.lock"
         lock.touch(mode=0o600)
         source={}
+        source_root=root/"scope-sources"
+        source_root.mkdir(mode=0o700)
         for name in ("codex","execution"):
-            source[name]=root/(name+".db")
+            source[name]=source_root/(name+".db")
             with closing(sqlite3.connect(source[name])) as db,db:
                 db.execute("CREATE TABLE fixture(thread TEXT,turn TEXT)")
                 db.execute("INSERT INTO fixture VALUES ('fixture-thread','fixture-turn')")
@@ -131,6 +133,33 @@ def main():
             receipt=coordinated.capture_fixture_set(root/"group",captures,boundary=boundary(),verify_restored=verify)
             assert receipt["fixture_restore_invariant_verified"] and not receipt["production_last_good"]
             assert (root/"group/receipt.json").is_file()
+            # Exercise the selected graph supervisor using the actual held
+            # owner context, not an independent fixture reservation.
+            supervisor=load("recovery-supervisor")
+            inventory={"schema_version":1,"box_id":"gway-fixture-owner",
+                "resources":[{"id":name,"owner":"agentops","method":"sqlite","scope":"disposable owner store"}
+                             for name in source],
+                "groups":[{"id":"developer-continuation","members":list(source),
+                           "required_evidence":"same restored thread and turn"}],
+                "unresolved":["production owner resources not asserted"]}
+            dependencies={"schema_version":1,"box_id":inventory["box_id"],
+                          "groups":[{"id":"developer-continuation","requires":[]}]}
+            def scope(directory,attempt):
+                return gate.owner_scope_fixture(token,jobs=jobs,dispatch_root=dispatch,
+                            background_root=tasks,broker_state_dir=broker)
+            def coupled(paths,requires):
+                blocked()
+                assert not requires
+                results=[]
+                for path in paths.values():
+                    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1",uri=True)) as db:
+                        results.append(db.execute("SELECT thread,turn FROM fixture").fetchall())
+                return results==[[("fixture-thread","fixture-turn")]]*2
+            staged=supervisor.stage_fixture_generation(root/"graph",source_root=source_root,
+                inventory=inventory,dependencies=dependencies,sources=source,owner_adapters={},
+                scopes={"developer-continuation":scope},verifiers={"developer-continuation":coupled})
+            assert staged["fixture_selected_graph_verified"] and not staged["backup_admitted"]
+            assert (root/"graph/receipt.json").is_file()
             # Actual CSMS owner adapter composes schema handoff while held.
             def active_storage(**kwargs):
                 # Both the Remote/AgentOps context and the canonical CSMS

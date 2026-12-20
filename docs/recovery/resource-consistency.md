@@ -92,3 +92,75 @@ supervision, a database snapshot/replay guarantee, whole-system metadata
 coverage, or production last-good promotion. Required captures still need
 their actual owner boundary and coupled restore invariant; activation and
 physical acceptance remain disabled.
+
+## P2 fixture generation orchestration and durable reconciliation
+
+The selected-resource supervisor is in `scripts/recovery-supervisor.py`. It accepts
+the existing inventory/dependency schemas, explicitly bound native resource paths,
+trusted owner Python adapters, held owner scope factories and group restore
+invariants. Preflight rejects missing or extra resources, groups, adapters and
+invariants, wrong owners/methods, overlapping native paths and real node identities.
+The fixture source root and staging parent must be private; no executable callback
+is accepted from plan JSON. This is a disposable Python fixture API, not the
+installed CLI or a live backup admission path.
+
+The supervisor captures and independently restores SQLite, stable trees and
+ordinary Git worktrees, and composes owner-specific methods through explicitly
+reviewed adapters. It checks the actual staged artifact and restored output hashes,
+requires a fresh held owner proof, requires the complete restored dependency-group
+invariant, and rechecks contents and prior group receipts before sealing.
+The seal binds exact inventory/graph digests, all group receipts and any group
+quiescence journal. Incomplete attempts remain unsealed; no existing generation,
+last-good index, media or historical receipt is replaced. Successful fixture
+outputs explicitly do not attest production inventory completion, admission,
+installed restoration, install authorization or boot.
+
+`scripts/recovery-quiescence.py` exercises narrow dependency-aware suspension and
+durable reconciliation using **only synthetic fixture units** and an injected
+manager. The exact reviewed dependency graph and allowlist are required. It
+observes and records all original states before any effect, stops active triggers
+and dependent units first, durably records stop intent before each stop, and
+restores only the originally active possibly stopped units in dependency order.
+Unknown state, lost owner proof, an unexpected transition, changed journal identity
+or uncertain start defers. Explicit reconciliation of a pending attempt requires
+the same plan and attempt digest plus a fresh held owner proof. A process-exit
+fixture verifies that the journal is retained; no production service or startup
+hook is installed. A reconciled journal is never an authorization token.
+
+The private PostgreSQL adapter now also captures globals via native
+`pg_dumpall --globals-only --no-role-passwords`. A separate disposable cluster
+integration restores roles and memberships before the native database archive
+and checks actual ownership, ACL, membership, grantor and data. The fixture initializes
+the same bootstrap role on the destination and reconciles only its exact
+already-existing CREATE ROLE statement in a separate private replay copy; the
+original dump is preserved and all remaining SQL errors fail the test. Password verifiers are
+deliberately excluded from this method: the protected credential/identity capture
+and restore contract remains necessary for operational recovery. Globals and
+database captures need an owner consistency boundary; neither successful dump
+alone claims a coherent application restore. The fixture preserves the prior
+coupled SQLite/PostgreSQL divergence test.
+
+The actual-pinned Remote/AgentOps owner integration also exercises the selected
+graph supervisor with two real SQLite round trips under the existing owner scope,
+without a second reservation. Regression coverage includes absent adapter,
+wrong owner, digest and dependency mutation, coupled divergence, scope failure,
+pre-effect intent, proof loss, process exit and restart failure.
+
+### Remaining production P2 acceptance
+
+- Resolve the proposed 23-resource inventory and nine groups for the installed node,
+  including actual native DB selections, exact owner-protected identities/secrets,
+  Codex/AgentOps state, boot/root and operational receipts; bind each to a reviewed
+  method and cross-resource/replay evidence. A fixture seal is not that inventory.
+- Review and implement the actual owner-approved service/trigger allowlist and
+  system/user-manager adapter (including reboot recovery ownership), Reports
+  Ingest/CSMS Reader/diagnostics and Kindle/postbox queue/replay contracts; measure
+  bounded impact and preserve critical connectivity and charging. Do not suspend
+  PostgreSQL/CSMS by default. No real units have been stopped here.
+- Verify the actual protected PostgreSQL credential/role restore and owner-specific
+  databases/worktrees/metadata including mixed ownership and portable UID mapping.
+  Integrate real owner artifacts and immutable source objects; keep unresolved
+  required resources deferred rather than allowing omissions.
+- Installed scheduler/runner, resource-pressure admission, transactional media
+  publication and operational acceptance remain P3/P4/P5 work or separate explicit
+  authorization. Existing gway-001 media, services and nightly timer are untouched.
