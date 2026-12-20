@@ -23,6 +23,7 @@
   loop:
     - scripts/gway-box.py
     - scripts/recovery-timer.py
+    - scripts/recovery-opportunity.py
     - scripts/recovery-schedule.py
     - scripts/recovery-policy.py
     - docs/recovery/policy-v1.schema.json

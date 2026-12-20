@@ -57,6 +57,9 @@ class TimerTests(unittest.TestCase):
         self.assertIn("backup run --policy /etc/gway-box/recovery-policy.json", service)
         self.assertIn("--scheduled-date 2026-12-20", service)
         self.assertIn("--policy-sha256 " + timer.digest(self.raw()), service)
+        self.assertIn("--opportunity-state-directory /var/lib/gway-box-opportunities", service)
+        self.assertIn("StateDirectoryMode=0700", service)
+        self.assertIn("PrivateDevices=yes", service)
         unit = plan["units"]["gway-box-backup.timer"]
         for line in ("Persistent=false", "AccuracySec=1s", "RandomizedDelaySec=0", "WakeSystem=false"):
             self.assertIn(line, unit)
@@ -142,6 +145,39 @@ class TimerTests(unittest.TestCase):
             self.assertEqual(self.invoke(["backup", "run", *common, *selector], self.start)[0], 2)
             self.assertEqual(path.read_bytes(), raw)
             self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_scheduled_run_persists_only_eligible_deferral_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state = root / "opportunities"
+            state.mkdir(mode=0o700)
+            policy = root / "policy.json"
+            policy.write_bytes(self.raw())
+            args = ["backup", "run", "--policy", str(policy), "--estimated-seconds", "3600",
+                    "--scheduled-date", self.day, "--policy-sha256", timer.digest(self.raw()),
+                    "--opportunity-state-directory", str(state)]
+            self.assertEqual(self.invoke(args, self.before)[0], 3)
+            self.assertEqual(list(state.iterdir()), [])
+            first_code, first = self.invoke(args, self.start)
+            self.assertEqual(first_code, 3)
+            self.assertFalse(first["admitted"])
+            self.assertTrue(first["opportunity_recorded"])
+            self.assertEqual(first["opportunity_outcome"], "recorded")
+            files = list(state.iterdir())
+            self.assertEqual(len(files), 1)
+            raw = files[0].read_bytes()
+            self.assertEqual(self.invoke(args, self.start)[1]["opportunity_outcome"], "already-recorded")
+            # Re-rendering the same opening after a policy change does not
+            # create a different opportunity or erase the original receipt.
+            self.policy["schedule"]["window_end"] = "17:00"
+            policy.write_bytes(self.raw())
+            args[args.index("--policy-sha256") + 1] = timer.digest(self.raw())
+            code, conflict = self.invoke(args, self.start)
+            self.assertEqual(code, 3)
+            self.assertEqual(conflict["reason"], "opportunity-state-unavailable")
+            self.assertFalse(conflict["opportunity_recorded"])
+            self.assertEqual(list(state.iterdir()), files)
+            self.assertEqual(files[0].read_bytes(), raw)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd calendar parser unavailable")
     def test_native_calendar_parser(self):

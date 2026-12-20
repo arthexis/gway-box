@@ -66,6 +66,7 @@ def main(argv=None):
             selector.add_argument("--scheduled-daily", action="store_true")
         if args[1] == "run":
             parser.add_argument("--policy-sha256")
+            parser.add_argument("--opportunity-state-directory", type=Path)
         options = parser.parse_args(args[2:])
         try:
             with options.policy.open("rb") as stream:
@@ -82,6 +83,8 @@ def main(argv=None):
             gate = None
             if args[1] == "run":
                 scheduled = options.scheduled_date is not None or options.scheduled_daily
+                if options.opportunity_state_directory is not None and not scheduled:
+                    raise ValueError("opportunity state requires a scheduled invocation")
                 if scheduled != (options.policy_sha256 is not None):
                     raise ValueError("schedule and policy digest must be supplied together")
                 if scheduled:
@@ -100,6 +103,21 @@ def main(argv=None):
                     policy, now, estimated_seconds=options.estimated_seconds))
             if gate is not None:
                 result["scheduled_slot_id"] = gate["slot_id"]
+                if options.opportunity_state_directory is not None:
+                    try:
+                        receipt = load_script("recovery-opportunity.py").record_deferral(
+                            options.opportunity_state_directory, slot=gate["opportunity_id"],
+                            policy_sha256=options.policy_sha256,
+                            estimated_seconds=options.estimated_seconds, reason=result["reason"])
+                    except (OSError, ValueError, TypeError, RecursionError):
+                        # This is not ordinary invalid policy; an unavailable
+                        # or conflicting record must block the scheduled slot.
+                        result.update(reason="opportunity-state-unavailable",
+                                      opportunity_recorded=False)
+                    else:
+                        result.update(opportunity_recorded=True,
+                                      opportunity_outcome=receipt["outcome"],
+                                      opportunity_id=receipt["opportunity_id"])
         except (ValueError, KeyError, TypeError, OSError, RecursionError):
             print(json.dumps({"status": "rejected", "reason": "invalid policy"}))
             return 2

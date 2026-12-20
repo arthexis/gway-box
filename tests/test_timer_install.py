@@ -60,6 +60,16 @@ class InstallTargetTests(unittest.TestCase):
             self.preflight()
         self.assertEqual((self.root / "original").read_text(), "unrelated")
 
+    def test_new_runtime_adapter_destination_preflight(self):
+        path = self.stage / "opt/gway-box/scripts"
+        path.mkdir(parents=True)
+        unrelated = self.root / "unrelated"
+        unrelated.write_text("unrelated")
+        (path / "recovery-opportunity.py").symlink_to(unrelated)
+        with self.assertRaises(ValueError):
+            install.preflight(stage_root=self.stage, runtime_only=True)
+        self.assertEqual(unrelated.read_text(), "unrelated")
+
     def test_system_root_cannot_be_used_as_stage(self):
         with self.assertRaises(ValueError):
             install.preflight(self.policy, stage_root=Path("/"))

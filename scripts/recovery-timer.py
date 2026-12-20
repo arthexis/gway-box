@@ -18,6 +18,7 @@ spec.loader.exec_module(schedule)
 UNIT = "gway-box-backup"
 CLI = "/opt/gway-box/scripts/gway-box.py"
 POLICY = "/etc/gway-box/recovery-policy.json"
+OPPORTUNITY_STATE = "/var/lib/gway-box-opportunities"
 LAUNCH_GRACE_SECONDS = 60
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 ZONE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z")
@@ -77,7 +78,9 @@ Description=GWay Box scheduled backup admission (development)
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -B {CLI} backup run --policy {POLICY} --estimated-seconds {estimated_seconds} {selector} --policy-sha256 {policy_digest}
+ExecStart=/usr/bin/python3 -B {CLI} backup run --policy {POLICY} --estimated-seconds {estimated_seconds} {selector} --policy-sha256 {policy_digest} --opportunity-state-directory {OPPORTUNITY_STATE}
+StateDirectory=gway-box-opportunities
+StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -130,4 +133,5 @@ def launch_guard(raw, now, *, estimated_seconds, policy_sha256, scheduled_date=N
     # The slot key is deterministic for a future durable idempotency adapter;
     # it is not a reservation or proof of execution.
     return {"reason": "scheduled-start", "eligible": True,
-            "slot_id": f"scheduled-{start:%Y%m%dT%H%M%SZ}-{policy_sha256[:16]}"}
+            "slot_id": f"scheduled-{start:%Y%m%dT%H%M%SZ}-{policy_sha256[:16]}",
+            "opportunity_id": f"scheduled-{start:%Y%m%dT%H%M%SZ}"}

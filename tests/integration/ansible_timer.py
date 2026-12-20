@@ -57,6 +57,8 @@ def main():
         run_runtime()
         assert not (stage / "etc").exists()
         assert (stage / "opt/gway-box/scripts/gway-box.py").is_file()
+        assert (stage / "opt/gway-box/scripts/recovery-opportunity.py").is_file()
+        assert not (stage / "var").exists()
         assert "changed=0" in run_runtime().stdout
         run()
         installed_policy = stage / "etc/gway-box/recovery-policy.json"
@@ -70,6 +72,7 @@ def main():
             assert (stage / "etc/systemd/system" / name).read_text() == content
         # No enablement symlink or live timer action was taken.
         assert not (stage / "etc/systemd/system/timers.target.wants").exists()
+        assert not (stage / "var").exists()
         assert "changed=0" in run().stdout
         assert "changed=0" in run("--check").stdout
         installed = stage / "opt/gway-box/scripts/gway-box.py"

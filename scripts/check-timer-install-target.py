@@ -11,6 +11,7 @@ DIRECTORIES = ("opt", "opt/gway-box", "opt/gway-box/scripts", "opt/gway-box/docs
                "opt/gway-box/docs/recovery", "etc", "etc/gway-box", "etc/systemd",
                "etc/systemd/system")
 FILES = ("opt/gway-box/scripts/gway-box.py", "opt/gway-box/scripts/recovery-timer.py",
+         "opt/gway-box/scripts/recovery-opportunity.py",
          "opt/gway-box/scripts/recovery-schedule.py", "opt/gway-box/scripts/recovery-policy.py",
          "opt/gway-box/docs/recovery/policy-v1.schema.json", "etc/gway-box/recovery-policy.json",
          "etc/systemd/system/gway-box-backup.service", "etc/systemd/system/gway-box-backup.timer")
@@ -51,8 +52,12 @@ def preflight(policy=None, *, stage_root=None, install=False, runtime_only=False
         if socket.gethostname().split(".", 1)[0] != "gway-001":
             raise ValueError("system installation is currently limited to gway-001")
         root = Path("/")
-        for anchor in ("opt", "etc", "etc/systemd", "etc/systemd/system"):
+        for anchor in ("opt", "etc", "etc/systemd", "etc/systemd/system", "var", "var/lib"):
             inspect(root / anchor, directory=True)
+        opportunity_state = root / "var/lib/gway-box-opportunities"
+        inspect(opportunity_state, directory=True, private=True, optional=True)
+        if opportunity_state.exists() and stat.S_IMODE(opportunity_state.lstat().st_mode) != 0o700:
+            raise ValueError("existing opportunity directory must already be mode 0700")
     else:
         root = canonical(stage_root)
         if root == Path("/"):
