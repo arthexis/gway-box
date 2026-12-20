@@ -34,7 +34,7 @@ RECOVERY_RUNTIME_FILES = (
     "scripts/snapshot-postgresql.py", "scripts/recovery-media.py",
     "scripts/recovery-card-writer.py", "scripts/recovery-journal.py",
     "scripts/recovery-owner-bridge.py", "scripts/recovery-assembly.py",
-    "scripts/recovery-coordinator.py",
+    "scripts/recovery-coordinator.py", "scripts/recovery-installed.py",
     "docs/recovery/policy-v1.schema.json",
 )
 

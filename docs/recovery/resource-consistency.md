@@ -417,3 +417,81 @@ reviewed installed root/owner adapters, private selection/policy and base,
 safe prepared target and independent prior generation; the currently populated
 backup card is deliberately not overwritten by this implementation. The
 existing inactive Ansible recipe stages the API without enabling any timer.
+
+## Explicit installed dispatch and one-shot service connection
+
+The installed runtime now includes `recovery-installed.py`. The existing
+development `backup run` command still only defers. The separate
+`backup run-installed` command requires the existing root user on gway-001,
+Python isolated mode, an exact independently authorized SHA-256 of the
+private dispatch file, and an explicit manual or scheduled mode. It has no
+arbitrary executable, provider module, selection path or policy argument.
+
+An operator must independently provision the following existing paths; the
+inactive Ansible recipe does **not** create or modify any of them:
+
+- `/etc/gway-box/recovery-policy.json` and
+  `/etc/gway-box/recovery-dispatch.json`: canonical root-owned regular files,
+  mode 0600, with exact private policy and dispatch bytes.
+- `/opt/gway-box/owners/recovery-provider.py`: existing, reviewed root-owned
+  trusted source code (not a user-specified plugin); its exact content digest
+  is bound by the independently approved dispatch. No default provider ships
+  with Box. The provider must authenticate all actual installed dependencies
+  and owner/runtime identities before providing held authority.
+- Existing private journal/staging directories and independently prepared
+  immutable boot/root trees, and the existing opportunity state directory
+  `/var/lib/gway-box-opportunities`. No permissions are repaired.
+
+The dispatch object contains exactly schema_version, review, inventory,
+dependencies, selection, approval, plan, enrollment, state, workspace,
+base_root, base_firmware, owner_import_paths, provider_sha256 and
+system_reviews. Review is the exact coordinator run review: its
+owner_runtime_sha256 is the canonical digest (sorted ASCII JSON plus newline)
+of provider_sha256, system_reviews and owner_import_paths. The dispatch SHA
+is over exact bytes, not reserialized JSON. Install/authorization of these
+private inputs is an independent owner operation. No credentials or private
+examples belong in public source.
+
+The fixed provider exports build_authorities(verified_dispatch), which must
+only construct validated authority callbacks and must not start work. It
+returns the exact root_scope, media_scope, assembled_verifier,
+group_scope_factory, verifiers and captures contracts. Captures are keyed by
+every non-native resource ID; Box constructs the actual SelectedOwnerAdapter
+binding from the authenticated selection. Every group has a held owner scope
+and an independently checked replay verifier. No JSON booleans or static
+status substitute for these live scopes. For a reviewed Reports or Kindle
+system group, Box composes the owner scope with the actual SystemAdapter and
+durable quiescence journal. A system review is a map from group ID to
+review, sha256 and bounded drain_timeout: the unit graph must match the exact
+reviewed owner and policy (the approved Kindle oneshot is drain-only). Other
+units and groups are rejected. Empty system_reviews means there is no
+approved system stop; the owner must still establish consistency.
+
+Manual and scheduled installed invocations reach the same coordinator and
+native primitives. Before a one-shot dispatch even imports its reviewed
+provider, it claims an immutable intent in the **same** opportunity file used
+by development deferrals (exclusive creation and directory/file sync).
+An existing deferral, claim or incomplete record stops the attempt; a policy
+change cannot reopen the same slot. An intent is not a successful backup.
+A missed start cannot catch up, and uncertain effects require independent
+reconciliation. The coordinator still checks the time window, holds package
+and selected-user owner admission, and independently validates all candidate
+and prior-generation guards.
+
+`backup installed-timer-plan --dispatch-sha256 SHA` reads/validates the
+installed review and renders a **future one-shot** unit plan without executing
+the provider, mounting a card, installing units or enabling anything. The
+unit calls `python3 -I -B ... backup run-installed --mode scheduled
+--dispatch-sha256 SHA`, uses private mount propagation and no catch-up. It
+intentionally differs from the device/home-denying development unit; the
+production media custodian must independently verify its isolated mount scope.
+The rendered unit needs separate review/approval and is not installed by the
+inactive runtime recipe. Live readiness is never inferred from a plan.
+
+Tests exercise the full disposable coordinator through the installed dispatch,
+the original slot conflict protocol, exact owner adapter binding, actual
+system-manager adapter plus original-state journal with mocked observations,
+and fixed future unit rendering. The installed root/media provider and
+owner-selected private resource contracts still need real independently
+reviewed evidence; a populated card or absence of an independent prior
+generation blocks media acceptance. No live node or card was accessed here.

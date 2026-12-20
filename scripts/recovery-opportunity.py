@@ -105,3 +105,37 @@ def record_deferral(directory, *, slot, policy_sha256, estimated_seconds, reason
         return {"outcome": "recorded", **record}
     finally:
         os.close(dirfd)
+
+
+def claim_dispatch(directory, *, slot, policy_sha256, estimated_seconds, dispatch_sha256, request_id):
+    """Consume the same immutable opening as the development deferral path.
+
+    A successful claim is only a durable intent, not admission or a result.
+    Existing deferrals, claims, corrupt records and interrupted creations all
+    prohibit this dispatch; no duplicate call may acquire the same opening.
+    """
+    expected = _expected(slot, policy_sha256, estimated_seconds, "local-reservation-unavailable")
+    if (type(dispatch_sha256) is not str or not DIGEST.fullmatch(dispatch_sha256)
+            or type(request_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+        raise ValueError("invalid exact dispatch binding")
+    record = {k:v for k,v in expected.items() if k not in ("reason","status")}
+    record.update(status="dispatch-intent", dispatch_sha256=dispatch_sha256,
+                  request_id=request_id, recorded_ns=time.time_ns())
+    directory = Path(directory)
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory:
+        raise ValueError("canonical private opportunity state required")
+    dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _private(os.fstat(dirfd), directory=True)
+        fd = os.open(slot+".json", os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,
+                     0o600, dir_fd=dirfd)
+        with os.fdopen(fd,"wb") as stream:
+            _private(os.fstat(stream.fileno()))
+            os.fsync(dirfd)
+            stream.write(_encode(record))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.fsync(dirfd)
+        return {"opportunity_id":slot,"outcome":"claimed","backup_admitted":False}
+    finally:
+        os.close(dirfd)

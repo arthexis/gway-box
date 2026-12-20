@@ -113,5 +113,9 @@ The CI test step runs in a Linux network namespace without Internet.
 See [offline implementation and remaining gates](docs/recovery/offline-implementation.md).
 The development CLI provides `bundle build`, `bundle verify`, read-only
 `backup preview` and `backup timer-plan` via `python3 -B scripts/gway-box.py`. No live backup runner,
-installer, or physical-media changes are enabled. The SQLite snapshot helper
+installer, or physical-media changes are enabled by default. A separately
+reviewed installed-owner dispatch can use the explicit
+`backup run-installed` and `backup installed-timer-plan` entrypoints; they
+require independently approved private inputs and do not authorize activation.
+The SQLite snapshot helper
 is a staging primitive, not a complete recovery guarantee.
