@@ -197,6 +197,63 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(self.calls,["loader","builder","execute"])
         self.assertFalse(outcome["production_last_good"])
 
+    def custody_review(self):
+        old=installed.selected._freeze(self.bundle["enrollment"])
+        for p in old["partitions"]:
+            for key in ("uuid","partuuid"):
+                p[key]="e"+p[key][1:]
+        self.bundle["custody"]={"machine_id_sha256":"1"*64,"runtime_manifest_sha256":"2"*64,
+            "max_temperature_millicelsius":70000,"prior_mount":"/fixture/prior","prior_enrollment":old,
+            "prior_format":"box-completion-v1",
+            "target_projection":{k:{"bytes":500000,"entries":100} for k in ("root","firmware")}}
+
+    def test_v2_provider_composition_reaches_real_coordinator(self):
+        # No live components; use the source-owned composition with the same
+        # disposable owner fixture boundaries as the existing coordinator test.
+        source=(ROOT/"owners/recovery-provider.py").read_bytes()
+        self.provider=source
+        self.bundle["provider_sha256"]=hashlib.sha256(source).hexdigest()
+        self.bundle["schema_version"]=2
+        self.custody_review()
+        names={"root","media","group-system-rebuild","group-developer-continuation"}
+        fragments={name:("# fixture component "+name+"\n").encode() for name in names}
+        self.bundle["provider_components"]={name:hashlib.sha256(raw).hexdigest() for name,raw in fragments.items()}
+        self.refresh()
+        f=self.f
+        parts={"root":lambda b,**kw:{"root_scope":f.root_scope,"assembled_verifier":f.assembled},
+               "media":lambda b,**kw:{"media_scope":lambda pins,end,guard:f.media_scope(pins,end),"hold_custody":f.root_scope}}
+        for group in ("system-rebuild","developer-continuation"):
+            def build(bundle,group=group):
+                return {"scope":lambda directory,attempt,held:self.group_scope(group,directory,attempt,held),
+                        "verify":f.f.kw["verifiers"][group],"sqlite_sets":[],
+                        "hold_admission":f.root_scope,"verify_assembled":f.assembled,
+                        "captures":{"history":f.f.capture_history} if group=="developer-continuation" else {}}
+            parts["group-"+group]=build
+        compile_real=installed._compile_builder
+        def compile_component(raw,path):
+            if path==installed.PROVIDER:
+                return compile_real(raw,path)
+            self.assertEqual(raw,fragments[path.stem])
+            return parts[path.stem]
+        with patch.object(installed,"_read",side_effect=lambda p,**kw:fragments[p.stem]), \
+                patch.object(installed,"_compile_builder",side_effect=compile_component):
+            self.loader=installed._provider
+            outcome=self.dispatch()
+        self.assertEqual(outcome["status"],"candidate-offline-verified")
+        self.assertFalse(outcome["boot_tested"])
+
+    def test_v2_component_pin_tamper_blocks_before_claim(self):
+        self.scheduled()
+        self.bundle["schema_version"]=2
+        self.custody_review()
+        self.bundle["provider_components"]={name:"a"*64 for name in
+            ("root","media","group-system-rebuild","group-developer-continuation")}
+        self.refresh()
+        self.bundle["provider_components"]["root"]="b"*64
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertFalse(list(self.slot.iterdir()))
+
     def test_scheduled_claim_shared_and_duplicate_blocked(self):
         self.scheduled()
         self.assertEqual(self.dispatch()["status"],"candidate-offline-verified")

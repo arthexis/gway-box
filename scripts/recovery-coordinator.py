@@ -107,7 +107,8 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
              approval, plan, enrollment, base_root, base_firmware, review, review_sha256,
              root_scope, media_scope, assembled_verifier, group_scope_factory,
              verifiers, owner_adapters, owner_import_paths, package_scope, owner_scope,
-             observe, offline, assemble, writer, budget_factory, dispatch_sha256=None):
+             observe, offline, assemble, writer, budget_factory, dispatch_sha256=None,
+             guarded_mounts=False):
     review,inventory,dependencies,selection,approval,plan,enrollment=(
         selected._freeze(v) for v in (review,inventory,dependencies,selection,approval,plan,enrollment))
     selected._sha(review_sha256)
@@ -311,7 +312,10 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
         media_pins={**writer_pins,**device_pins}
         # The actual media owner must acquire an exclusive isolated mount
         # scope for the exact already-enrolled, empty target. No formatting.
-        with media_scope(MappingProxyType(media_pins),deadline) as mounted:
+        # Schema 2 repeats full live admission immediately before each
+        # writable mount, including after the read-only filesystem checks.
+        mount_options={"guard":stable_root} if guarded_mounts else {}
+        with media_scope(MappingProxyType(media_pins),deadline,**mount_options) as mounted:
             class WriterProof:
                 def recheck(self):
                     stable_root()
