@@ -3,7 +3,8 @@
 The caller supplies an independently reviewed, fully assembled private root
 and firmware tree and holds the existing media owner boundary. No partition,
 format, mount, unmount, delete, raw-block copy or automatic generation switch.
-Only an empty, independently enrolled, already prepared target is supported.
+Default to empty targets. Explicit reuse requires a separately authorized
+owner preparation operation and an independently retained prior generation.
 No CLI: a separate privileged reviewed supervisor must authenticate every pin,
 ensure the prior verified generation remains independent, and own mounts.
 """
@@ -370,10 +371,20 @@ def assembly(root, firmware, enrollment, deadline):
             "enrollment_sha256": media.digest(media.normalize_enrollment(enrollment))}
 
 
+def replacement_digest(root, firmware, enrollment, deadline):
+    """Pin both existing trees and their exact enrollment before preparation."""
+    observed = {
+        "root": manifest(root, firmware=False, deadline=deadline, allow_empty_lost_found=True),
+        "firmware": manifest(firmware, firmware=True, deadline=deadline),
+        "enrollment_sha256": media.digest(media.normalize_enrollment(enrollment)),
+    }
+    return supervisor.digest(supervisor.canonical_json(observed))
+
+
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync):
+                     mount_rows, copy, sync, replacement_sha256=None):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
@@ -412,6 +423,11 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     if (state_info.st_dev in {x[0] for x in bindings} or
             any(info.st_dev in {x[0] for x in bindings} for info in (root_info, fat_info))):
         raise Deferred("candidate device overlaps protected staging or journal")
+    reuse = replacement_sha256 is not None
+    if reuse:
+        _sha(replacement_sha256)
+        if replacement_sha256 == pins["prior_generation_sha256"]:
+            raise Deferred("cannot replace protected generation")
     def check():
         supervisor.remaining(deadline)
         observe = getattr(proof, "recheck", None)
@@ -422,6 +438,10 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 or witness.get("prior_device_number") != prior_devno
                 or any(witness.get(k) is not True for k in HELD)):
             raise Deferred("held complete media authority unavailable")
+        if reuse and (witness.get("replacement_sha256") != replacement_sha256
+                      or witness.get("replacement_authorized") is not True
+                      or witness.get("post_prepare_capacity_verified") is not True):
+            raise Deferred("independent replacement approval required")
         current = mount_rows()
         if ((_target_mount(target_firmware, expected_devs[0], "vfat", current),
              _target_mount(target_root, expected_devs[1], "ext4", current)) != bindings):
@@ -436,10 +456,22 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     expected = assembly(root, firmware, enrollment, deadline)
     if supervisor.digest(supervisor.canonical_json(expected)) != pins["assembly_sha256"]:
         raise Deferred("assembled tree digest mismatch")
-    _empty(target_firmware, firmware=True)
-    _empty(target_root, firmware=False)
-    _capacity(target_firmware, expected["firmware"], reserve_bytes, reserve_inodes, firmware=True)
-    _capacity(target_root, expected["root"], reserve_bytes, reserve_inodes, firmware=False)
+    def require_empty_capacity():
+        _empty(target_firmware, firmware=True)
+        _empty(target_root, firmware=False)
+        _capacity(target_firmware, expected["firmware"], reserve_bytes, reserve_inodes, firmware=True)
+        _capacity(target_root, expected["root"], reserve_bytes, reserve_inodes, firmware=False)
+
+    intent = {}
+    if reuse:
+        prepare = getattr(proof, "prepare_replacement", None)
+        if not callable(prepare):
+            raise Deferred("reviewed media preparation unavailable")
+        if replacement_digest(target_root, target_firmware, enrollment, deadline) != replacement_sha256:
+            raise Deferred("replacement tree changed")
+        intent = {"replacement_sha256": replacement_sha256}
+    else:
+        require_empty_capacity()
     check()
     # Private exclusive marker precedes any candidate write. No auto retry,
     # cleanup, or reuse of a partially written tree on failure.
@@ -447,9 +479,19 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     journal = state / name
     journal.mkdir(mode=0o700)
     supervisor.tree.sync_dir(state)
-    supervisor.write_receipt(journal, "intent.json", {"schema_version": 1, **pins,
+    supervisor.write_receipt(journal, "intent.json", {"schema_version": 1, **pins, **intent,
                               "operation": "independent-prepared-media-candidate"})
     check()
+    if reuse:
+        # Only the independently installed media owner may prepare the held
+        # mounts. Never accept a command, path or callable from a policy.
+        prepare(replacement_sha256, check, deadline)
+        check()
+        for volume in (target_root, target_firmware):
+            sync(volume)
+            check()
+        require_empty_capacity()
+        check()
     for source, target, is_firmware in ((root, target_root, False), (firmware, target_firmware, True)):
         check()
         _empty(target, firmware=is_firmware)
@@ -468,7 +510,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         raise Deferred("candidate copy or assembled source verification failed")
     boot_references(target_root, target_firmware, enrollment)
     check()
-    outcome = {"schema_version": 1, **pins, "status": "candidate-filesystems-verified",
+    outcome = {"schema_version": 1, **pins, **intent, "status": "candidate-filesystems-verified",
                "prior_generation_preserved": True, "boot_reference_verified": True,
                "offline_fs_check_verified": False, "boot_tested": False,
                "production_last_good": False, "backup_admitted": False}
