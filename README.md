@@ -47,6 +47,13 @@ chosen source refs and then run the image workflow from `gway-rpi-ops`.
 
 ## Operational recovery (design only)
 
+New recovery policies default to `single-reader`. The example stays disabled.
+Set `preserve_last_good` explicitly to `false` for this mode. The composer
+defaults omitted prior-media fields to single-reader custody. An approved
+digest of the existing target is still required. An interrupted update can
+leave the only backup incomplete. For rotation, select `independent-media`
+with `preserve_last_good` set to `true` and supply the independent prior archive.
+
 See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed policy schema v1](docs/recovery/policy-v1.schema.json), and the [disabled gway-001 example](docs/recovery/gway-001.example.json). GWay Box owns box-level recovery coordination; GWay RPi Ops owns media preparation/inspection. Historical scripts under `docs/recovery/reference/` are inert review material and must not be installed or executed. The [local systemd timer plan](docs/recovery/local-timer.md) renders one-shot or daily scheduling opportunities without installing or enabling units. No live backup scheduling or media changes are enabled by these documents.
 
 ## Offline-first boundary

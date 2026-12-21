@@ -69,6 +69,7 @@ class SelectedStageTests(unittest.TestCase):
                           for b in self.selection["bindings"]],
             "groups": [{"id": row["id"], "owner_restore_evidence_sha256": "c"*64} for row in self.graph["groups"]]}
         self.policy = json.loads((ROOT / "docs/recovery/gway-001.example.json").read_text())
+        self.policy["storage"].update(generation_strategy="independent-media", preserve_last_good=True)
         self.policy.update(box_id=self.selection["box_id"], enabled=True)
         self.policy["schedule"].update(time="12:00", window_end="16:00")
         self.policy["content"]["include"] = [str(self.source)]

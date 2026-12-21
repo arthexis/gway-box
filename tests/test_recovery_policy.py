@@ -22,10 +22,27 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(start.hour, 2)
         self.assertEqual(end.hour, 6)
 
+    def test_default_reader_and_explicit_rotation(self):
+        storage = self.example["storage"]
+        self.assertFalse(self.example["enabled"])
+        self.assertEqual(storage.pop("generation_strategy"), "single-reader")
+        self.assertIs(storage["preserve_last_good"], False)
+        policy.validate(self.example)
+        parsed = policy.parse(json.dumps(self.example))
+        self.assertEqual(parsed["storage"]["generation_strategy"], "single-reader")
+        storage["preserve_last_good"] = True
+        with self.assertRaises(ValueError):
+            policy.validate(self.example)
+        storage["generation_strategy"] = "independent-media"
+        policy.validate(self.example)
+        storage["preserve_last_good"] = False
+        with self.assertRaises(ValueError):
+            policy.validate(self.example)
+
     def test_unsafe_policy_rejected(self):
         for section, field, value in [
             ("storage", "format_automatically", True),
-            ("storage", "preserve_last_good", False),
+            ("storage", "preserve_last_good", True),
             ("admission", "require_atomic_reservation", False),
             ("admission", "unknown_state", "admit"),
             ("content", "preserve_credentials", False),

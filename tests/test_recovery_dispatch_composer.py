@@ -82,6 +82,12 @@ class ComposeTests(unittest.TestCase):
         self.review["inputs"]["policy"] = c.raw_hash(self.data["policy"])
         bundle = c.compose(self.review, self.data, self.now)
         self.assertTrue(bundle["review"]["single_reader"])
+        for key in ("prior_mount", "prior_format", "prior_enrollment"):
+            del self.review["custody"][key]
+        self.assertEqual(c.compose(self.review, self.data, self.now), bundle)
+        self.review["custody"]["prior_mount"] = "/fixture/prior"
+        with self.assertRaises(ValueError):
+            c.compose(self.review, self.data, self.now)
         self.assertEqual(bundle["review"]["replacement_sha256"], A)
         bundle["review"]["replacement_sha256"] = B
         with self.assertRaises(ValueError):

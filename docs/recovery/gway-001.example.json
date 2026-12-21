@@ -48,8 +48,8 @@
   },
   "storage": {
     "mode": "incremental",
-    "generation_strategy": "independent-media",
-    "preserve_last_good": true,
+    "generation_strategy": "single-reader",
+    "preserve_last_good": false,
     "format_automatically": false,
     "verify_before_commit": true,
     "media_enrollment_required": true
