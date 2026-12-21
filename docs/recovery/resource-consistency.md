@@ -667,14 +667,25 @@ The private `custody` review requires exactly the following values.
   throttling bits, unknown observation, or unavailable firmware tool defers.
 - `prior_mount` identifies a pre-existing, separate, read-only ext4 archive
   on an independent read-only disk. Both the filesystem and the block device
-  must report read-only. The archive contains `root/`, `firmware/` and the
-  exact prior offline verification `completion.json`. The existing review
-  field `prior_generation_sha256` pins that terminal receipt. Box rehashes
-  both trees, checks the boot references with `prior_enrollment`, and checks
-  the assembly digest against the receipt before any candidate mount.
-  The prior cannot share the source, unlock or target disk. A legacy backup
-  without this independently verified archive needs a separately reviewed
-  preservation or migration step before it can serve as the prior.
+  must report read-only. The archive contains `root/` and `firmware/`.
+  Box pins the prior disk sequence, rehashes both trees and checks boot
+  references with `prior_enrollment` before any candidate mount. The archive
+  must be independent of the source, unlock and candidate disks.
+- `prior_format` selects exactly one verification protocol. With
+  `box-completion-v1`, `review.prior_generation_sha256` pins the exact
+  terminal `completion.json` for a prior offline-verified Box transaction.
+  Its assembly digest must match the archive. With `reviewed-legacy-v1`, the
+  owner independently authenticates a preserved legacy export and its
+  original verification receipt before approving a private commitment.
+  The archive carries the original receipt bytes in `legacy-receipt`.
+  The prior pin is the canonical Box digest (sorted ASCII JSON plus newline)
+  of the object produced by `_legacy_binding`. It includes schema version 1,
+  scope `independent-reviewed-legacy-generation`, box ID, machine ID hash,
+  raw legacy receipt hash and actual assembly digest including enrollment.
+  The receipt remains opaque. The operator must verify its provenance and
+  meaning independently. The runtime only checks the previously approved
+  commitment against both the receipt and the measured trees. Neither mode
+  derives approval from files on the candidate or falls back to the other.
 - `target_projection` contains `root` and `firmware`, each with positive
   `bytes` and `entries` upper bounds covering the entire assembled volume.
   Both the projection and actual payload must fit with the approved reserves.

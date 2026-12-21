@@ -182,11 +182,37 @@ def _prior_device(runtime, prior, device, observation, rows):
             parent not in protected | {device["device"]} and
             part["mountpoints"] == [str(prior)] and part["fstype"] == "ext4" and
             part["ro"] is True and disks[0]["ro"] is True)
-    return number, parent, hits[0][6], info.st_ino
+    return number, parent, hits[0][6], info.st_ino, disks[0]["maj:min"], disks[0]["size"]
+
+
+def _legacy_binding(runtime, bundle, archive, deadline):
+    """Measure a separately preserved pre-Box generation for owner review.
+
+    The existing owner independently authenticates the old verification
+    receipt and the protected export. No legacy data chooses an executable,
+    an alternative location or a target. Never infer approval from this hash.
+    """
+    evidence = runtime.card._boot_file(archive, "legacy-receipt", limit=1024 * 1024)
+    require(evidence.strip())
+    assembly = runtime.card.assembly(archive / "root", archive / "firmware",
+                                     bundle["custody"]["prior_enrollment"], deadline)
+    return {"schema_version": 1, "scope": "independent-reviewed-legacy-generation",
+            "box_id": bundle["review"]["box_id"],
+            "machine_id_sha256": bundle["custody"]["machine_id_sha256"],
+            "legacy_receipt_sha256": hashlib.sha256(evidence).hexdigest(),
+            "assembly_sha256": runtime.digest(assembly)}
 
 
 def _verify_prior(runtime, bundle, deadline):
     prior = Path(bundle["custody"]["prior_mount"])
+    kind = bundle["custody"]["prior_format"]
+    if kind == "reviewed-legacy-v1":
+        # Compare to an independently authorized commitment, never a digest
+        # read from this archive or computed as an implicit first-use pin.
+        binding = _legacy_binding(runtime, bundle, prior, deadline)
+        require(runtime.digest(binding) == bundle["review"]["prior_generation_sha256"])
+        return
+    require(kind == "box-completion-v1")
     receipt = runtime.card._boot_file(prior, "completion.json")
     require(hashlib.sha256(receipt).hexdigest() == bundle["review"]["prior_generation_sha256"])
     record = json.loads(receipt, object_pairs_hook=runtime.selected.inv.unique_pairs)
@@ -265,6 +291,8 @@ class Custody:
     def _inspect(self, probe=False):
         require(self.live and self.guard() is True)
         self.runtime.supervisor.remaining(self.deadline)
+        require(_block(self.prior_fd, Path(self.previous[1]), self.previous[4],
+                       self.previous[5]) == self.prior_seq)
         for number, (fd, path, size, seq) in self.opened.items():
             require(_block(fd, path, number, size) == seq)
         _namespaces(self.numbers, self.allowed, self.namespace, self.deadline)
@@ -367,13 +395,19 @@ class Custody:
                     _number(directory.lstat().st_dev) not in (*self.numbers, self.previous[0]))
         sizes = [self.enrollment["size_bytes"], *(p["size_bytes"] for p in self.enrollment["partitions"])]
         with ExitStack() as stack:
+            prior_path = Path(self.previous[1])
+            self.prior_fd = os.open(prior_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            stack.callback(os.close, self.prior_fd)
+            fcntl.flock(self.prior_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.prior_seq = _block(self.prior_fd, prior_path, self.previous[4], self.previous[5])
             for index, (number, size) in enumerate(zip(self.numbers, sizes)):
                 path = Path(device["device"] + (str(index) if index else ""))
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 stack.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.opened[number] = (fd, path, size, _block(fd, path, number, size))
-            require(len({row[3] for row in self.opened.values()}) == 1)
+            sequences = {row[3] for row in self.opened.values()}
+            require(len(sequences) == 1 and self.prior_seq not in sequences)
             # Never recursively delete a mount or payload on an error.
             self.paths = {}
             for volume in ("root", "firmware"):

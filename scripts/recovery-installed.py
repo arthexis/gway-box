@@ -116,13 +116,15 @@ def _component_pins(bundle):
 def _custody_review(bundle):
     review=bundle["custody"]
     selected.inv.fields(review, ("machine_id_sha256","runtime_manifest_sha256",
-                                "max_temperature_millicelsius","prior_mount","prior_enrollment",
+                                "max_temperature_millicelsius","prior_mount","prior_enrollment","prior_format",
                                 "target_projection"))
     for key in ("machine_id_sha256","runtime_manifest_sha256"):
         selected._sha(review[key])
     limit=review["max_temperature_millicelsius"]
     if type(limit) is not int or not 0<limit<=85000:
         raise Deferred("reviewed board temperature limit required")
+    if review["prior_format"] not in ("box-completion-v1","reviewed-legacy-v1"):
+        raise Deferred("explicit prior generation format required")
     prior=Path(review["prior_mount"])
     if (not prior.is_absolute() or prior==Path("/") or ".." in prior.parts
             or str(prior)!=review["prior_mount"] or str(prior).startswith("//")):

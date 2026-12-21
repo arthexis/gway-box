@@ -76,6 +76,47 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             media._verify_prior(runtime, self.bundle, self.deadline)
 
+    def test_legacy_prior_requires_external_pin_and_independent_content(self):
+        w = self.fixture.w
+        archive = w.base / "prior"
+        archive.mkdir()
+        w.root.rename(archive / "root")
+        w.firmware.rename(archive / "firmware")
+        self.custody.update(prior_mount=str(archive), prior_enrollment=self.fixture.enrollment,
+                            prior_format="reviewed-legacy-v1")
+        receipt = archive / "legacy-receipt"
+        receipt.write_bytes(b"fixture original verification receipt")
+        with self.assertRaises(ValueError):
+            media._verify_prior(runtime, self.bundle, self.deadline)
+        assembly = runtime.card.assembly(archive / "root",archive / "firmware",
+                                         self.fixture.enrollment,self.deadline)
+        independent = {"schema_version":1, "scope":"independent-reviewed-legacy-generation",
+                       "box_id":"gway-001","machine_id_sha256":self.custody["machine_id_sha256"],
+                       "legacy_receipt_sha256":hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                       "assembly_sha256":runtime.digest(assembly)}
+        self.review["prior_generation_sha256"] = runtime.digest(independent)
+        media._verify_prior(runtime, self.bundle, self.deadline)
+        self.custody["prior_format"] = "box-completion-v1"
+        with self.assertRaises(FileNotFoundError):
+            media._verify_prior(runtime, self.bundle, self.deadline)
+        self.custody["prior_format"] = "reviewed-legacy-v1"
+        receipt.write_bytes(b"different")
+        with self.assertRaises(ValueError):
+            media._verify_prior(runtime, self.bundle, self.deadline)
+        receipt.write_bytes(b"fixture original verification receipt")
+        (archive / "root/state.txt").write_text("tampered")
+        with self.assertRaises(ValueError):
+            media._verify_prior(runtime, self.bundle, self.deadline)
+
+    def test_legacy_mode_must_be_explicit_and_pinned(self):
+        before = dispatch.installed._runtime_pin(self.bundle)
+        self.custody["prior_format"] = "reviewed-legacy-v1"
+        dispatch.installed._custody_review(self.bundle)
+        self.assertNotEqual(before, dispatch.installed._runtime_pin(self.bundle))
+        self.custody["prior_format"] = "auto"
+        with self.assertRaises(ValueError):
+            dispatch.installed._custody_review(self.bundle)
+
     def test_reject_prior_on_sibling_of_protected_or_target_disk(self):
         prior = self.fixture.w.base
         number = media._number(prior.lstat().st_dev)
@@ -272,6 +313,8 @@ class GuardTests(unittest.TestCase):
     def test_device_sequence_reuse_blocks_before_mount(self):
         value = media.Custody(runtime, self.bundle, self.deadline, lambda: True)
         value.live = True
+        value.prior_fd, value.prior_seq = 16, 45
+        value.previous = ("9:1", "/dev/fixture-prior", "42", 1, "9:0", 900)
         value.opened = {"8:1":(17,Path("/dev/fixture"),200,44)}
         with patch.object(media,"_block",return_value=45), patch.object(media,"_mount") as mount:
             with self.assertRaises(ValueError):

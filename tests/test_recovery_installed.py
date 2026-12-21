@@ -204,6 +204,7 @@ class InstalledTests(unittest.TestCase):
                 p[key]="e"+p[key][1:]
         self.bundle["custody"]={"machine_id_sha256":"1"*64,"runtime_manifest_sha256":"2"*64,
             "max_temperature_millicelsius":70000,"prior_mount":"/fixture/prior","prior_enrollment":old,
+            "prior_format":"box-completion-v1",
             "target_projection":{k:{"bytes":500000,"entries":100} for k in ("root","firmware")}}
 
     def test_v2_provider_composition_reaches_real_coordinator(self):
