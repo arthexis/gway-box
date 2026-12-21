@@ -53,6 +53,48 @@ class SiteTests(unittest.TestCase):
         self.f.review["site_sha256"] = c.raw_hash(raw)
         return raw, c.compose(self.f.review,self.f.data,self.f.now)
 
+    def pair_inputs(self):
+        pin = self.save()
+        raw, _ = site.compose(self.folder, pin)
+        self.f.review["site_sha256"] = c.raw_hash(raw)
+        return pin, self.f.save()
+
+    def test_pair_is_private_and_round_trips_without_executing_owners(self):
+        pins = self.pair_inputs()
+        path = self.folder/"recovery-pair.draft.json"
+        with patch.object(c.installed, "_compile_builder", side_effect=AssertionError):
+            result = site.pair(self.folder, *pins, self.f.now)
+            self.assertFalse(path.exists())
+            written = site.pair(self.folder, *pins, self.f.now, write=True)
+            self.assertEqual(written["files"], result["files"])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            files = json.loads(path.read_bytes())["files"]
+            plan = json.loads(files["recovery-dispatch.json"])
+            self.assertEqual(c.raw_hash(files["site.py"].encode()), plan["provider_components"]["site"])
+            with self.assertRaises(FileExistsError):
+                site.pair(self.folder, *pins, self.f.now, write=True)
+
+    def test_mixed_approval_rejected_before_publication(self):
+        self.review["approval_sha256"] = "c"*64
+        pins = self.pair_inputs()
+        with self.assertRaises(ValueError):
+            site.pair(self.folder, *pins, self.f.now, write=True)
+        self.assertFalse((self.folder/"recovery-pair.draft.json").exists())
+
+    def test_no_pair_install_with_foreign_dispatch_digest(self):
+        pins = self.pair_inputs()
+        with patch.object(site, "_publish", side_effect=AssertionError), self.assertRaises(ValueError):
+            site.install_pair(self.folder, *pins, "a"*64, self.f.now)
+
+    def test_publication_never_replaces_an_existing_file(self):
+        out = self.folder/"site.py"
+        with patch.object(c.installed, "_read", side_effect=lambda path, **kw: path.read_bytes()):
+            site._publish(out, b"first")
+            site._publish(out, b"first")
+            with self.assertRaises(ValueError):
+                site._publish(out, b"second")
+        self.assertEqual(out.read_bytes(), b"first")
+
     def test_check_only_exclusive_draft_and_receipt(self):
         pin = self.save()
         out = self.folder/"site.draft.py"
