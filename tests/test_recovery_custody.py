@@ -144,6 +144,44 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             media._prior_device(runtime, prior, device, obs, rows)
 
+    def test_reuse_volume_does_not_follow_links_or_cross_device(self):
+        path = self.fixture.w.dst_root
+        outside = self.fixture.w.dst_fw / "protected"
+        outside.write_bytes(b"retain")
+        (path/"lost+found").mkdir()
+        (path/"nested").mkdir()
+        (path/"nested"/"link").symlink_to(outside)
+        old = path/"nested"/"old"
+        old.write_bytes(b"replace")
+        number = media._number(path.stat().st_dev)
+        with self.assertRaises(ValueError):
+            media._volume(path, "wrong", lambda: None, remove=True)
+        self.assertTrue(old.exists())
+        def expired():
+            raise TimeoutError
+        with self.assertRaises(TimeoutError):
+            media._volume(path, number, expired, remove=True)
+        self.assertTrue(old.exists())
+        media._volume(path, number, lambda: None, remove=True)
+        self.assertEqual(list(path.iterdir()), [path/"lost+found"])
+        self.assertEqual(outside.read_bytes(), b"retain")
+
+    def test_reuse_pin_rechecked_before_mutation(self):
+        paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
+        previous = paths["firmware"]/"previous"
+        previous.write_bytes(b"old")
+        owner = SimpleNamespace(enrollment=self.bundle["enrollment"], deadline=time.monotonic()+10,
+                                parts=tuple(media._number(p.stat().st_dev) for p in
+                                            (paths["firmware"], paths["root"])))
+        self.bundle["review"]["replacement_sha256"] = runtime.card.replacement_digest(
+            paths["root"], paths["firmware"], owner.enrollment, owner.deadline)
+        projection = self.custody["target_projection"]
+        media._check_capacity(runtime, self.bundle, paths, projection, owner)
+        previous.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            media._check_capacity(runtime, self.bundle, paths, projection, owner)
+        self.assertEqual(previous.read_bytes(), b"changed")
+
     def test_occupied_and_too_small_candidate(self):
         paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
         projection = self.custody["target_projection"]
