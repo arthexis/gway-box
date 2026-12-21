@@ -71,6 +71,22 @@ class ComposeTests(unittest.TestCase):
             path.chmod(0o600)
         return c.raw_hash(raw)
 
+    def test_single_reader_requires_matching_policy_and_digest(self):
+        self.review["custody"].update(prior_mount=None, prior_enrollment=None,
+                                      prior_format="single-reader-v1")
+        with self.assertRaises(ValueError):
+            c.compose(self.review, self.data, self.now)
+        policy = json.loads(self.data["policy"])
+        policy["storage"].update(generation_strategy="single-reader", preserve_last_good=False)
+        self.data["policy"] = c.runtime.supervisor.canonical_json(policy)
+        self.review["inputs"]["policy"] = c.raw_hash(self.data["policy"])
+        bundle = c.compose(self.review, self.data, self.now)
+        self.assertTrue(bundle["review"]["single_reader"])
+        self.assertEqual(bundle["review"]["replacement_sha256"], A)
+        bundle["review"]["replacement_sha256"] = B
+        with self.assertRaises(ValueError):
+            c.installed._custody_review(bundle)
+
     def test_offline_one_shot_is_dispatch_compatible_and_exclusive(self):
         pin = self.save()
         output = self.directory / "dispatch.draft.json"

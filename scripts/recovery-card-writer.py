@@ -1,12 +1,9 @@
 """Write and verify an assembled two-filesystem recovery candidate.
 
 The caller supplies an independently reviewed, fully assembled private root
-and firmware tree and holds the existing media owner boundary. No partition,
-format, mount, unmount, delete, raw-block copy or automatic generation switch.
-Default to empty targets. Explicit reuse requires a separately authorized
-owner preparation operation and an independently retained prior generation.
-No CLI: a separate privileged reviewed supervisor must authenticate every pin,
-ensure the prior verified generation remains independent, and own mounts.
+and firmware tree and holds the existing media owner boundary. Rotation
+retains an independent prior. Single-reader mode requires an exact target
+digest, explicit risk acceptance and live media custody. No format or mount.
 """
 import ctypes
 import hashlib
@@ -335,11 +332,15 @@ def _restore_mtimes(src_fd, dst_fd, deadline):
     walk(src_fd,dst_fd,0)
 
 
-def _copy(source, target, firmware, remaining, source_binding, target_binding):
+def _copy(source, target, firmware, remaining, source_binding, target_binding, *, incremental=False):
     args = (["--recursive", "--checksum", "--one-file-system"] if firmware else
             ["--archive", "--hard-links", "--acls", "--xattrs", "--numeric-ids",
              "--one-file-system", "--no-devices", "--no-specials", "--modify-window=-1"])
-    # No --delete, no raw image, no shell; any rsync error (including 24) fails.
+    if incremental:
+        args += ["--checksum", "--delete-before"]
+        if not firmware:
+            args += ["--exclude=/lost+found/"]
+    # Never use --inplace. A failed transfer cannot publish success.
     descriptors = []
     deadline = time.monotonic() + remaining
     try:
@@ -381,10 +382,16 @@ def replacement_digest(root, firmware, enrollment, deadline):
     return supervisor.digest(supervisor.canonical_json(observed))
 
 
+def required_flags(single):
+    if not single:
+        return HELD
+    return tuple(k for k in HELD if k != "prior_generation_independent") + ("single_reader_authorized",)
+
+
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync, replacement_sha256=None):
+                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
@@ -397,11 +404,15 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     enrollment = media.normalize_enrollment(enrollment)
     if pins["enrollment_sha256"] != media.digest(enrollment):
         raise Deferred("media enrollment pin mismatch")
+    if type(single_reader) is not bool or single_reader != (prior_devno is None):
+        raise Deferred("inconsistent prior device mode")
+    if single_reader and replacement_sha256 is None:
+        raise Deferred("single-reader target pin missing")
     if (type(timeout) is not int or not 0 < timeout <= 86400
             or any(type(x) is not int or x <= 0 for x in (reserve_bytes, reserve_inodes))
             or len(partition_device_numbers) != 2 or len(set(partition_device_numbers)) != 2
             or not all(isinstance(x, str) and DEVNO.fullmatch(x)
-                       for x in (*partition_device_numbers, *protected_device_numbers, prior_devno))
+                       for x in (*partition_device_numbers, *protected_device_numbers, *((prior_devno,) if not single_reader else ())))
             or not protected_device_numbers or prior_devno in partition_device_numbers
             or prior_devno in protected_device_numbers
             or set(partition_device_numbers) & set(protected_device_numbers)):
@@ -426,7 +437,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     reuse = replacement_sha256 is not None
     if reuse:
         _sha(replacement_sha256)
-        if replacement_sha256 == pins["prior_generation_sha256"]:
+        if single_reader != (replacement_sha256 == pins["prior_generation_sha256"]):
             raise Deferred("cannot replace protected generation")
     def check():
         supervisor.remaining(deadline)
@@ -436,7 +447,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 or witness.get("partition_device_numbers") != expected_devs
                 or witness.get("protected_device_numbers") != tuple(protected_device_numbers)
                 or witness.get("prior_device_number") != prior_devno
-                or any(witness.get(k) is not True for k in HELD)):
+                or any(witness.get(k) is not True for k in required_flags(single_reader))):
             raise Deferred("held complete media authority unavailable")
         if reuse and (witness.get("replacement_sha256") != replacement_sha256
                       or witness.get("replacement_authorized") is not True
@@ -465,11 +476,13 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     intent = {}
     if reuse:
         prepare = getattr(proof, "prepare_replacement", None)
-        if not callable(prepare):
+        if not single_reader and not callable(prepare):
             raise Deferred("reviewed media preparation unavailable")
         if replacement_digest(target_root, target_firmware, enrollment, deadline) != replacement_sha256:
             raise Deferred("replacement tree changed")
         intent = {"replacement_sha256": replacement_sha256}
+        if single_reader:
+            intent.update(single_reader=True, prior_generation_preserved=False)
     else:
         require_empty_capacity()
     check()
@@ -480,9 +493,9 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     journal.mkdir(mode=0o700)
     supervisor.tree.sync_dir(state)
     supervisor.write_receipt(journal, "intent.json", {"schema_version": 1, **pins, **intent,
-                              "operation": "independent-prepared-media-candidate"})
+                              "operation": "single-reader-update" if single_reader else "independent-prepared-media-candidate"})
     check()
-    if reuse:
+    if reuse and not single_reader:
         # Only the independently installed media owner may prepare the held
         # mounts. Never accept a command, path or callable from a policy.
         prepare(replacement_sha256, check, deadline)
@@ -494,11 +507,12 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         check()
     for source, target, is_firmware in ((root, target_root, False), (firmware, target_firmware, True)):
         check()
-        _empty(target, firmware=is_firmware)
+        if not single_reader:
+            _empty(target, firmware=is_firmware)
         source_info = fat_info if is_firmware else root_info
         source_binding = (source_info.st_dev, source_info.st_ino)
         copy(source, target, is_firmware, supervisor.remaining(deadline),
-             source_binding, bindings[0 if is_firmware else 1])
+             source_binding, bindings[0 if is_firmware else 1], **({"incremental": True} if single_reader else {}))
         check()
         sync(target)
         check()
@@ -511,7 +525,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     boot_references(target_root, target_firmware, enrollment)
     check()
     outcome = {"schema_version": 1, **pins, **intent, "status": "candidate-filesystems-verified",
-               "prior_generation_preserved": True, "boot_reference_verified": True,
+               "prior_generation_preserved": not single_reader, "boot_reference_verified": True,
                "offline_fs_check_verified": False, "boot_tested": False,
                "production_last_good": False, "backup_admitted": False}
     return {**outcome, "receipt_sha256": supervisor.write_receipt(journal, "receipt.json", outcome)}

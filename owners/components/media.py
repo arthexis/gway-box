@@ -1,4 +1,4 @@
-"""Held Linux custody for one enrolled USB candidate and an independent prior.
+"""Held Linux custody for rotation or digest-bound single-reader replacement.
 
 The caller runs in a dedicated service mount namespace. No formatting, forced
 unmount or fallback. Reuse requires separately pinned, disposable contents.
@@ -301,7 +301,7 @@ def _volume(path, number, check, *, remove=False):
 def _check_capacity(runtime, bundle, paths, projection, owner=None):
     review = bundle["review"]
     if "replacement_sha256" in review:
-        require(owner is not None and review["replacement_sha256"] != review["prior_generation_sha256"])
+        require(owner is not None and owner.single == (review["replacement_sha256"] == review["prior_generation_sha256"]))
         require(runtime.card.replacement_digest(paths["root"], paths["firmware"], owner.enrollment,
                                                 owner.deadline) == review["replacement_sha256"])
         for volume, number in zip(("firmware", "root"), owner.parts):
@@ -338,7 +338,11 @@ class Custody:
         self.runtime, self.bundle = runtime, bundle
         self.deadline, self.guard = deadline, guard
         self.enrollment = runtime.card.media.normalize_enrollment(bundle["enrollment"])
-        self.prior = Path(bundle["custody"]["prior_mount"])
+        self.single = bundle["custody"]["prior_format"] == "single-reader-v1"
+        if self.single:
+            require(bundle["review"].get("single_reader") is True and
+                    bundle["review"].get("replacement_sha256") == bundle["review"]["prior_generation_sha256"])
+        self.prior = None if self.single else Path(bundle["custody"]["prior_mount"])
         self.opened, self.allowed = {}, {}
         self.ready = self.used = self.live = False
         self.binding = None
@@ -349,15 +353,17 @@ class Custody:
     def _inspect(self, probe=False):
         require(self.live and self.guard() is True)
         self.runtime.supervisor.remaining(self.deadline)
-        require(_block(self.prior_fd, Path(self.previous[1]), self.previous[4],
-                       self.previous[5]) == self.prior_seq)
+        if not self.single:
+            require(_block(self.prior_fd, Path(self.previous[1]), self.previous[4],
+                           self.previous[5]) == self.prior_seq)
         for number, (fd, path, size, seq) in self.opened.items():
             require(_block(fd, path, number, size) == seq)
         _namespaces(self.numbers, self.allowed, self.namespace, self.deadline)
         _holders_swap(self.numbers)
         observation = self._observe()
-        require(_prior_device(self.runtime, self.prior, self.device, observation,
-                              _mountinfo(_text("/proc/self/mountinfo"))) == self.previous)
+        if not self.single:
+            require(_prior_device(self.runtime, self.prior, self.device, observation,
+                                  _mountinfo(_text("/proc/self/mountinfo"))) == self.previous)
         _normalized_observation(self.runtime, self.enrollment, self.device, observation, self.allowed)
         if probe:
             for part, number in zip(self.enrollment["partitions"], self.parts):
@@ -442,24 +448,27 @@ class Custody:
         require(device["device"] not in {"/dev/sda", "/dev/mmcblk0"})
         self.parts = tuple(device["partition_device_numbers"])
         self.numbers = (device["device_number"], *self.parts)
-        self.previous = _prior_device(self.runtime, self.prior, device, observation,
-                                      _mountinfo(_text("/proc/self/mountinfo")))
+        self.previous = None
+        if not self.single:
+            self.previous = _prior_device(self.runtime, self.prior, device, observation,
+                                          _mountinfo(_text("/proc/self/mountinfo")))
         protected = tuple(sorted({r[k] for r in device["protected_devices"].values()
                                   for k in ("disk_number", "mounted_number")}))
-        self.devices = {"prior_device_number": self.previous[0], "target_device_number": self.numbers[0],
+        self.devices = {"prior_device_number": None if self.single else self.previous[0], "target_device_number": self.numbers[0],
                         "partition_device_numbers": self.parts, "protected_device_numbers": protected}
         state = self.runtime.supervisor.private_directory(self.bundle["state"])
         for key in ("state", "workspace", "base_root", "base_firmware"):
             directory = Path(self.bundle[key])
-            require(not self.runtime.supervisor.overlaps(self.prior, directory) and
-                    _number(directory.lstat().st_dev) not in (*self.numbers, self.previous[0]))
+            require((self.single or not self.runtime.supervisor.overlaps(self.prior, directory)) and
+                    _number(directory.lstat().st_dev) not in (*self.numbers, self.devices["prior_device_number"]))
         sizes = [self.enrollment["size_bytes"], *(p["size_bytes"] for p in self.enrollment["partitions"])]
         with ExitStack() as stack:
-            prior_path = Path(self.previous[1])
-            self.prior_fd = os.open(prior_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            stack.callback(os.close, self.prior_fd)
-            fcntl.flock(self.prior_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            self.prior_seq = _block(self.prior_fd, prior_path, self.previous[4], self.previous[5])
+            if not self.single:
+                prior_path = Path(self.previous[1])
+                self.prior_fd = os.open(prior_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                stack.callback(os.close, self.prior_fd)
+                fcntl.flock(self.prior_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                self.prior_seq = _block(self.prior_fd, prior_path, self.previous[4], self.previous[5])
             for index, (number, size) in enumerate(zip(self.numbers, sizes)):
                 path = Path(device["device"] + (str(index) if index else ""))
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -467,7 +476,7 @@ class Custody:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.opened[number] = (fd, path, size, _block(fd, path, number, size))
             sequences = {row[3] for row in self.opened.values()}
-            require(len(sequences) == 1 and self.prior_seq not in sequences)
+            require(len(sequences) == 1 and (self.single or self.prior_seq not in sequences))
             # Never recursively delete a mount or payload on an error.
             self.paths = {}
             for volume in ("root", "firmware"):
@@ -477,7 +486,8 @@ class Custody:
             self.live = True
             try:
                 self._inspect(probe=True)
-                _verify_prior(self.runtime, self.bundle, self.deadline)
+                if not self.single:
+                    _verify_prior(self.runtime, self.bundle, self.deadline)
                 self._preflight(self.bundle["custody"]["target_projection"])
                 self.ready = True
                 self.recheck()
@@ -535,7 +545,8 @@ class Mounted:
         reuse = "replacement_sha256" in owner.binding
         return {**owner.binding, "replacement_authorized": reuse, "post_prepare_capacity_verified": reuse, "owner_media_scope_held": True, "isolated_mount_namespace_held": True,
                 "all_namespace_mounts_holders_swap_clear": True, "target_health_verified": True,
-                "prior_generation_independent": True, "board_power_health_clear": True}
+                "prior_generation_independent": not owner.single, "single_reader_authorized": owner.single,
+                "board_power_health_clear": True}
 
 
 def build_authorities(bundle, *, runtime):

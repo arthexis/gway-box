@@ -146,9 +146,13 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                         "partition_device_numbers", "protected_device_numbers"})
                     return {**expected, **device, "installed_identity_verified": True,
                             "owner_coverage_verified": True, "customer_impact_clear": True,
-                            "board_power_health_clear": True, "prior_generation_independent": True,
+                            "board_power_health_clear": True,
+                            "prior_generation_independent": device["prior_device_number"] is not None,
+                            "single_reader_authorized": device["prior_device_number"] is None,
                             "target_health_verified": True, "all_namespace_mounts_holders_swap_clear": True,
-                            "target_capacity_verified": True, "target_empty_preflight_verified": True}
+                            "target_capacity_verified": True,
+                            "target_empty_preflight_verified": device["prior_device_number"] is not None,
+                            "target_digest_verified": device["prior_device_number"] is None}
 
             held = Held()
             active.append((held, media, deadline))

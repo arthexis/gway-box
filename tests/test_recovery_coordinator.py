@@ -192,6 +192,36 @@ class IntegrationTests(unittest.TestCase):
     def run_fixture(self):
         return c._execute(**self.kw,review_sha256=c.digest(self.review))
 
+    @unittest.skipUnless(Path("/usr/bin/rsync").is_file(), "requires rsync")
+    def test_single_reader_incremental_offline_receipt(self):
+        self.prior = None
+        self.kw["guarded_mounts"] = True
+        self.root_flags.update(prior_generation_independent=False, single_reader_authorized=True,
+                               target_digest_verified=True, target_empty_preflight_verified=False)
+        self.media_flags.update(prior_generation_independent=False, single_reader_authorized=True,
+                                replacement_authorized=True, post_prepare_capacity_verified=True)
+        old = self.w.dst_root/"previous"
+        old.write_bytes(b"obsolete")
+        same = self.w.dst_fw/"config.txt"
+        same.write_bytes((self.w.firmware/"config.txt").read_bytes())
+        inode = same.stat().st_ino
+        pin = c.card.replacement_digest(self.w.dst_root, self.w.dst_fw, self.kw["enrollment"],
+                                        time.monotonic()+10)
+        policy = c.selected.schedule.policy_module.parse(self.kw["policy_raw"])
+        policy["storage"].update(generation_strategy="single-reader", preserve_last_good=False)
+        raw = self.kw["policy_raw"] = c.supervisor.canonical_json(policy)
+        self.review.update(single_reader=True, replacement_sha256=pin, prior_generation_sha256=pin,
+                           policy_sha256=hashlib.sha256(raw).hexdigest())
+        def native(src, dst, fat, remaining, binding, synthetic, **options):
+            actual = dst.stat()
+            c.card._copy(src, dst, fat, remaining, binding, (actual.st_dev, actual.st_ino), **options)
+        self.w.copy = native
+        outcome = self.run_fixture()
+        self.assertFalse(outcome["prior_generation_preserved"])
+        self.assertTrue(outcome["offline_fs_check_verified"])
+        self.assertFalse(old.exists())
+        self.assertEqual(inode, same.stat().st_ino)
+
     def test_guarded_replacement(self):
         (self.w.dst_root/"previous").write_bytes(b"fixture")
         self.review["replacement_sha256"] = c.card.replacement_digest(

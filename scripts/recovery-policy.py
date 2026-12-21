@@ -80,6 +80,10 @@ def check(value, schema, path="$"):
 def validate(policy):
     schema = parse(SCHEMA_PATH.read_bytes())
     check(policy, schema)
+    storage = policy["storage"]
+    single = storage["generation_strategy"] == "single-reader"
+    if storage["preserve_last_good"] is not (not single):
+        raise ValueError("storage strategy must explicitly match last-good retention")
     schedule = policy["schedule"]
     try:
         zone = ZoneInfo(schedule["timezone"])
