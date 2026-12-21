@@ -106,6 +106,8 @@ def _component_pins(bundle):
     groups={selected.inv.identifier(row["id"]) for row in bundle["inventory"]["groups"]}
     required={"root","media"}|{"group-"+name for name in groups}
     pins=bundle["provider_components"]
+    if type(pins) is dict and "group-adapters" in pins:
+        required.update(("group-adapters","site"))
     if type(pins) is not dict or set(pins)!=required or len(pins)>32:
         raise Deferred("exact complete owner component closure required")
     for value in pins.values():
@@ -305,8 +307,9 @@ def _provider(raw):
                for name,data in sources.items()}
         # Bind only the built-in installed coordinator API. Owner code cannot
         # select a helper executable, Python file or runtime through JSON.
-        for key in ("root","media"):
-            parts[key]=partial(parts[key],runtime=coordinator)
+        for key in ("root","media","group-adapters"):
+            if key in parts:
+                parts[key]=partial(parts[key],runtime=coordinator)
         return builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
     return build
 

@@ -32,7 +32,10 @@ def _native(row):
 def build_authorities(bundle, components, sqlite_set_capture):
     groups={row["id"]:tuple(row["members"]) for row in bundle["inventory"]["groups"]}
     selections={row["id"]:row for row in bundle["selection"]["bindings"]}
-    if (bundle["schema_version"]!=2 or set(components)!={"root","media"}|{"group-"+g for g in groups}
+    required={"root","media"}|{"group-"+g for g in groups}
+    if "group-adapters" in components:
+        required.update(("group-adapters","site"))
+    if (bundle["schema_version"]!=2 or set(components)!=required
             or set(bundle["provider_components"])!=set(components)):
         raise ValueError("complete exact owner components required")
     _callable(sqlite_set_capture)
@@ -43,11 +46,19 @@ def build_authorities(bundle, components, sqlite_set_capture):
     media=build("media",{"media_scope","hold_custody"})
     for fn in media.values():
         _callable(fn)
+    # The bundled profiles and site authority are authenticated together.
+    # Existing standalone group builders retain their original contract.
+    adapters=None
+    if "group-adapters" in components:
+        profiles={g:components["group-"+g] for g in groups}
+        adapters=_contract(components["group-adapters"](
+            copy.deepcopy(bundle),profiles=profiles,site=components["site"]),groups)
     scopes,verifiers,captures,reconcile,guards={},{},{},{},{}
     for group,members in groups.items():
         system=group in bundle["system_reviews"]
         fields={"scope","verify","captures","sqlite_sets","hold_admission","verify_assembled"}|({"reconcile"} if system else set())
-        row=build("group-"+group,fields)
+        row=(build("group-"+group,fields) if adapters is None
+             else _contract(adapters[group],fields))
         guards[group]=(_callable(row["hold_admission"]),_callable(row["verify_assembled"]))
         scopes[group]=_callable(row["scope"])
         verifiers[group]=_callable(row["verify"])

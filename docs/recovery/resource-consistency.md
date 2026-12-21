@@ -726,3 +726,101 @@ and injected kernel boundaries. No hardware or installed owner acceptance
 is implied. A populated target still blocks this writer. Keep the existing
 backup intact until a separately approved safe target and independent prior
 are available. P2 and physical acceptance remain open.
+
+### P1.3.4 — 001 recovery groups
+
+The bundled group adapters cover the nine groups and 23 members in the
+001 inventory. They are opt-in source components. They require private
+site code with authentic access to each application's recovery contracts.
+No application data, private site implementation, privileged installation
+or service change is included. The public selection remains incomplete.
+
+For this mode, dispatch schema 2 must pin the existing root, media and
+all nine `group-<id>` components plus **both** `group-adapters` and `site`.
+All use the same fixed root-owned component directory and byte verification
+before compilation. The exact map is included in the runtime digest.
+Standalone schema 2 group implementations continue to work without the
+pair. Mixing profiles and standalone builders is unsupported.
+
+The nine source profiles return fixed group IDs, ordered member ownership
+and methods, prerequisites and a comparison function. The shared adapter
+rejects changed membership, owner, method, dependency or group coverage.
+The supervisor continues to dispatch native captures and the two exact
+Codex SQLite sets. Every other capture requires an independent owner
+round trip. Each group's measurement must match at its capture boundary,
+on its isolated restore and on the final mapped candidate. The adapter
+keeps the validated measurements in memory only and exposes just the
+declared prerequisites to each comparison. A group becomes available to
+dependents only after leaving its checked capture scope normally.
+
+#### Private site integration
+
+The independently reviewed `site.py` exposes
+`build_authorities(bundle, *, group)`. Construction must be free of I/O
+and return only the following functions. Site code is privileged. It must
+use the actual owner APIs with their existing application identities and
+reservations. Never import mutable user code as root. Never synthesize
+evidence from the public inventory, a previous run or the expected pins.
+
+- `hold_admission(pins, deadline)` returns a context manager. Its witness
+  implements the admission recheck above and
+  `assembled_measurement(outputs, result, deadline)`. Outputs map each
+  member to its restored part names and final absolute assembly paths.
+  The site must check the actual mapped files, ownership, permissions,
+  metadata and application invariants. Only boot-root may map to firmware.
+- `capture_scope(pins, directory, held, deadline)` returns a context manager
+  bound to the group admission pins plus the exact attempt digest. Its
+  witness must return the same pins and fresh `capture_scope_held` evidence
+  from `recheck()`. It must hold the required reservations while captures
+  and isolated restore checks run. The owner must distinguish compatible
+  live snapshots from stores requiring quiescence.
+- The capture witness supplies
+  `capture_restore(binding, captured, restored, deadline, proof)` for each
+  non-native resource other than the Codex SQLite sets. Respect the
+  monotonic deadline and recheck the supplied proof throughout. Produce new
+  private artifacts at both destinations using the approved owner method.
+  Return exactly `group`, `resource`, `attempt_sha256`, `binding_sha256`,
+  `owner_evidence_sha256` and `checks`. The latter contains affirmative
+  capture and isolated-restore results and the exact additional checks in
+  `Group.capture` for CSMS, PostgreSQL or Kindle. The supervisor hashes
+  both outputs independently. A receipt alone cannot seal a group.
+- `source_measurement(deadline)` returns a fresh normalized projection
+  at the **captured** consistency point. For compatible concurrent writers
+  this must come from the actual snapshot boundary. A later live read may
+  have advanced. `restore_measurement(restored, prior, deadline)` must
+  derive the same projection independently by exercising the isolated
+  restored data and declared dependencies without external delivery.
+  `assembled_measurement` applies the same contract to the final outputs.
+- Only groups with a reviewed system plan supply the additional
+  `reconcile(pins, directory, deadline)` context manager with a fresh
+  restoration witness. Their capture witness must also implement
+  `restoration_recheck(pins)` independently of workload admission. The
+  installed dispatcher verifies the full compensation pins and flags.
+  Failed admission must never prevent authorized service restoration.
+
+#### Required measurements
+
+The exact private shapes and checks live in the nine group profiles.
+Use canonical lowercase SHA-256 values for content commitments and
+opaque IDs, with unique keys checked **before** building any dictionary.
+Reject duplicate records, unknown or ambiguous application states and
+incomplete inventories. Commitments must cover the full selected state,
+including payload identity, without exposing private values in logs.
+
+| Group | Independent measurements and rejection criteria |
+| --- | --- |
+| System | Exact boot, identity and peripheral selector coverage plus ownership and permission evidence. |
+| Developer | Every worktree including dirty state, both Codex sets, associated sessions and durable task state. Only pending tasks may be resumed. |
+| Remote | Both ledgers, registration and deployment receipts. Reject uncertain, running, terminal or duplicate resume entries. |
+| Charging | Actual CSMS store and schema fence with charging available, source high-watermarks, logical databases, globals, roles, extensions and compatible isolated restore. |
+| Reports | Restored warehouse, authentication and events. Committed cursors cannot exceed recovered CSMS heads. Deduplicated replay must reach every required head. |
+| Artifacts | Required references must match verified retained blobs exactly. Bind the reviewed disposition of excluded blobs to the desktop owner evidence. |
+| Mail | Verified index and exact partition of expected deliveries into pending or completed with matching payloads. |
+| Arthexis | Both selected instances and their referenced payload hashes, including shared references. |
+| Kindle | Authenticate the producer receipt independently, match the exact inbox and reject unfinished uploads. Verify trigger, registry, Tome and delivery state. |
+
+The disposable integration test runs the selected-stage supervisor with
+the real public inventory and dependency graph, synthetic private selectors,
+native SQLite and tree restore paths, and fixture site observations.
+The site-specific exports, service authorities and measurements still need
+separate installed acceptance. No P2 completion or boot approval follows.
