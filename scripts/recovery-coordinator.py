@@ -119,6 +119,12 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
             "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256",
             "scheduled_date","mode","estimated_seconds","capture_seconds","selected_user","owner_import_paths_sha256",
             "budget","target_reserve_bytes","target_reserve_inodes")
+    reuse = "replacement_sha256" in review
+    if reuse:
+        fields += ("replacement_sha256",)
+        selected._sha(review["replacement_sha256"])
+        if not guarded_mounts or review["replacement_sha256"] == review["prior_generation_sha256"]:
+            raise Deferred("replacement requires guarded independent media")
     selected.inv.fields(review,fields)
     if digest(review)!=review_sha256 or review["schema_version"]!=1 or type(review["schema_version"]) is not int:
         raise Deferred("exact independently authenticated run review required")
@@ -310,8 +316,14 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                                         "enrollment_sha256","prior_generation_sha256")}
         writer_pins.update(execution_sha256=execution,assembly_sha256=assembled["assembly_sha256"])
         media_pins={**writer_pins,**device_pins}
+        replacement = {}
+        flags = MEDIA_FLAGS
+        if reuse:
+            replacement = {"replacement_sha256": review["replacement_sha256"]}
+            media_pins.update(replacement)
+            flags += ("replacement_authorized", "post_prepare_capacity_verified")
         # The actual media owner must acquire an exclusive isolated mount
-        # scope for the exact already-enrolled, empty target. No formatting.
+        # scope for the exact already-enrolled target. No formatting.
         # Schema 2 repeats full live admission immediately before each
         # writable mount, including after the read-only filesystem checks.
         mount_options={"guard":stable_root} if guarded_mounts else {}
@@ -319,19 +331,27 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
             class WriterProof:
                 def recheck(self):
                     stable_root()
-                    _proof(mounted,media_pins,MEDIA_FLAGS)
-                    return {**media_pins,**dict.fromkeys(card.HELD,True)}
+                    _proof(mounted,media_pins,flags)
+                    return {**media_pins,**dict.fromkeys(card.HELD + flags,True)}
+
+                def prepare_replacement(self, pin, check, limit):
+                    prepare = getattr(mounted, "prepare_replacement", None)
+                    if not reuse or pin != replacement["replacement_sha256"] or not callable(prepare):
+                        raise Deferred("media owner cannot prepare replacement")
+                    check()
+                    prepare(pin, check, limit)
+                    check()
             proof=WriterProof()
             proof.recheck()
             written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
                     mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
                     partition_device_numbers=partitions,protected_device_numbers=protected,
                     prior_devno=prior,proof=proof,timeout=int(supervisor.remaining(deadline)),
-                    reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"])
+                    reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],**replacement)
             proof.recheck()
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
-                or any(written.get(k)!=v for k,v in writer_pins.items())
+                or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())
                 or written.get("prior_generation_preserved") is not True
                 or written.get("production_last_good") is not False):
             raise Deferred("candidate writer proof incomplete")

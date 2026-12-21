@@ -165,11 +165,17 @@ class IntegrationTests(unittest.TestCase):
         return self.assembly_ok
 
     @contextlib.contextmanager
-    def media_scope(self,pins,deadline):
+    def media_scope(self,pins,deadline,guard=None):
         self.events.append("media-enter")
         proof=Proof({**pins,**self.media_flags})
         proof.target_root=self.w.dst_root
         proof.target_firmware=self.w.dst_fw
+        if guard is not None and "replacement_sha256" in pins:
+            def prepare(pin, check, limit):
+                check()
+                self.assertEqual(pin, pins["replacement_sha256"])
+                (self.w.dst_root/"previous").unlink()
+            proof.prepare_replacement = prepare
         yield proof
         self.events.append("media-exit")
 
@@ -185,6 +191,21 @@ class IntegrationTests(unittest.TestCase):
 
     def run_fixture(self):
         return c._execute(**self.kw,review_sha256=c.digest(self.review))
+
+    def test_guarded_replacement(self):
+        (self.w.dst_root/"previous").write_bytes(b"fixture")
+        self.review["replacement_sha256"] = c.card.replacement_digest(
+            self.w.dst_root, self.w.dst_fw, self.kw["enrollment"], time.monotonic()+10)
+        self.kw["guarded_mounts"] = True
+        self.media_flags.update(replacement_authorized=True, post_prepare_capacity_verified=True)
+        self.assertEqual(self.run_fixture()["status"], "candidate-offline-verified")
+        self.assertFalse((self.w.dst_root/"previous").exists())
+
+    def test_unguarded_replacement_denied_before_capture(self):
+        self.review["replacement_sha256"] = "e"*64
+        with self.assertRaises(c.Deferred):
+            self.run_fixture()
+        self.assertFalse(self.events)
 
     def test_end_to_end_real_capture_assembly_payload_and_journal(self):
         outcome=self.run_fixture()

@@ -1,7 +1,7 @@
 """Held Linux custody for one enrolled USB candidate and an independent prior.
 
-The caller runs in a dedicated service mount namespace. No formatting, device
-preparation, forced unmount, removal of data or automatic fallback.
+The caller runs in a dedicated service mount namespace. No formatting, forced
+unmount or fallback. Reuse requires separately pinned, disposable contents.
 """
 from contextlib import ExitStack, contextmanager
 import ctypes
@@ -254,8 +254,66 @@ def _unmount(path):
         raise OSError(ctypes.get_errno(), "normal candidate unmount failed")
 
 
-def _check_capacity(runtime, bundle, paths, projection):
+def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None):
+    """Account for allocated regular files or clear a held, reviewed volume."""
+    if seen is None:
+        seen = set()
+    require(os.fstat(fd).st_dev == device)
+    allocated = 0
+    for index, name in enumerate(os.listdir(fd)):
+        if index % 64 == 0:
+            check()
+        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        require(entry.st_dev == device)
+        if stat.S_ISDIR(entry.st_mode):
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=fd)
+            try:
+                require(os.path.samestat(entry, os.fstat(child)))
+                if root and name == "lost+found":
+                    require(not os.listdir(child))
+                    continue
+                allocated += _walk_volume(child, device, check, remove=remove, root=False, seen=seen)
+            finally:
+                os.close(child)
+            if remove:
+                os.rmdir(name, dir_fd=fd)
+        else:
+            require(stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode))
+            if stat.S_ISREG(entry.st_mode) and entry.st_ino not in seen:
+                seen.add(entry.st_ino)
+                allocated += entry.st_blocks * 512
+            if remove:
+                os.unlink(name, dir_fd=fd)
+    return allocated
+
+
+def _volume(path, number, check, *, remove=False):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        device = os.fstat(fd).st_dev
+        require(_number(device) == number)
+        check()
+        return _walk_volume(fd, device, check, remove=remove)
+    finally:
+        os.close(fd)
+
+
+def _check_capacity(runtime, bundle, paths, projection, owner=None):
     review = bundle["review"]
+    if "replacement_sha256" in review:
+        require(owner is not None and review["replacement_sha256"] != review["prior_generation_sha256"])
+        require(runtime.card.replacement_digest(paths["root"], paths["firmware"], owner.enrollment,
+                                                owner.deadline) == review["replacement_sha256"])
+        for volume, number in zip(("firmware", "root"), owner.parts):
+            path = paths[volume]
+            reclaim = _volume(path, number, lambda: runtime.supervisor.remaining(owner.deadline))
+            fs = os.statvfs(path)
+            size = projection[volume]
+            require(fs.f_frsize > 0 and fs.f_bavail * fs.f_frsize + reclaim >=
+                    size["bytes"] + size["entries"] * fs.f_frsize + review["target_reserve_bytes"])
+            if volume == "root":
+                require(fs.f_favail >= size["entries"] + review["target_reserve_inodes"])
+        return
     for volume, path in paths.items():
         fat = volume == "firmware"
         runtime.card._empty(path, firmware=fat)
@@ -323,6 +381,8 @@ class Custody:
         self.binding = {**self.devices, **{k: self.bundle["review"][k] for k in keys},
                         "execution_sha256": result["execution_sha256"],
                         "assembly_sha256": result["assembly_sha256"]}
+        if "replacement_sha256" in self.bundle["review"]:
+            self.binding["replacement_sha256"] = self.bundle["review"]["replacement_sha256"]
         self.actual = observed
 
     @contextmanager
@@ -370,7 +430,7 @@ class Custody:
         require(self.runtime._offline(self.device, self.enrollment, self.deadline,
                                       self._inspect, self.runtime._observe) is True)
         with self._pair("ro") as paths:
-            _check_capacity(self.runtime, self.bundle, paths, projection)
+            _check_capacity(self.runtime, self.bundle, paths, projection, self)
 
     @contextmanager
     def hold(self):
@@ -438,7 +498,7 @@ class Custody:
         # Recheck after the potentially long staging interval, still read-only.
         self._preflight(self.actual)
         with self._pair("rw") as paths:
-            _check_capacity(self.runtime, self.bundle, paths, self.actual)
+            _check_capacity(self.runtime, self.bundle, paths, self.actual, self)
             proof = Mounted(self, paths)
             try:
                 proof.recheck()
@@ -453,13 +513,27 @@ class Mounted:
         self.custodian, self.live = custodian, True
         self.target_firmware = paths["firmware"]
         self.target_root = paths["root"]
+        self.started = False
+
+    def prepare_replacement(self, pin, check, deadline):
+        owner = self.custodian
+        require(not self.started and pin == owner.binding["replacement_sha256"])
+        self.recheck()
+        require(owner.runtime.card.replacement_digest(self.target_root, self.target_firmware,
+                                                      owner.enrollment, deadline) == pin)
+        self.started = True
+        for path, number in zip((self.target_firmware, self.target_root), owner.parts):
+            check()
+            _volume(path, number, check, remove=True)
+            check()
 
     def recheck(self):
         owner = self.custodian
         require(self.live and set(owner.allowed) == set(owner.parts) and
                 all(row[2] == "rw" for row in owner.allowed.values()))
         owner.recheck()
-        return {**owner.binding, "owner_media_scope_held": True, "isolated_mount_namespace_held": True,
+        reuse = "replacement_sha256" in owner.binding
+        return {**owner.binding, "replacement_authorized": reuse, "post_prepare_capacity_verified": reuse, "owner_media_scope_held": True, "isolated_mount_namespace_held": True,
                 "all_namespace_mounts_holders_swap_clear": True, "target_health_verified": True,
                 "prior_generation_independent": True, "board_power_health_clear": True}
 

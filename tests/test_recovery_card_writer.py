@@ -70,12 +70,54 @@ class WriterTests(unittest.TestCase):
     def sync(self, path):
         self.effects.append("sync")
 
-    def run_write(self):
+    def run_write(self, **kwargs):
         return writer._write_candidate(self.state,self.root,self.firmware,self.dst_root,self.dst_fw,
                     enrollment=self.media,pins=self.pins,
                     partition_device_numbers=("8:1","8:2"),protected_device_numbers=("179:2","8:9"),
                     prior_devno="9:1",proof=self.proof,timeout=20,reserve_bytes=1,reserve_inodes=1,
-                    mount_rows=lambda:[],copy=self.copy,sync=self.sync)
+                    mount_rows=lambda:[],copy=self.copy,sync=self.sync,**kwargs)
+
+    def replacement(self):
+        old = self.dst_root / "old"
+        old.write_bytes(b"old generation")
+        digest = writer.replacement_digest(self.dst_root, self.dst_fw, self.media, time.monotonic()+10)
+        self.witness.update(replacement_sha256=digest, replacement_authorized=True,
+                            post_prepare_capacity_verified=True)
+        def prepare(pin, check, deadline):
+            check()
+            self.assertEqual(pin, digest)
+            self.assertTrue((self.state/("candidate-"+self.pins["request_id"])/"intent.json").is_file())
+            old.unlink()
+        self.proof.prepare_replacement = prepare
+        return old, digest
+
+    def test_explicit_replacement(self):
+        old, digest = self.replacement()
+        result = self.run_write(replacement_sha256=digest)
+        self.assertEqual(result["replacement_sha256"], digest)
+        self.assertFalse(old.exists())
+        self.assertFalse(result["backup_admitted"])
+
+    def test_replacement_rejects_changed_payload_and_missing_authority(self):
+        old, digest = self.replacement()
+        self.witness["replacement_authorized"] = False
+        with self.assertRaises(writer.Deferred):
+            self.run_write(replacement_sha256=digest)
+        self.assertTrue(old.exists())
+        self.witness["replacement_authorized"] = True
+        (self.dst_fw/"foreign").write_bytes(b"changed")
+        with self.assertRaises(writer.Deferred):
+            self.run_write(replacement_sha256=digest)
+        self.assertTrue(old.exists())
+        self.assertFalse(self.effects)
+
+    def test_incomplete_preparation_never_copies(self):
+        old, digest = self.replacement()
+        self.proof.prepare_replacement = lambda *args: None
+        with self.assertRaises(writer.Deferred):
+            self.run_write(replacement_sha256=digest)
+        self.assertTrue(old.exists())
+        self.assertNotIn("copy", self.effects)
 
     def test_actual_payload_copy_verification_and_receipt(self):
         result=self.run_write()
