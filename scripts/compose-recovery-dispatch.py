@@ -1,0 +1,275 @@
+"""Offline private review for 001. Never load site code or inspect selected paths."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+installed = load("recovery-installed")
+private = load("compose-recovery-selection")
+package = load("check-timer-install-target")
+selected = installed.selected
+runtime = installed.coordinator
+digest = installed.digest
+fields = selected.inv.fields
+sha = selected._sha
+media = runtime.card.media
+BOX = "gway-001"
+PATHS = ("state", "workspace", "base_root", "base_firmware")
+INPUTS = ("selection", "approval", "policy")
+RUN = ("mode", "scheduled_date", "estimated_seconds", "capture_seconds", "selected_user",
+       "target_reserve_bytes", "target_reserve_inodes", "budget", "prior_generation_sha256")
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("private dispatch review rejected")
+
+
+def raw_hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def source_inputs():
+    """Commit to the checkout's public source without executing provider code."""
+    def read(name):
+        path = ROOT / name
+        require(path.resolve(strict=True) == path and path.is_file())
+        with path.open("rb") as stream:
+            data = stream.read(installed.LIMIT + 1)
+        require(0 < len(data) <= installed.LIMIT)
+        return data
+
+    inv, graph = (installed._parse(read("docs/recovery/gway-001." + kind + ".json"))
+                  for kind in ("resources", "dependencies"))
+    order = runtime.supervisor.contract.order_groups(inv, graph)
+    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 23)
+    names = ["root", "media", "group-adapters", *("group-" + key for key in order)]
+    parts = {name: raw_hash(read("owners/components/" + name + ".py")) for name in names}
+    provider = read("owners/recovery-provider.py")
+    manifest = {name: raw_hash(read(name)) for name in package.RECOVERY_RUNTIME_FILES}
+    pins = dict(inventory_sha256=digest(inv), dependencies_sha256=digest(graph),
+                runtime_manifest_sha256=raw_hash(media.canonical(manifest)),
+                provider_sha256=raw_hash(provider), public_components=parts)
+    return inv, graph, provider, pins
+
+
+def read_inputs(directory, review_sha256):
+    """Read only the four fixed metadata files through one held parent."""
+    sha(review_sha256)
+    with private.private_parent(directory / "review.json") as (parent, _):
+        before = os.fstat(parent)
+        require(stat.S_IMODE(before.st_mode) == 0o700)
+        stamps = {}
+
+        def read(key, pin):
+            name = key + ".json"
+            fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                        and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                        and 0 < info.st_size <= installed.LIMIT)
+                raw = stream.read(info.st_size + 1)
+                stamps[name] = private.stamp(info)
+                require(stamps[name] == private.stamp(os.fstat(fd)) and len(raw) == info.st_size
+                        and raw_hash(raw) == sha(pin))
+                return raw
+
+        review = installed._parse(read("review", review_sha256))
+        fields(review["inputs"], INPUTS)
+        data = {name: read(name, review["inputs"][name]) for name in INPUTS}
+        for name, stamp in stamps.items():
+            require(private.stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) == stamp)
+        require(private.stamp(before) == private.stamp(directory.lstat()))
+        return review, data, private.stamp(before)
+
+
+def check_paths(bundle, bindings):
+    paths = [Path(bundle[k]) for k in PATHS] + [Path(bundle["custody"]["prior_mount"]),
+                                               installed.OPPORTUNITIES]
+    for raw in [*(bundle[k] for k in PATHS), *bundle["owner_import_paths"],
+                bundle["custody"]["prior_mount"]]:
+        path = Path(raw)
+        require(path.is_absolute() and str(path) == raw and path != Path("/") and
+                ".." not in path.parts and not raw.startswith("//") and "\0" not in raw)
+    paths.extend(Path(row["path"]) for b in bindings.values() for row in b["selectors"])
+    # Selection validation has already compared every pair of selectors.
+    for index, path in enumerate(paths[:len(PATHS) + 2]):
+        require(not any(runtime.supervisor.overlaps(path, other) for other in paths[index+1:]))
+
+
+def check_mappings(rows, inventory, bindings):
+    """Validate layout lexically before staging. Actual payload coverage is rechecked later."""
+    members = {key: g["id"] for g in inventory["groups"] for key in g["members"]}
+    require(type(rows) is list and 0 < len(rows) <= 4096)
+    seen, targets = {}, {"root": set(), "firmware": set()}
+    for row in rows:
+        fields(row, ("group", "resource", "source", "volume", "destination"))
+        key, part, vol = row["resource"], row["source"], row["volume"]
+        require(key in members and row["group"] == members[key] and vol in targets)
+        require(type(part) is str and runtime.assembly.PART.fullmatch(part) and part != "..")
+        parts = seen.setdefault(key, set())
+        require(part not in parts and "." not in parts and (part != "." or not parts))
+        parts.add(part)
+        path = runtime.assembly._relative(row["destination"])
+        require(path.parts)
+        if vol == "firmware":
+            require(key == "boot-root")
+            path = type(path)(str(path).casefold())
+            require(not set(path.parts) & {"cmdline.txt", "config.txt", "kernel8.img"})
+        else:
+            require(str(path) not in ("etc/fstab", "usr/lib/systemd/systemd"))
+        require(not any(runtime.supervisor.overlaps(path, old) for old in targets[vol]))
+        targets[vol].add(path)
+    require(seen.keys() == members.keys())
+    for key, parts in seen.items():
+        binding = bindings[key]
+        if selected._native(binding) or binding["method"] == "sqlite-discovery":
+            require(parts == {"."} or parts == {row["id"] for row in binding["selectors"]})
+
+
+def check_capacity(bundle, bindings, base, units):
+    fields(base, ("firmware", "root"))
+    fields(units, ("firmware", "root", "staging"))
+    for size in units.values():
+        require(type(size) is int and 0 < size <= 2**31 and size & (size-1) == 0)
+    review = bundle["review"]
+    for volume, partition in zip(("firmware", "root"), bundle["enrollment"]["partitions"]):
+        part = base[volume]
+        fields(part, ("sha256", "bytes", "entries"))
+        sha(part["sha256"])
+        media.size(part["entries"])
+        require(type(part["bytes"]) is int and part["bytes"] >= 0)
+        projection = bundle["custody"]["target_projection"][volume]
+        overlays = sum(row["volume"] == volume for row in bundle["plan"]["mappings"])
+        require(projection["entries"] >= part["entries"] + overlays)
+        require(projection["bytes"] >= part["bytes"])
+        require(projection["bytes"] + units[volume]*projection["entries"] +
+                review["target_reserve_bytes"] <= partition["size_bytes"])
+    budget = runtime.system.ResourceBudget(**review["budget"])
+    # Explicit review inputs only. No statvfs of the operator's real workspace.
+    return budget.verify_projection(bindings, base, None,
+                                    statvfs=lambda _: SimpleNamespace(f_frsize=units["staging"]))
+
+
+def check_window(run, raw, now):
+    require(now.tzinfo is not None and now.utcoffset() is not None)
+    mode = run["mode"]
+    require(mode in ("manual", "scheduled"))
+    fields(run, RUN if mode == "scheduled" else (*RUN, "request_id"))
+    require(type(run["capture_seconds"]) is int and type(run["estimated_seconds"]) is int
+            and 0 < run["capture_seconds"] < run["estimated_seconds"] <= 86400)
+    require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", run["selected_user"])
+            and run["selected_user"] != "root")
+    for key in ("target_reserve_bytes", "target_reserve_inodes"):
+        media.size(run[key])
+    sha(run["prior_generation_sha256"])
+    policy = selected.schedule.policy_module.parse(raw)
+    zone, start, end, day = installed.timer.validate_inputs(
+        policy, now, run["estimated_seconds"], run["scheduled_date"], False)
+    require(zone.key == "America/Monterrey" and policy["enabled"]
+            and policy["storage"]["generation_strategy"] == "independent-media")
+    opening = selected.schedule.boundary(day, start, zone).astimezone(timezone.utc)
+    closing = selected.schedule.boundary(day, end, zone).astimezone(timezone.utc)
+    require((closing-max(now.astimezone(timezone.utc), opening)).total_seconds() >= run["estimated_seconds"])
+    if mode == "manual":
+        require(selected.REQUEST.fullmatch(run["request_id"]))
+        return run["request_id"]
+    require(now.astimezone(timezone.utc) < opening)
+    gate = installed.timer.launch_guard(raw, opening, estimated_seconds=run["estimated_seconds"],
+        policy_sha256=raw_hash(raw), scheduled_date=run["scheduled_date"])
+    require(gate["eligible"])
+    return raw_hash(gate["opportunity_id"].encode("ascii"))[:32]
+
+
+def compose(review, data, now):
+    fields(review, ("schema_version", "box_id", "source_sha256", "site_sha256", "inputs",
+                    "paths", "owner_import_paths", "system_reviews", "custody", "enrollment",
+                    "base", "allocation_units", "mappings", "run"))
+    require(type(review["schema_version"]) is int and review["schema_version"] == 1 and review["box_id"] == BOX)
+    fields(review["paths"], PATHS)
+    fields(review["inputs"], INPUTS)
+    fields(data, INPUTS)
+    require(all(review["inputs"][key] == raw_hash(data[key]) for key in INPUTS))
+    inventory, graph, provider, pins = source_inputs()
+    require(digest(pins) == review["source_sha256"])
+    require(review["custody"]["runtime_manifest_sha256"] == pins["runtime_manifest_sha256"])
+    run, raw = review["run"], data["policy"]
+    request = check_window(run, raw, now)
+    selection, approval = (installed._parse(data[key]) for key in ("selection", "approval"))
+    bundle = dict(schema_version=2, inventory=inventory, dependencies=graph, selection=selection,
+                  approval=approval, **review["paths"], owner_import_paths=review["owner_import_paths"],
+                  provider_sha256=pins["provider_sha256"], system_reviews=review["system_reviews"],
+                  custody=review["custody"], enrollment=review["enrollment"],
+                  provider_components={**pins["public_components"], "site": sha(review["site_sha256"])})
+    shared = dict(schema_version=1, box_id=BOX, inventory_sha256=pins["inventory_sha256"],
+                  dependencies_sha256=pins["dependencies_sha256"], selection_sha256=digest(selection),
+                  approval_sha256=digest(approval),
+                  enrollment_sha256=media.digest(media.normalize_enrollment(bundle["enrollment"])))
+    plan = bundle["plan"] = dict(**shared, base_sha256=digest(review["base"]), mappings=review["mappings"])
+    bundle["review"] = {**shared, **run, "request_id": request, "policy_sha256": raw_hash(raw),
+                        "assembly_plan_sha256": digest(plan), "owner_runtime_sha256": installed._runtime_pin(bundle),
+                        "owner_import_paths_sha256": digest(bundle["owner_import_paths"])}
+    bindings = installed._validate(bundle, raw, provider, run["mode"])
+    check_paths(bundle, bindings)
+    check_mappings(plan["mappings"], inventory, bindings)
+    check_capacity(bundle, bindings, review["base"], review["allocation_units"])
+    return bundle
+
+
+def process(directory, pin, now, *, write=False):
+    review, inputs, parent = read_inputs(directory, pin)
+    bundle = compose(review, inputs, now)
+    raw = private.encode_private(bundle)
+    if write:
+        # Recheck private metadata immediately before exclusive publication.
+        require(read_inputs(directory, pin)[2] == parent)
+        private.write_private(directory / "dispatch.draft.json", bundle, expected_parent=parent)
+    return {"status": "private-dispatch-draft" if write else "private-dispatch-checked",
+            "dispatch_sha256": raw_hash(raw), "resource_count": len(bundle["inventory"]["resources"]),
+            "group_count": len(bundle["inventory"]["groups"]), "owner_authenticated": False,
+            "capacity_observed": False, "admitted": False, "activation_authorized": False}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--source-pins", action="store_true")
+    parser.add_argument("--directory", type=Path)
+    parser.add_argument("--review-sha256")
+    parser.add_argument("--write-draft", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.source_pins:
+            require(args.directory is None and args.review_sha256 is None and not args.write_draft)
+            pins = source_inputs()[-1]
+            result = {"source_sha256": digest(pins), **pins}
+        else:
+            require(args.directory is not None and args.review_sha256 is not None)
+            result = process(args.directory, args.review_sha256, datetime.now(timezone.utc),
+                             write=args.write_draft)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
+        print(json.dumps({"status": "rejected", "admitted": False, "activation_authorized": False}))
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

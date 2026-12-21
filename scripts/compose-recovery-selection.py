@@ -107,12 +107,19 @@ def read_private(path):
     return json.loads(raw, object_pairs_hook=inventory.unique_pairs)
 
 
-def write_private(path, plan):
+def encode_private(plan):
     raw = (json.dumps(plan, sort_keys=True, ensure_ascii=True, allow_nan=False,
                       indent=2) + "\n").encode("ascii")
     if len(raw) > inventory.LIMIT:
         raise ValueError("composed selection exceeds metadata bound")
+    return raw
+
+
+def write_private(path, plan, *, expected_parent=None):
+    raw = encode_private(plan)
     with private_parent(path) as (directory, name):
+        if expected_parent is not None and stamp(os.fstat(directory)) != expected_parent:
+            raise ValueError("private review directory changed")
         temp = ".selection-" + secrets.token_hex(16)
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=directory)
