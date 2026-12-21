@@ -598,14 +598,14 @@ are rejected and require independent owner reconciliation.
 
 `owners/recovery-provider.py` is the source-owned composition entrypoint for
 an explicitly reviewed provider installation. It is not an automatically
-installed default provider. Dispatch schema 2 adds exactly one field,
-`provider_components`, to schema 1. Its mapping contains `root`, `media`, and
+installed default provider. Dispatch schema 2 adds two fields,
+`provider_components` and `custody`, to schema 1. The component map contains `root`, `media`, and
 `group-<group ID>` for every exact approved inventory group, each with the
 SHA-256 of the actual reviewed Python source bytes. No path, import, command
 or callable selector can appear in that mapping. Schema 1 retains its existing
 explicit standalone-provider behavior; schema 2 never falls back to it.
-`owner_runtime_sha256` now additionally binds this complete map for schema 2;
-the provider source hash continues to bind the composition entrypoint itself.
+`owner_runtime_sha256` also binds the complete map and custody review for
+schema 2. The provider source hash binds the composition entrypoint itself.
 
 The dispatcher checks each fixed `/opt/gway-box/owners/components/<ID>.py`
 file through the existing canonical root-owned regular-file reader. It
@@ -624,9 +624,10 @@ component builders, passing each a separate copy of the approved dispatch:
 - `root`: `root_scope`, `assembled_verifier` (real board/customer, installed
   identity, resource coverage, independent prior generation, and restored
   ownership/metadata/boot checks).
-- `media`: `media_scope` (real exclusive isolated mount ownership for the
+- `media`: `hold_custody` and `media_scope` (real exclusive isolated mount ownership for the
   exact enrolled empty target; no format or overwrite authority inferred).
-- Each `group-<group ID>`: `scope(directory, attempt, held)`,
+- Each `group-<group ID>`: `hold_admission(pins, deadline)`,
+  `verify_assembled(directory, result, deadline)`, `scope(directory, attempt, held)`,
   `verify(restored, dependencies)`, `captures` (mapping of non-native member IDs
   to real capture/restore callbacks) and `sqlite_sets` (explicit member IDs for
   which the group owner selects the Box SQLite set capture helper). A group
@@ -646,11 +647,71 @@ Selection of every related file and any owner-specific history/replay contract
 remains an explicit owner obligation. The helper's output is keyed by selector
 ID, like the native selected capture.
 
-No authority component, private dispatch/policy, or opportunity directory is
-created by this change or the existing inactive runtime installation. The
-owner must review, install and pin the actual root/media and group sources
-and their dependencies separately. The provider composition is executable
-source and the SQLite helper performs real operations on disposable tests;
-fixture callbacks are not evidence of the live owner contracts. The current
-populated card remains ineligible: no new write or scheduling authority, no
-legacy migration, and no operational acceptance claimed by this source step.
+### Installed system and media custody (P1.3.3)
+
+Box supplies the two reviewed sources in `owners/components/root.py` and
+`owners/components/media.py`. Their builders use the existing coordinator
+API. The root builder receives the shared custody context and the exact
+group guards from the provider. Construction has no host or media effects.
+The inactive Ansible package deliberately leaves these privileged components,
+the entrypoint, the site-specific group code and the private files uninstalled.
+
+The private `custody` review requires exactly the following values.
+
+- `machine_id_sha256` binds the exact bytes of the installed machine ID.
+  `runtime_manifest_sha256` is the compact sorted JSON SHA-256 from the
+  dedicated deployment receipt. Root checks the installed file closure,
+  ownership and hashes, the provider and every component on each live check.
+- `max_temperature_millicelsius` is an explicit positive integer at most
+  85000. CPU temperature must stay below it. Any active or latched
+  throttling bits, unknown observation, or unavailable firmware tool defers.
+- `prior_mount` identifies a pre-existing, separate, read-only ext4 archive
+  on an independent read-only disk. Both the filesystem and the block device
+  must report read-only. The archive contains `root/`, `firmware/` and the
+  exact prior offline verification `completion.json`. The existing review
+  field `prior_generation_sha256` pins that terminal receipt. Box rehashes
+  both trees, checks the boot references with `prior_enrollment`, and checks
+  the assembly digest against the receipt before any candidate mount.
+  The prior cannot share the source, unlock or target disk. A legacy backup
+  without this independently verified archive needs a separately reviewed
+  preservation or migration step before it can serve as the prior.
+- `target_projection` contains `root` and `firmware`, each with positive
+  `bytes` and `entries` upper bounds covering the entire assembled volume.
+  Both the projection and actual payload must fit with the approved reserves.
+  The existing staging projection remains independent.
+
+Each group holds an owner admission scope in dependency order for the whole
+transaction. Its live `recheck()` must return the supplied group, request,
+review, selection, approved members and owner restore evidence pins plus
+`installed_identity_verified`, `owner_coverage_verified` and
+`customer_impact_clear` as true. The owner is responsible for its actual
+service and dependency observations. These scopes must coexist with the
+coordinator's existing package, selected-user and narrower capture locks.
+The required per-group `verify_assembled` checks the final mapped payload,
+including the ownership, permissions and replay invariants of that group.
+All groups must succeed before Box rehashes the final assembly and binds
+its execution and assembly digests to one use of the writable scope.
+
+The Linux media custodian requires a dedicated mount namespace distinct
+from PID 1 with private propagation at its staging locations. It holds
+cooperative locks on pinned disk and partition descriptors, checks disk
+sequence and size, directly probes partition identity, verifies current
+lsblk topology and source/unlock exclusion and rejects mounts seen in
+other observable process mount namespaces, holders or swap use. Any
+uncertain observation defers. Advisory locks require cooperating writers.
+The custodian never selects the boot disk or /dev/sda, formats, repairs,
+repartitions, deletes data, forces unmounts or tries another target.
+
+Before capture and again before writable mounts it requires clean offline
+checks, mounts read-only with ext4 journal replay disabled, checks emptiness
+and capacity, then unmounts normally. It repeats full coordinator admission
+before each writable mount. Only the exact private mount IDs are allowed.
+An interrupted pair unwinds in reverse order. Replaced mounts block cleanup
+and completion. The existing writer rechecks capacity, integrity, metadata
+and boot references. The coordinator then verifies the unmounted filesystems.
+
+Tests use disposable trees, SQLite databases, fixture owner observations
+and injected kernel boundaries. No hardware or installed owner acceptance
+is implied. A populated target still blocks this writer. Keep the existing
+backup intact until a separately approved safe target and independent prior
+are available. P2 and physical acceptance remain open.

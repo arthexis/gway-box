@@ -40,15 +40,15 @@ def build_authorities(bundle, components, sqlite_set_capture):
     # rewrite another's binding or the dispatcher-owned approved review.
     def build(name,fields):
         return _contract(_callable(components[name])(copy.deepcopy(bundle)),fields)
-    root=build("root",{"root_scope","assembled_verifier"})
-    media=build("media",{"media_scope"})
-    for fn in (*root.values(),*media.values()):
+    media=build("media",{"media_scope","hold_custody"})
+    for fn in media.values():
         _callable(fn)
-    scopes,verifiers,captures,reconcile={},{},{},{}
+    scopes,verifiers,captures,reconcile,guards={},{},{},{},{}
     for group,members in groups.items():
         system=group in bundle["system_reviews"]
-        fields={"scope","verify","captures","sqlite_sets"}|({"reconcile"} if system else set())
+        fields={"scope","verify","captures","sqlite_sets","hold_admission","verify_assembled"}|({"reconcile"} if system else set())
         row=build("group-"+group,fields)
+        guards[group]=(_callable(row["hold_admission"]),_callable(row["verify_assembled"]))
         scopes[group]=_callable(row["scope"])
         verifiers[group]=_callable(row["verify"])
         if system:
@@ -66,6 +66,12 @@ def build_authorities(bundle, components, sqlite_set_capture):
         captures.update({name:_callable(fn) for name,fn in explicit.items()})
         captures.update({name:sqlite_set_capture for name in sqlite_sets})
 
+    root=_contract(_callable(components["root"])(copy.deepcopy(bundle),
+                   hold_custody=media["hold_custody"],guards=guards),
+                   {"root_scope","assembled_verifier"})
+    for fn in root.values():
+        _callable(fn)
+
     @contextmanager
     def group_scope_factory(name,directory,attempt,held):
         if name not in scopes:
@@ -81,6 +87,6 @@ def build_authorities(bundle, components, sqlite_set_capture):
         with reconcile[name](pins,directory,deadline) as proof:
             yield proof
 
-    return {**root,**media,"group_scope_factory":group_scope_factory,
+    return {**root,"media_scope":media["media_scope"],"group_scope_factory":group_scope_factory,
             "verifiers":verifiers,"captures":captures,
             "reconciliation_scope_factory":reconciliation_scope_factory}

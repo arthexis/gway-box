@@ -25,7 +25,7 @@ provider=load("provider_test",ROOT/"owners/recovery-provider.py")
 
 class ProviderTests(unittest.TestCase):
     def setUp(self):
-        self.bundle={"schema_version":2,"inventory":{"groups":[
+        self.bundle={"schema_version":2,"custody":{},"inventory":{"groups":[
             {"id":"developer-continuation","members":["dbs","history"]},
             {"id":"reports-replay","members":["warehouse"]}]},
             "selection":{"bindings":[
@@ -44,11 +44,11 @@ class ProviderTests(unittest.TestCase):
         self.scope=scope
         self.verify=lambda *a: True
         self.capture=lambda *a: self.calls.append(a)
-        self.parts={"root":lambda b:{"root_scope":scope,"assembled_verifier":self.verify},
-            "media":lambda b:{"media_scope":scope},
-            "group-developer-continuation":lambda b:{"scope":scope,"verify":self.verify,
+        self.parts={"root":lambda b,**kw:{"root_scope":scope,"assembled_verifier":self.verify},
+            "media":lambda b:{"media_scope":scope,"hold_custody":scope},
+            "group-developer-continuation":lambda b:{"scope":scope,"verify":self.verify,"hold_admission":scope,"verify_assembled":self.verify,
                  "captures":{"history":self.capture},"sqlite_sets":["dbs"]},
-            "group-reports-replay":lambda b:{"scope":scope,"verify":self.verify,
+            "group-reports-replay":lambda b:{"scope":scope,"verify":self.verify,"hold_admission":scope,"verify_assembled":self.verify,
                  "captures":{},"sqlite_sets":[],"reconcile":scope}}
 
     def test_composes_exact_live_callbacks_without_entering_scopes(self):
@@ -71,7 +71,7 @@ class ProviderTests(unittest.TestCase):
                                      ({"history":self.capture},["dbs","dbs"])):
             with self.subTest(explicit=explicit.keys(),sqlite_sets=sqlite_sets):
                 parts=dict(self.parts)
-                parts["group-developer-continuation"]=lambda b:{"scope":self.scope,"verify":self.verify,
+                parts["group-developer-continuation"]=lambda b:{"scope":self.scope,"verify":self.verify,"hold_admission":self.scope,"verify_assembled":self.verify,
                                               "captures":explicit,"sqlite_sets":sqlite_sets}
                 with self.assertRaises(ValueError):
                     provider.build_authorities(self.bundle,parts,installed._capture_sqlite_set)
@@ -82,14 +82,14 @@ class ProviderTests(unittest.TestCase):
         del parts["media"]
         with self.assertRaises(ValueError): provider.build_authorities(self.bundle,parts,self.capture)
         parts=dict(self.parts)
-        parts["group-reports-replay"]=lambda b:{"scope":self.scope,"verify":self.verify,"captures":{},"sqlite_sets":[]}
+        parts["group-reports-replay"]=lambda b:{"scope":self.scope,"verify":self.verify,"hold_admission":self.scope,"verify_assembled":self.verify,"captures":{},"sqlite_sets":[]}
         with self.assertRaises(ValueError): provider.build_authorities(self.bundle,parts,self.capture)
         self.assertEqual(self.calls,[])
 
     def test_builder_cannot_change_other_review(self):
         original=copy.deepcopy(self.bundle)
         parts=dict(self.parts)
-        def root(bundle):
+        def root(bundle,**kw):
             bundle["selection"]["bindings"].clear()
             return self.parts["root"](bundle)
         parts["root"]=root

@@ -5,6 +5,7 @@ Only existing root-owned, independently pinned local owner code can supply
 live authority; configuration data never chooses a callable or executable.
 """
 from contextlib import contextmanager
+from functools import partial
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -97,6 +98,7 @@ def _runtime_pin(bundle):
            "owner_import_paths":bundle["owner_import_paths"]}
     if bundle.get("schema_version")==2:
         value["provider_components"]=bundle["provider_components"]
+        value["custody"]=bundle["custody"]
     return digest(value)
 
 
@@ -109,6 +111,33 @@ def _component_pins(bundle):
     for value in pins.values():
         selected._sha(value)
     return pins
+
+
+def _custody_review(bundle):
+    review=bundle["custody"]
+    selected.inv.fields(review, ("machine_id_sha256","runtime_manifest_sha256",
+                                "max_temperature_millicelsius","prior_mount","prior_enrollment",
+                                "target_projection"))
+    for key in ("machine_id_sha256","runtime_manifest_sha256"):
+        selected._sha(review[key])
+    limit=review["max_temperature_millicelsius"]
+    if type(limit) is not int or not 0<limit<=85000:
+        raise Deferred("reviewed board temperature limit required")
+    prior=Path(review["prior_mount"])
+    if (not prior.is_absolute() or prior==Path("/") or ".." in prior.parts
+            or str(prior)!=review["prior_mount"] or str(prior).startswith("//")):
+        raise Deferred("canonical independent prior archive mount required")
+    media=coordinator.card.media
+    old,new=map(media.normalize_enrollment,(review["prior_enrollment"],bundle["enrollment"]))
+    for key in ("uuid","partuuid"):
+        if {p[key] for p in old["partitions"]}&{p[key] for p in new["partitions"]}:
+            raise Deferred("prior and candidate boot identities overlap")
+    projection=review["target_projection"]
+    selected.inv.fields(projection,("firmware","root"))
+    for row in projection.values():
+        selected.inv.fields(row,("bytes","entries"))
+        for value in row.values():
+            media.size(value)
 
 
 def _component_bytes(bundle):
@@ -127,7 +156,7 @@ def _component_bytes(bundle):
 def _validate(bundle,policy_raw,provider_raw,mode):
     if (type(bundle) is not dict or type(bundle.get("schema_version")) is not int
             or bundle["schema_version"] not in (1,2)
-            or set(bundle)!=(BUNDLE_FIELDS|({"provider_components"} if bundle["schema_version"]==2 else set()))
+            or set(bundle)!=(BUNDLE_FIELDS|({"provider_components","custody"} if bundle["schema_version"]==2 else set()))
             or mode not in ("manual","scheduled")):
         raise Deferred("exact private dispatch required")
     review=bundle["review"]
@@ -154,6 +183,7 @@ def _validate(bundle,policy_raw,provider_raw,mode):
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
     if bundle["schema_version"]==2:
         _component_pins(bundle)
+        _custody_review(bundle)
     # Pure review validation before any provider import, slot claim or unit
     # effect. Actual base hashes/space are verified again by the coordinator.
     budget=coordinator.system.ResourceBudget(**review["budget"])
@@ -271,6 +301,10 @@ def _provider(raw):
         builder=_compile_builder(raw,PROVIDER)
         parts={name:_compile_builder(data,COMPONENTS/(name+".py"))
                for name,data in sources.items()}
+        # Bind only the built-in installed coordinator API. Owner code cannot
+        # select a helper executable, Python file or runtime through JSON.
+        for key in ("root","media"):
+            parts[key]=partial(parts[key],runtime=coordinator)
         return builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
     return build
 
@@ -405,6 +439,8 @@ def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_dir
     authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check,dispatch_sha256)
     options={k:bundle[k] for k in ("inventory","dependencies","selection","approval","plan",
                     "enrollment","state","workspace","base_root","base_firmware","owner_import_paths")}
+    if bundle["schema_version"]==2:
+        options["guarded_mounts"]=True
     return execute(**options,**authority,review=review,review_sha256=digest(review),policy_raw=policy_raw,
                    dispatch_sha256=dispatch_sha256)
 
