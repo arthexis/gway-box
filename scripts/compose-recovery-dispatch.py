@@ -71,14 +71,22 @@ def source_inputs():
 
 def read_inputs(directory, review_sha256):
     """Read only the four fixed metadata files through one held parent."""
+    def names(review):
+        fields(review["inputs"], INPUTS)
+        return {key: (key+".json", review["inputs"][key]) for key in INPUTS}
+    return read_reviewed(directory, "review.json", review_sha256, names)
+
+
+def read_reviewed(directory, filename, review_sha256, names):
+    """Only callers define filenames. Private data supplies digests, never paths."""
     sha(review_sha256)
-    with private.private_parent(directory / "review.json") as (parent, _):
+    with private.private_parent(directory / filename) as (parent, _):
         before = os.fstat(parent)
         require(stat.S_IMODE(before.st_mode) == 0o700)
         stamps = {}
 
-        def read(key, pin):
-            name = key + ".json"
+        def read(name, pin):
+            require(Path(name).name == name and name not in ("", ".", ".."))
             fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
                          dir_fd=parent)
             with os.fdopen(fd, "rb") as stream:
@@ -92,9 +100,8 @@ def read_inputs(directory, review_sha256):
                         and raw_hash(raw) == sha(pin))
                 return raw
 
-        review = installed._parse(read("review", review_sha256))
-        fields(review["inputs"], INPUTS)
-        data = {name: read(name, review["inputs"][name]) for name in INPUTS}
+        review = installed._parse(read(filename, review_sha256))
+        data = {key: read(name, pin) for key, (name, pin) in names(review).items()}
         for name, stamp in stamps.items():
             require(private.stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) == stamp)
         require(private.stamp(before) == private.stamp(directory.lstat()))

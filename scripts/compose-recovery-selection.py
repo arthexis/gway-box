@@ -116,7 +116,12 @@ def encode_private(plan):
 
 
 def write_private(path, plan, *, expected_parent=None):
-    raw = encode_private(plan)
+    write_private_bytes(path, encode_private(plan), expected_parent=expected_parent)
+
+
+def write_private_bytes(path, raw, *, expected_parent):
+    if type(raw) is not bytes or not 0 < len(raw) <= inventory.LIMIT:
+        raise ValueError("invalid private output")
     with private_parent(path) as (directory, name):
         if expected_parent is not None and stamp(os.fstat(directory)) != expected_parent:
             raise ValueError("private review directory changed")
