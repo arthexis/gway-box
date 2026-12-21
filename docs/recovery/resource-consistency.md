@@ -909,3 +909,59 @@ The offline capacity check rejects impossible staging budgets and nominal
 partition sizes. Actual free blocks, inodes, current owner identity, payload
 coverage, producer authenticity and the independent prior still require live
 verification. A valid draft authorizes no node or media action.
+
+### P1.4 — Assemble private owner code for review
+
+The offline site composer joins nine independently reviewed owner factories
+into a single private Python source draft compatible with the installed
+schema 2 loader. Use it before preparing the dispatch draft. The existing
+single-file site interface remains available. Neither path supplies default
+application identities or authority.
+
+Use a separate 0700 directory outside Git, the selected inputs and installed
+locations. Provide regular 0600 single-link files owned by the reviewing
+account. No private implementation or credentials belong in this repository.
+
+- Provide exactly one required input named `owner-<group-id>.py` per
+  group in the public inventory. Use UTF-8, LF and a final newline. The
+  first line must be `def build_authorities(bundle, *, group):`.
+- In that function define plain local functions for admission (two
+  arguments), capture (four) and, only for the reviewed system groups,
+  independent reconciliation (three). Use ordinary positional arguments,
+  without decorators, defaults or annotations. Imports and context manager
+  construction belong inside the callbacks. Finish with a literal dictionary
+  mapping `hold_admission`, `capture_scope` and, where required, `reconcile`
+  to the local functions. Use the private site integration contract above.
+  Each source file is limited to 256 KiB and the aggregate to 1 MiB.
+- Provide an independently authenticated `site-review.json` with exactly
+  the fields below. Obtain its raw SHA-256 separately. Refuse an unexpected
+  source, owner, change of scope or unreviewed service plan.
+
+| Field | Value |
+| --- | --- |
+| `schema_version`, `box_id` | Integer 1 and `gway-001` |
+| `source_sha256` | Public commitment from the dispatch composer's `--source-pins` |
+| `groups` | All nine group IDs mapped to the SHA-256 of the exact owner file bytes |
+| `policy_sha256` | SHA-256 of the exact approved policy bytes |
+| `selection_sha256`, `approval_sha256`, `system_reviews_sha256` | Coordinator digests of the corresponding JSON values, sorted ASCII JSON with default separators and a final newline |
+| `system_groups` | Exact list of keys of the system reviews object, limited to Reports and Kindle |
+
+Check the prospective source without importing it or writing files.
+
+    python3 -I -B scripts/compose-recovery-site.py \
+      --directory /private/site-review --review-sha256 "$SITE_REVIEW_SHA256"
+
+Only the explicit option `--write-draft` publishes a new `site.draft.py`
+in that directory. It rechecks inputs and directory identity before
+exclusive publication. Independently inspect the result and compare its
+raw digest to the receipt before supplying the approved `site_sha256` to
+the private dispatch review. The generated entry point checks the reviewed
+source components, inventory, dependencies, policy binding, selection,
+approvals and system plans before selecting a group.
+
+Static validation and compilation do not prove application behavior.
+All fragments share the same privileged interpreter when installed.
+Only trusted owner code may enter this process. Independently exercise
+each real owner scope, compensation and replay contract under the approved
+site boundary. No installation, authentication, reservation, service action,
+device access or operational acceptance occurs during composition.
