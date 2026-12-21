@@ -1,0 +1,385 @@
+"""Nine groups on disposable data. No installed owner or block device access."""
+from contextlib import ExitStack, closing, contextmanager
+import copy
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import test_recovery_provider as wiring
+
+installed = wiring.installed
+runtime = installed.coordinator
+sv = runtime.supervisor
+selected = runtime.selected
+digest = runtime.digest
+ROOT = wiring.ROOT
+COMPONENTS = ROOT / "owners/components"
+A, B, C = "a" * 64, "b" * 64, "c" * 64
+principal = wiring.load("group_root", COMPONENTS / "root.py")
+
+
+def doc(name):
+    return json.loads((ROOT / "docs/recovery" / ("gway-001." + name + ".json")).read_text())
+
+
+def projections():
+    restart = {"states": {A: "pending", B: "uncertain"}, "resume": [A]}
+    delivery = {"expected": {A: B, B: C}, "pending": {A: B}, "delivered": {B: C}}
+    return {
+        "system-rebuild": dict(boot_root={"item": A}, identity={"item": A},
+                               peripherals={"item": B}, ownership=C),
+        "developer-continuation": {"worktrees": {"item": A}, "codex-primary": {"item": B},
+                                   "codex-agent": {"item": C}, "sessions": A, "tasks": restart},
+        "remote-continuation": {"remote-jobs": restart, "executor-jobs": restart,
+                                "deployment_receipts": {A: B}, "registration": A},
+        "charging-recovery": dict(csms_schema=A, source_heads={A: 7}, databases={A: B},
+                                  globals=A, roles=B, extensions=C),
+        "reports-replay": dict(warehouse=B, auth=C, cursors={A: 6}, replayed={A: 7}, events=A),
+        "artifact-recovery": dict(index=A, required={A: C}, retained={A: C}, omission_review=B),
+        "mail-replay": dict(index=C, deliveries=delivery),
+        "arthexis-recovery": dict(local=A, app=B, local_refs={A: C}, app_refs={B: C},
+                                  payloads={A: C, B: C}),
+        "kindle-replay": dict(inbox=A, producer_inbox=A, producer_receipt=B, unfinished=[],
+                              triggers=B, registry=C, tome=A, deliveries=delivery),
+    }
+
+
+class Outer:
+    def recheck(self):
+        return True
+
+
+class GroupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name).resolve()
+        self.source = self.workspace / "inputs"
+        self.source.mkdir(mode=0o700)
+        self.request = "d"*32
+        self.base = self.workspace / ("attempt-" + self.request)
+        self.base.mkdir(mode=0o700)
+        inv, graph = doc("resources"), doc("dependencies")
+        self.order = sv.contract.order_groups(inv, graph)
+        self.groups = {row["id"]: row["members"] for row in inv["groups"]}
+        selection = doc("selection")
+        for binding in selection["bindings"]:
+            key = binding["id"]
+            path = self.source / key
+            method = binding["method"]
+            if method in ("sqlite", "sqlite-discovery"):
+                kind = "sqlite"
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE records(name TEXT)")
+                    db.execute("INSERT INTO records VALUES (?)", (key,))
+            elif method in ("git-worktree", "stable-tree"):
+                kind = "git-worktree" if method == "git-worktree" else "directory"
+                path.mkdir(mode=0o700)
+                (path / "content").write_text(key)
+                if kind == "git-worktree":
+                    (path / ".git").mkdir()
+                    (path / ".git/HEAD").write_text("ref: refs/heads/main\n")
+            else:
+                kind = "file"
+                path.write_text(key)
+            binding.update(basis=dict(kind="owner-source", repository="test/fixture", revision="a"*40),
+                           selectors=[dict(id="item", kind=kind, path=str(path))])
+        approval = dict(schema_version=1, box_id="gway-001", selection_sha256=digest(selection),
+                        inventory_review_sha256=A,
+                        resources=[dict(id=row["id"], binding_sha256=digest(row), owner_evidence_sha256=B)
+                                   for row in selection["bindings"]],
+                        groups=[dict(id=g, owner_restore_evidence_sha256=C) for g in self.order])
+        self.bindings = selected._review(inv, graph, selection, approval, digest(approval))
+        self.raw = {key: (COMPONENTS / (key+".py")).read_bytes()
+                    for key in ["root", "media", "group-adapters", *("group-"+g for g in self.order)]}
+        self.raw["site"] = b"# disposable site only"
+        self.provider = (ROOT / "owners/recovery-provider.py").read_bytes()
+        policy = doc("example")
+        policy["enabled"] = True
+        policy["schedule"].update(time="12:00", window_end="16:00")
+        policy["content"]["include"] = [str(self.source)]
+        self.policy = sv.canonical_json(policy)
+        plan = {"mappings": [dict(group=g, resource=k, source=".", volume="root", destination=k)
+                             for g, members in self.groups.items() for k in members]}
+        self.review = dict(box_id="gway-001", request_id=self.request, selection_sha256=digest(selection),
+                           approval_sha256=digest(approval), policy_sha256=sv.digest(self.policy),
+                           assembly_plan_sha256=digest(plan), owner_runtime_sha256=C)
+        self.bundle = dict(schema_version=2, review=self.review, inventory=inv, dependencies=graph,
+                           selection=selection, approval=approval, workspace=str(self.workspace),
+                           provider_components={k: hashlib.sha256(v).hexdigest() for k,v in self.raw.items()},
+                           system_reviews={}, plan=plan, custody={}, owner_import_paths=[],
+                           provider_sha256=hashlib.sha256(self.provider).hexdigest())
+        self.source_rows, self.restore_rows, self.assembled_rows = projections(), projections(), projections()
+        self.live = self.held = True
+        self.calls = []
+        self.capture_fault = None
+        self.deadline = time.monotonic() + 120
+        clock = patch.object(selected, "datetime", wraps=datetime)
+        clock.start().now.return_value = datetime(2026, 12, 20, 18, 5, tzinfo=timezone.utc)
+        self.addCleanup(clock.stop)
+
+    def site(self, bundle, *, group):
+        outer = self
+
+        @contextmanager
+        def admission(pins, deadline):
+            class Guard:
+                def recheck(self):
+                    return dict(**pins, installed_identity_verified=True,
+                                owner_coverage_verified=True, customer_impact_clear=outer.live)
+
+                def assembled_measurement(self, paths, result, deadline):
+                    outer.assertEqual(set(paths), set(outer.groups[group]))
+                    for key in paths:
+                        outer.assertEqual(paths[key], {".": outer.base / "assembly/root" / key})
+                    return outer.assembled_rows[group]
+            yield Guard()
+
+        @contextmanager
+        def capture(pins, directory, held, deadline):
+            class Lease:
+                def recheck(self):
+                    return dict(**pins, capture_scope_held=outer.held)
+
+                def capture_restore(self, binding, captured, restored, deadline, proof):
+                    # Only disposable fixture content here. Never an installed
+                    # database, private inbox or actual logical export.
+                    proof.recheck()
+                    outer.calls.append(binding["id"])
+                    shutil.copyfile(binding["selectors"][0]["path"], captured)
+                    shutil.copyfile(captured, restored)
+                    key = binding["id"]
+                    extra = {
+                        "csms": ["active_store_verified", "schema_handoff_excluded",
+                                 "compatible_capture_verified", "charging_available"],
+                        "postgres": ["logical_dump_verified", "roles_restored", "globals_restored",
+                                     "extensions_restored", "consumers_verified"],
+                        "kindle-state": ["producer_authenticated", "upload_complete", "triggers_reviewed"]}
+                    checks = dict.fromkeys(["capture_verified", "isolated_restore_verified",
+                                            *extra.get(key, [])], True)
+                    if outer.capture_fault in checks:
+                        checks[outer.capture_fault] = False
+                    return dict(group=group, resource=key, attempt_sha256=pins["attempt_sha256"],
+                                binding_sha256=digest(binding), owner_evidence_sha256=B, checks=checks)
+
+                def source_measurement(self, deadline):
+                    return outer.source_rows[group]
+
+                def restore_measurement(self, restored, prior, deadline):
+                    for key, path in restored.items():
+                        kind = outer.bindings[key]["selectors"][0]["kind"]
+                        if kind == "sqlite":
+                            uri = (path/"item").as_uri() + "?mode=ro&immutable=1"
+                            with closing(sqlite3.connect(uri, uri=True)) as db:
+                                outer.assertEqual(db.execute("SELECT name FROM records").fetchall(), [(key,)])
+                        elif kind == "file":
+                            outer.assertEqual(path.read_text(), key)
+                        else:
+                            outer.assertEqual((path/"item/content").read_text(), key)
+                    return outer.restore_rows[group]
+
+                def restoration_recheck(self, pins):
+                    return {**pins, **dict.fromkeys(installed.RESTORE_FLAGS, True)}
+            yield Lease()
+
+        @contextmanager
+        def reconcile(pins, directory, deadline):
+            class Fresh:
+                def recheck(self):
+                    return {**pins, **dict.fromkeys(installed.FRESH_FLAGS, True)}
+            yield Fresh()
+
+        result = {"hold_admission": admission, "capture_scope": capture}
+        if group in bundle["system_reviews"]:
+            result["reconcile"] = reconcile
+        return result
+
+    def build(self):
+        original = installed._compile_builder
+        def builder(raw, path):
+            if path.stem == "site":
+                return self.site
+            if path.stem == "root":
+                def receive(bundle, *, runtime, guards, hold_custody):
+                    self.guards = guards
+                    return {"root_scope": self.hold, "assembled_verifier": self.verify_assembly}
+                return receive
+            return original(raw, path)
+        with patch.object(installed, "_read", side_effect=lambda path,**kw: self.raw[path.stem]), \
+             patch.object(installed, "_compile_builder", side_effect=builder):
+            def capture_builder(bundle):
+                self.provider_api = installed._provider(self.provider)(bundle)
+                return self.provider_api
+            self.auth = installed._authorities(self.bundle, self.bindings, capture_builder,
+                                               lambda: True, A)
+
+    @contextmanager
+    def hold(self):
+        with ExitStack() as stack:
+            for group in self.order:
+                pins = principal._owner_pins(self.bundle, group, runtime)
+                stack.enter_context(self.guards[group][0](pins, self.deadline))
+            yield
+
+    def verify_assembly(self):
+        target = self.base / "assembly"
+        (target/"root").mkdir(parents=True)
+        for group in self.order:
+            for key in self.groups[group]:
+                source = self.base/"stage"/group/key/"restored"
+                (shutil.copytree if source.is_dir() else shutil.copyfile)(source, target/"root"/key)
+        for group in self.order:
+            result = dict(request_id=self.request, plan_sha256=self.review["assembly_plan_sha256"])
+            self.assertTrue(self.guards[group][1](target, result, self.deadline))
+
+    def stage(self):
+        @contextmanager
+        def admission(pins, binding):
+            class Held:
+                def recheck(self):
+                    return {**pins, "staging_binding": binding, **dict.fromkeys(selected.REQUIRED_HELD_CHECKS, True)}
+            yield Held()
+        scopes = {g: lambda directory, attempt, g=g: self.auth["group_scope_factory"](
+                  g, directory, attempt, Outer()) for g in self.order}
+        return selected.execute_selected_stage(
+            self.base/"stage", policy_raw=self.policy, policy_sha256=sv.digest(self.policy),
+            inventory=self.bundle["inventory"], dependencies=self.bundle["dependencies"],
+            selection=self.bundle["selection"], approval=self.bundle["approval"],
+            approved_sha256=self.review["approval_sha256"], request_id=self.request, estimated_seconds=120,
+            minimum_free_bytes=1, admission=admission, scopes=scopes, verifiers=self.auth["verifiers"],
+            owner_adapters=self.auth["owner_adapters"])
+
+    def test_nine_groups_real_selected_stage_and_assembly_checks(self):
+        self.build()
+        self.assertEqual(len(self.guards), 9)
+        self.assertEqual(len(self.bindings), 23)
+        with self.hold():
+            receipt = self.stage()
+            self.assertEqual(receipt["status"], "selected-stage-verified")
+            self.assertFalse(receipt["backup_admitted"])
+            self.verify_assembly()
+        self.assertEqual(set(self.calls), {k for k,v in self.bindings.items()
+                         if v["method"] in ("postgres-logical", "owner-contract")})
+
+    def test_every_group_has_a_replay_rejection(self):
+        cases = [
+            ("system-rebuild", "identity", {}),
+            ("developer-continuation", "tasks", {"states": {A:"uncertain"}, "resume":[A]}),
+            ("remote-continuation", "remote-jobs", {"states": {B:"terminal"}, "resume":[B]}),
+            ("charging-recovery", "source_heads", {A:True}),
+            ("reports-replay", "cursors", {A:8}),
+            ("reports-replay", "replayed", {A:6}),
+            ("artifact-recovery", "retained", {}),
+            ("artifact-recovery", "omission_review", C),
+            ("mail-replay", "deliveries", {"pending":{A:B}, "delivered":{A:B}, "expected":{A:B}}),
+            ("arthexis-recovery", "payloads", {A:C}),
+            ("kindle-replay", "unfinished", [A]),
+            ("kindle-replay", "producer_inbox", B)]
+        self.build()
+        for group, key, invalid in cases:
+            with self.subTest(group=group, key=key), self.assertRaises(ValueError):
+                adapter = self.guards[group][0].__self__
+                row = copy.deepcopy(self.source_rows[group])
+                row[key] = invalid
+                adapter.validate(adapter.rules, row, self.source_rows)
+
+    def test_missing_postgres_role_restore_leaves_charging_unsealed(self):
+        self.capture_fault = "roles_restored"
+        self.build()
+        with self.assertRaises(ValueError), self.hold():
+            self.stage()
+        self.assertIn("postgres", self.calls)
+        self.assertFalse((self.base/"stage/charging-recovery/receipt.json").exists())
+        self.assertFalse((self.base/"stage/execution.json").exists())
+
+    def test_held_compensation_survives_loss_of_customer_impact_guard(self):
+        group = "system-rebuild"
+        # Isolate the compensation witness with a fixture prerequisite.
+        self.bundle["system_reviews"]["kindle-replay"] = {"sha256": B}
+        self.build()
+        adapter = self.guards["kindle-replay"][0].__self__
+        directory = self.base/"stage/kindle-replay"
+        directory.mkdir(mode=0o700, parents=True)
+        pins = installed._restore_pins(self.bundle, A, "kindle-replay", adapter.attempt)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"), self.hold():
+            adapter.sealed[group] = {"facts": self.source_rows[group]}
+            with adapter.scope(directory, adapter.attempt, Outer()) as proof:
+                self.live = False
+                with self.assertRaises(ValueError):
+                    proof.recheck()
+                restored = proof.restoration_recheck(pins)
+                self.assertTrue(all(restored[k] for k in installed.RESTORE_FLAGS))
+                raise RuntimeError("interrupted")
+        with self.assertRaises(ValueError):
+            proof.restoration_recheck(pins)
+
+    def test_restore_divergence_leaves_no_seal(self):
+        self.restore_rows["reports-replay"]["events"] = C
+        self.build()
+        with self.assertRaises(ValueError), self.hold():
+            self.stage()
+        self.assertFalse((self.base/"stage/execution.json").exists())
+        self.assertFalse((self.base/"stage/reports-replay/receipt.json").exists())
+
+    def test_final_mapping_is_remeasured(self):
+        self.assembled_rows["kindle-replay"]["registry"] = B
+        self.build()
+        with self.hold():
+            self.stage()
+            with self.assertRaises(ValueError):
+                self.verify_assembly()
+
+    def test_missing_site_or_changed_profile_rejected_before_compilation(self):
+        for key in ("site", "group-adapters", "group-charging-recovery"):
+            with self.subTest(key=key), patch.dict(self.bundle["provider_components"]):
+                del self.bundle["provider_components"][key]
+                with self.assertRaises(ValueError):
+                    self.build()
+        self.raw["site"] += b"# drift"
+        with self.assertRaises(ValueError):
+            self.build()
+        self.assertFalse(self.calls)
+
+    def test_foreign_owner_and_missing_dependency_are_rejected(self):
+        self.bundle["inventory"]["resources"][0]["owner"] = "foreign"
+        with self.assertRaises(ValueError):
+            self.build()
+        self.bundle["inventory"] = doc("resources")
+        next(g for g in self.bundle["dependencies"]["groups"] if g["id"]=="artifact-recovery")["requires"].pop()
+        with self.assertRaises(ValueError):
+            self.build()
+
+    def test_admission_and_capture_loss_cannot_seal(self):
+        self.build()
+        self.live = False
+        with self.assertRaises(ValueError), self.hold():
+            self.fail("admitted")
+        self.live, self.held = True, False
+        self.build()
+        with self.assertRaises(ValueError), self.hold():
+            self.stage()
+        self.assertFalse(self.calls)
+        self.assertFalse((self.base/"stage/execution.json").exists())
+
+    def test_independent_restoration_and_fresh_reconciliation(self):
+        group = "kindle-replay"
+        self.bundle["system_reviews"][group] = {"sha256": B}
+        self.build()
+        adapter = self.guards[group][0].__self__
+        directory = self.base/"stage"/group
+        directory.mkdir(mode=0o700, parents=True)
+        pins = installed._restore_pins(self.bundle, A, group, adapter.attempt)
+        with self.provider_api["reconciliation_scope_factory"](pins, directory, self.deadline) as fresh:
+            runtime._proof(fresh, pins, installed.FRESH_FLAGS)
+        with self.assertRaises(ValueError):
+            with self.provider_api["reconciliation_scope_factory"]({**pins, "attempt_sha256": B}, directory,
+                                                           self.deadline):
+                self.fail("foreign attempt")
+        self.assertFalse(self.calls)
