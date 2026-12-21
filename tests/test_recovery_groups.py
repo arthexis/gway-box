@@ -102,6 +102,7 @@ class GroupTests(unittest.TestCase):
         self.raw["site"] = b"# disposable site only"
         self.provider = (ROOT / "owners/recovery-provider.py").read_bytes()
         policy = doc("example")
+        policy["storage"].update(generation_strategy="independent-media", preserve_last_good=True)
         policy["enabled"] = True
         policy["schedule"].update(time="12:00", window_end="16:00")
         policy["content"]["include"] = [str(self.source)]

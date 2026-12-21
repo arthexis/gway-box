@@ -26,8 +26,18 @@ def reject_duplicates(pairs):
 
 
 def parse(raw):
-    return json.loads(raw, object_pairs_hook=reject_duplicates,
+    value = json.loads(raw, object_pairs_hook=reject_duplicates,
                       parse_constant=lambda _: reject_constant())
+
+    return defaults(value)
+
+
+def defaults(value):
+    if type(value) is dict and type(value.get("storage")) is dict:
+        storage = value["storage"]
+        if "generation_strategy" not in storage:
+            return {**value, "storage": {**storage, "generation_strategy": "single-reader"}}
+    return value
 
 
 def reject_constant():
@@ -79,6 +89,7 @@ def check(value, schema, path="$"):
 
 def validate(policy):
     schema = parse(SCHEMA_PATH.read_bytes())
+    policy = defaults(policy)
     check(policy, schema)
     storage = policy["storage"]
     single = storage["generation_strategy"] == "single-reader"
