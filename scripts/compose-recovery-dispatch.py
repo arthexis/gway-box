@@ -221,11 +221,15 @@ def compose(review, data, now):
     require(review["custody"]["runtime_manifest_sha256"] == pins["runtime_manifest_sha256"])
     run, raw = review["run"], data["policy"]
     request = check_window(run, raw, now)
-    if selected.schedule.policy_module.parse(raw)["storage"]["generation_strategy"] == "single-reader":
-        custody = review["custody"]
-        if not {"prior_mount", "prior_format", "prior_enrollment"}.intersection(custody):
-            review = {**review, "custody": dict(custody, prior_mount=None, prior_enrollment=None,
-                                                prior_format="single-reader-v1")}
+    custody = review["custody"]
+    require(type(custody) is dict)
+    prior_fields = {"prior_mount", "prior_format", "prior_enrollment"}
+    if not prior_fields.intersection(custody):
+        require(selected.schedule.policy_module.parse(raw)["storage"]["generation_strategy"] == "single-reader")
+        review = {**review, "custody": dict(custody, prior_mount=None, prior_enrollment=None,
+                                            prior_format="single-reader-v1")}
+    else:
+        require(prior_fields.issubset(custody))
     selection, approval = (installed._parse(data[key]) for key in ("selection", "approval"))
     bundle = dict(schema_version=2, inventory=inventory, dependencies=graph, selection=selection,
                   approval=approval, **review["paths"], owner_import_paths=review["owner_import_paths"],
