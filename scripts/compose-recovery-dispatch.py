@@ -109,16 +109,17 @@ def read_reviewed(directory, filename, review_sha256, names):
 
 
 def check_paths(bundle, bindings):
-    paths = [Path(bundle[k]) for k in PATHS] + [Path(bundle["custody"]["prior_mount"]),
-                                               installed.OPPORTUNITIES]
-    for raw in [*(bundle[k] for k in PATHS), *bundle["owner_import_paths"],
-                bundle["custody"]["prior_mount"]]:
+    prior = bundle["custody"]["prior_mount"]
+    extra = [] if prior is None else [prior]
+    paths = [Path(bundle[k]) for k in PATHS] + [Path(p) for p in extra] + [installed.OPPORTUNITIES]
+    count = len(paths)
+    for raw in [*(bundle[k] for k in PATHS), *bundle["owner_import_paths"], *extra]:
         path = Path(raw)
         require(path.is_absolute() and str(path) == raw and path != Path("/") and
                 ".." not in path.parts and not raw.startswith("//") and "\0" not in raw)
     paths.extend(Path(row["path"]) for b in bindings.values() for row in b["selectors"])
     # Selection validation has already compared every pair of selectors.
-    for index, path in enumerate(paths[:len(PATHS) + 2]):
+    for index, path in enumerate(paths[:count]):
         require(not any(runtime.supervisor.overlaps(path, other) for other in paths[index+1:]))
 
 
@@ -192,7 +193,7 @@ def check_window(run, raw, now):
     zone, start, end, day = installed.timer.validate_inputs(
         policy, now, run["estimated_seconds"], run["scheduled_date"], False)
     require(zone.key == "America/Monterrey" and policy["enabled"]
-            and policy["storage"]["generation_strategy"] == "independent-media")
+            and policy["storage"]["generation_strategy"] in ("independent-media", "single-reader"))
     opening = selected.schedule.boundary(day, start, zone).astimezone(timezone.utc)
     closing = selected.schedule.boundary(day, end, zone).astimezone(timezone.utc)
     require((closing-max(now.astimezone(timezone.utc), opening)).total_seconds() >= run["estimated_seconds"])
@@ -234,6 +235,8 @@ def compose(review, data, now):
     bundle["review"] = {**shared, **run, "request_id": request, "policy_sha256": raw_hash(raw),
                         "assembly_plan_sha256": digest(plan), "owner_runtime_sha256": installed._runtime_pin(bundle),
                         "owner_import_paths_sha256": digest(bundle["owner_import_paths"])}
+    if review["custody"]["prior_format"] == "single-reader-v1":
+        bundle["review"].update(single_reader=True, replacement_sha256=run["prior_generation_sha256"])
     bindings = installed._validate(bundle, raw, provider, run["mode"])
     check_paths(bundle, bindings)
     check_mappings(plan["mappings"], inventory, bindings)

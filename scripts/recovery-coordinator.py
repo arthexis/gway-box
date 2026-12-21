@@ -120,10 +120,19 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
             "scheduled_date","mode","estimated_seconds","capture_seconds","selected_user","owner_import_paths_sha256",
             "budget","target_reserve_bytes","target_reserve_inodes")
     reuse = "replacement_sha256" in review
+    single = review.get("single_reader") is True
+    root_flags = ROOT_FLAGS
+    if single:
+        if not reuse:
+            raise Deferred("single reader requires pinned target")
+        fields += ("single_reader",)
+        root_flags = tuple(k for k in ROOT_FLAGS if k not in
+                           ("prior_generation_independent","target_empty_preflight_verified"))
+        root_flags += ("single_reader_authorized","target_digest_verified")
     if reuse:
         fields += ("replacement_sha256",)
         selected._sha(review["replacement_sha256"])
-        if not guarded_mounts or review["replacement_sha256"] == review["prior_generation_sha256"]:
+        if not guarded_mounts or single != (review["replacement_sha256"] == review["prior_generation_sha256"]):
             raise Deferred("replacement requires guarded independent media")
     selected.inv.fields(review,fields)
     if digest(review)!=review_sha256 or review["schema_version"]!=1 or type(review["schema_version"]) is not int:
@@ -149,6 +158,8 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
         raise Deferred("bounded exact run required")
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
     policy=selected.schedule.policy_module.parse(policy_raw)
+    if single != (policy["storage"]["generation_strategy"] == "single-reader"):
+        raise Deferred("single-reader policy mismatch")
     if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
         raise Deferred("private recovery policy not enabled")
     selected._policy_paths(policy,bindings)
@@ -207,7 +218,7 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
             if not opening<=datetime.now(timezone.utc)<closing:
                 raise Deferred("reviewed run window ended")
             _proof(packages,{},("root_package_lock_held",))
-            value=_proof(root,root_pins,ROOT_FLAGS)
+            value=_proof(root,root_pins,root_flags)
             measured=budget.observe(workspace,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
@@ -218,7 +229,10 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                                 for k in ("disk_number","mounted_number")}))
         partitions=tuple(device["partition_device_numbers"])
         prior=root_evidence.get("prior_device_number")
-        if (not isinstance(prior,str) or not card.DEVNO.fullmatch(prior)
+        if single:
+            if prior is not None:
+                raise Deferred("unexpected prior device")
+        elif (not isinstance(prior,str) or not card.DEVNO.fullmatch(prior)
                 or prior in (*partitions,*protected,device["device_number"])):
             raise Deferred("independent prior generation missing")
         device_pins={"target_device_number":device["device_number"],"partition_device_numbers":partitions,
@@ -318,6 +332,8 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
         media_pins={**writer_pins,**device_pins}
         replacement = {}
         flags = MEDIA_FLAGS
+        if single:
+            flags = tuple(k for k in flags if k != "prior_generation_independent") + ("single_reader_authorized",)
         if reuse:
             replacement = {"replacement_sha256": review["replacement_sha256"]}
             media_pins.update(replacement)
@@ -332,7 +348,8 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                 def recheck(self):
                     stable_root()
                     _proof(mounted,media_pins,flags)
-                    return {**media_pins,**dict.fromkeys(card.HELD + flags,True)}
+                    held = card.required_flags(single)
+                    return {**media_pins,**dict.fromkeys(held + flags,True)}
 
                 def prepare_replacement(self, pin, check, limit):
                     prepare = getattr(mounted, "prepare_replacement", None)
@@ -346,13 +363,13 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
             written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
                     mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
                     partition_device_numbers=partitions,protected_device_numbers=protected,
-                    prior_devno=prior,proof=proof,timeout=int(supervisor.remaining(deadline)),
+                    prior_devno=prior,single_reader=single,proof=proof,timeout=int(supervisor.remaining(deadline)),
                     reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],**replacement)
             proof.recheck()
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
                 or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())
-                or written.get("prior_generation_preserved") is not True
+                or written.get("prior_generation_preserved") is not (not single)
                 or written.get("production_last_good") is not False):
             raise Deferred("candidate writer proof incomplete")
         candidate_dir=supervisor.private_directory(state/("candidate-"+request))
@@ -368,6 +385,8 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                  "candidate_receipt_sha256":written["receipt_sha256"],
                  "status":"candidate-offline-verified","offline_fs_check_verified":True,
                  "boot_tested":False,"production_last_good":False}
+        if single:
+            outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
         supervisor.write_receipt(attempt,"verification.json",outcome)
     # Not terminal until all held owner boundaries exited normally.
     supervisor.remaining(deadline)

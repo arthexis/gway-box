@@ -125,17 +125,27 @@ def _custody_review(bundle):
     limit=review["max_temperature_millicelsius"]
     if type(limit) is not int or not 0<limit<=85000:
         raise Deferred("reviewed board temperature limit required")
-    if review["prior_format"] not in ("box-completion-v1","reviewed-legacy-v1"):
-        raise Deferred("explicit prior generation format required")
-    prior=Path(review["prior_mount"])
-    if (not prior.is_absolute() or prior==Path("/") or ".." in prior.parts
-            or str(prior)!=review["prior_mount"] or str(prior).startswith("//")):
-        raise Deferred("canonical independent prior archive mount required")
     media=coordinator.card.media
-    old,new=map(media.normalize_enrollment,(review["prior_enrollment"],bundle["enrollment"]))
-    for key in ("uuid","partuuid"):
-        if {p[key] for p in old["partitions"]}&{p[key] for p in new["partitions"]}:
-            raise Deferred("prior and candidate boot identities overlap")
+    if review["prior_format"] == "single-reader-v1":
+        run = bundle["review"]
+        selected._sha(run["prior_generation_sha256"])
+        if (review["prior_mount"] is not None or review["prior_enrollment"] is not None
+                or run.get("single_reader") is not True
+                or run.get("replacement_sha256") != run["prior_generation_sha256"]):
+            raise Deferred("explicit single-reader target digest required")
+        media.normalize_enrollment(bundle["enrollment"])
+    else:
+        if review["prior_format"] not in ("box-completion-v1","reviewed-legacy-v1"):
+            raise Deferred("explicit prior generation format required")
+        prior=Path(review["prior_mount"])
+        if (not prior.is_absolute() or prior==Path("/") or ".." in prior.parts
+                or str(prior)!=review["prior_mount"] or str(prior).startswith("//")):
+            raise Deferred("canonical independent prior archive mount required")
+        media=coordinator.card.media
+        old,new=map(media.normalize_enrollment,(review["prior_enrollment"],bundle["enrollment"]))
+        for key in ("uuid","partuuid"):
+            if {p[key] for p in old["partitions"]}&{p[key] for p in new["partitions"]}:
+                raise Deferred("prior and candidate boot identities overlap")
     projection=review["target_projection"]
     selected.inv.fields(projection,("firmware","root"))
     for row in projection.values():
@@ -164,11 +174,13 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             or mode not in ("manual","scheduled")):
         raise Deferred("exact private dispatch required")
     review=bundle["review"]
+    single = bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "single-reader-v1"
+    extra = ("single_reader","replacement_sha256") if single else ()
     selected.inv.fields(review,("schema_version","box_id","request_id","policy_sha256","inventory_sha256",
         "dependencies_sha256","selection_sha256","approval_sha256","assembly_plan_sha256",
         "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256","scheduled_date","mode",
         "estimated_seconds","capture_seconds","selected_user","owner_import_paths_sha256",
-        "budget","target_reserve_bytes","target_reserve_inodes"))
+        "budget","target_reserve_bytes","target_reserve_inodes")+extra)
     if (type(review) is not dict or review.get("mode")!=mode or review.get("box_id")!="gway-001"
             or review.get("policy_sha256")!=hashlib.sha256(policy_raw).hexdigest()
             or review.get("owner_runtime_sha256")!=_runtime_pin(bundle)
@@ -198,6 +210,8 @@ def _validate(bundle,policy_raw,provider_raw,mode):
         raise Deferred("private review content differs")
     policy=selected.schedule.policy_module.parse(policy_raw)
     selected.schedule.policy_module.validate(policy)
+    if single != (policy["storage"]["generation_strategy"] == "single-reader"):
+        raise Deferred("policy and custody disagree")
     if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!="gway-001":
         raise Deferred("private recovery policy not enabled")
     selected._policy_paths(policy,bindings)

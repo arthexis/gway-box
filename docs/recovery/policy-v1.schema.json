@@ -173,11 +173,12 @@
         "generation_strategy": {
           "enum": [
             "independent-media",
+            "single-reader",
             "validated-transactional"
           ]
         },
         "preserve_last_good": {
-          "const": true
+          "type": "boolean"
         },
         "format_automatically": {
           "const": false

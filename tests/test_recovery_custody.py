@@ -170,7 +170,7 @@ class GuardTests(unittest.TestCase):
         paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
         previous = paths["firmware"]/"previous"
         previous.write_bytes(b"old")
-        owner = SimpleNamespace(enrollment=self.bundle["enrollment"], deadline=time.monotonic()+10,
+        owner = SimpleNamespace(single=False, enrollment=self.bundle["enrollment"], deadline=time.monotonic()+10,
                                 parts=tuple(media._number(p.stat().st_dev) for p in
                                             (paths["firmware"], paths["root"])))
         self.bundle["review"]["replacement_sha256"] = runtime.card.replacement_digest(
