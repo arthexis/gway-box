@@ -824,3 +824,88 @@ the real public inventory and dependency graph, synthetic private selectors,
 native SQLite and tree restore paths, and fixture site observations.
 The site-specific exports, service authorities and measurements still need
 separate installed acceptance. No P2 completion or boot approval follows.
+
+### P1.3.5 — Private selection and dispatch review
+
+Use `scripts/compose-recovery-dispatch.py` from an independently reviewed
+source checkout. It prepares a schema 2 draft for the nine bundled adapters.
+It does not load the provider or site, open selected resources, inspect
+devices, collect credentials, reserve a slot, create units or install policy.
+The tool is outside the inactive runtime package. Keep all private inputs and
+outputs off Git and outside installed configuration directories.
+
+1. Obtain the public source commitments from the exact reviewed checkout.
+
+       python3 -I -B scripts/compose-recovery-dispatch.py --source-pins
+
+   This reports the inventory and graph, the 30-file runtime manifest, the
+   provider and the twelve public component hashes. The overall
+   `source_sha256` covers this object before adding the overall digest.
+   Compare these values with independent source and deployment evidence.
+   No private site component is read or inferred.
+
+2. Have the authorized owners provide the following four files in one
+   existing, canonical, absolute, owner-controlled 0700 review directory.
+   Each file must be a regular single-link 0600 file of the same owner,
+   at most 1 MiB. Use the same effective account for offline review.
+
+   - `selection.json` is the protected result of the
+     [selection handoff](selected-resource-inventory.md). All 23 resources
+     need exact owner-source bindings. Historical roots are insufficient.
+   - `approval.json` is the owner's independent selected-stage approval.
+     It contains schema version 1, box ID, the canonical selection digest,
+     inventory review digest, resource rows with binding and owner evidence
+     digests, and group rows with owner restore evidence digests. Use
+     `recovery-selected-stage._review` for the exact fields. Document and
+     resolve outstanding obligations independently before signing off.
+   - `policy.json` is an explicitly selected operational recovery policy.
+     Its bytes are preserved. The reviewer never enables a disabled policy.
+     Use independent media, America/Monterrey and a single same-day window.
+   - `review.json` binds the exact file bytes, public sources and remaining
+     owner decisions as described below. Obtain its raw SHA-256 through an
+     independently authenticated review. Computing a digest locally cannot
+     establish the reviewer's identity or authorization.
+
+3. Check the complete inputs without writing a draft.
+
+       python3 -I -B scripts/compose-recovery-dispatch.py \
+         --directory /private/review --review-sha256 "$REVIEW_SHA256"
+
+   Only an explicit `--write-draft` on the same command publishes a new
+   `dispatch.draft.json` in that directory. Publication rechecks the
+   metadata and parent identity and refuses to replace an existing entry.
+   The redacted receipt gives counts and the hash of the exact prospective
+   dispatch bytes. Reject changed bytes. The draft itself is sensitive.
+   Do not install or schedule it without a separate operational review.
+
+#### Review document
+
+All fields are required. No implicit selectors, service plans or credentials
+are supplied. The positive test in `tests/test_recovery_dispatch_composer.py`
+builds synthetic examples using disposable data.
+
+| Field | Required private input |
+| --- | --- |
+| `schema_version`, `box_id` | Integer 1 and `gway-001` |
+| `inputs` | Exactly `selection`, `approval`, `policy`, each the lowercase SHA-256 of that file's raw bytes |
+| `source_sha256`, `site_sha256` | Public source commitment above and separately approved exact private site source hash |
+| `paths` | Canonical disjoint absolute `state`, `workspace`, `base_root`, `base_firmware` outside selected resources, prior mount and opportunity state |
+| `owner_import_paths`, `system_reviews` | Selected account's reviewed import paths and exact system plans. An explicit empty object requires independently verified safe capture without pauses. |
+| `enrollment`, `custody` | Reviewed device enrollment and complete P1.3.3 custody review, including the matching runtime manifest digest |
+| `base` | Independent base manifests for `root` and `firmware`, each with `sha256`, `bytes`, `entries` from the approved prepared base |
+| `allocation_units` | Measured allocation sizes in bytes for `staging`, `root` and `firmware` |
+| `mappings` | Complete assembly mappings with `group`, `resource`, `source`, `volume`, `destination`. Only boot-root may map to firmware. |
+| `run` | Explicit `mode`, `scheduled_date`, `estimated_seconds`, `capture_seconds`, `selected_user`, `target_reserve_bytes`, `target_reserve_inodes`, `budget` with all resource projections, and `prior_generation_sha256`. Manual mode additionally requires `request_id`. |
+
+For scheduled mode the opportunity identity is derived using the existing
+one-shot launch guard at the reviewed future opening. A missed start rejects.
+Manual mode requires a unique 32-character lowercase hexadecimal request ID
+and enough remaining time. Live admission always rechecks the clock.
+Nested dispatch digests use the coordinator's canonical JSON with trailing
+newline, except for the existing media and runtime manifest encodings.
+The outer file commitments always cover raw bytes.
+
+The offline capacity check rejects impossible staging budgets and nominal
+partition sizes. Actual free blocks, inodes, current owner identity, payload
+coverage, producer authenticity and the independent prior still require live
+verification. A valid draft authorizes no node or media action.
