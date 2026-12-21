@@ -82,6 +82,7 @@ class ComposeTests(unittest.TestCase):
         self.review["inputs"]["policy"] = c.raw_hash(self.data["policy"])
         bundle = c.compose(self.review, self.data, self.now)
         self.assertTrue(bundle["review"]["single_reader"])
+        self.review = copy.deepcopy(self.review)
         for key in ("prior_mount", "prior_format", "prior_enrollment"):
             del self.review["custody"][key]
         self.assertEqual(c.compose(self.review, self.data, self.now), bundle)
