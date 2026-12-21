@@ -181,6 +181,14 @@ def _publish(path, raw):
     require(dispatch.installed._read(path, uid=os.geteuid(), private=True) == raw)
 
 
+def _trusted_destinations(installed):
+    for path in (installed.COMPONENTS, installed.DISPATCH.parent):
+        require(path.resolve(strict=True) == path)
+        for parent in (path, *path.parents):
+            st = parent.lstat()
+            require(st.st_uid == 0 and not st.st_mode & 0o022)
+
+
 def install_pair(directory, site_pin, dispatch_pin, approved, now):
     """Root-only first installation. Never activate a policy, timer or service."""
     import os
@@ -206,11 +214,7 @@ def install_pair(directory, site_pin, dispatch_pin, approved, now):
             if key != "site":
                 data = read(installed.COMPONENTS/(key+".py"), uid=0, private=False)
                 require(dispatch.raw_hash(data) == pin)
-        for path in (installed.COMPONENTS, installed.DISPATCH.parent):
-            require(path.resolve(strict=True) == path)
-            for parent in (path, *path.parents):
-                st = parent.lstat()
-                require(st.st_uid == 0 and not st.st_mode & 0o022)
+        _trusted_destinations(installed)
     check()
     # A pre-existing dispatch must never become active by filling a missing site.
     if os.path.lexists(installed.DISPATCH):
