@@ -197,6 +197,50 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(self.calls,["loader","builder","execute"])
         self.assertFalse(outcome["production_last_good"])
 
+    def test_v2_provider_composition_reaches_real_coordinator(self):
+        # No live components; use the source-owned composition with the same
+        # disposable owner fixture boundaries as the existing coordinator test.
+        source=(ROOT/"owners/recovery-provider.py").read_bytes()
+        self.provider=source
+        self.bundle["provider_sha256"]=hashlib.sha256(source).hexdigest()
+        self.bundle["schema_version"]=2
+        names={"root","media","group-system-rebuild","group-developer-continuation"}
+        fragments={name:("# fixture component "+name+"\n").encode() for name in names}
+        self.bundle["provider_components"]={name:hashlib.sha256(raw).hexdigest() for name,raw in fragments.items()}
+        self.refresh()
+        f=self.f
+        parts={"root":lambda b:{"root_scope":f.root_scope,"assembled_verifier":f.assembled},
+               "media":lambda b:{"media_scope":f.media_scope}}
+        for group in ("system-rebuild","developer-continuation"):
+            def build(bundle,group=group):
+                return {"scope":lambda directory,attempt,held:self.group_scope(group,directory,attempt,held),
+                        "verify":f.f.kw["verifiers"][group],"sqlite_sets":[],
+                        "captures":{"history":f.f.capture_history} if group=="developer-continuation" else {}}
+            parts["group-"+group]=build
+        compile_real=installed._compile_builder
+        def compile_component(raw,path):
+            if path==installed.PROVIDER:
+                return compile_real(raw,path)
+            self.assertEqual(raw,fragments[path.stem])
+            return parts[path.stem]
+        with patch.object(installed,"_read",side_effect=lambda p,**kw:fragments[p.stem]), \
+                patch.object(installed,"_compile_builder",side_effect=compile_component):
+            self.loader=installed._provider
+            outcome=self.dispatch()
+        self.assertEqual(outcome["status"],"candidate-offline-verified")
+        self.assertFalse(outcome["boot_tested"])
+
+    def test_v2_component_pin_tamper_blocks_before_claim(self):
+        self.scheduled()
+        self.bundle["schema_version"]=2
+        self.bundle["provider_components"]={name:"a"*64 for name in
+            ("root","media","group-system-rebuild","group-developer-continuation")}
+        self.refresh()
+        self.bundle["provider_components"]["root"]="b"*64
+        with self.assertRaises(ValueError): self.dispatch()
+        self.assertEqual(self.calls,[])
+        self.assertFalse(list(self.slot.iterdir()))
+
     def test_scheduled_claim_shared_and_duplicate_blocked(self):
         self.scheduled()
         self.assertEqual(self.dispatch()["status"],"candidate-offline-verified")

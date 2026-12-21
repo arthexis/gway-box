@@ -20,6 +20,7 @@ from types import ModuleType, MappingProxyType
 POLICY=Path("/etc/gway-box/recovery-policy.json")
 DISPATCH=Path("/etc/gway-box/recovery-dispatch.json")
 PROVIDER=Path("/opt/gway-box/owners/recovery-provider.py")
+COMPONENTS=Path("/opt/gway-box/owners/components")
 OPPORTUNITIES=Path("/var/lib/gway-box-opportunities")
 LIMIT=1024*1024
 
@@ -91,14 +92,42 @@ def _parse(raw):
 
 
 def _runtime_pin(bundle):
-    return digest({"provider_sha256":bundle["provider_sha256"],
-                   "system_reviews":bundle["system_reviews"],
-                   "owner_import_paths":bundle["owner_import_paths"]})
+    value={"provider_sha256":bundle["provider_sha256"],
+           "system_reviews":bundle["system_reviews"],
+           "owner_import_paths":bundle["owner_import_paths"]}
+    if bundle.get("schema_version")==2:
+        value["provider_components"]=bundle["provider_components"]
+    return digest(value)
+
+
+def _component_pins(bundle):
+    groups={selected.inv.identifier(row["id"]) for row in bundle["inventory"]["groups"]}
+    required={"root","media"}|{"group-"+name for name in groups}
+    pins=bundle["provider_components"]
+    if type(pins) is not dict or set(pins)!=required or len(pins)>32:
+        raise Deferred("exact complete owner component closure required")
+    for value in pins.values():
+        selected._sha(value)
+    return pins
+
+
+def _component_bytes(bundle):
+    # Fixed logical IDs map only to fixed root-owned canonical files. No
+    # selection path, Python import path, or executable is read from JSON.
+    result={}
+    for name,pin in sorted(_component_pins(bundle).items()):
+        path=COMPONENTS/(name+".py")
+        raw=_read(path,uid=0,private=False)
+        if hashlib.sha256(raw).hexdigest()!=pin:
+            raise Deferred("reviewed owner component content differs")
+        result[name]=raw
+    return result
 
 
 def _validate(bundle,policy_raw,provider_raw,mode):
-    if (type(bundle) is not dict or set(bundle)!=BUNDLE_FIELDS
-            or type(bundle["schema_version"]) is not int or bundle["schema_version"]!=1
+    if (type(bundle) is not dict or type(bundle.get("schema_version")) is not int
+            or bundle["schema_version"] not in (1,2)
+            or set(bundle)!=(BUNDLE_FIELDS|({"provider_components"} if bundle["schema_version"]==2 else set()))
             or mode not in ("manual","scheduled")):
         raise Deferred("exact private dispatch required")
     review=bundle["review"]
@@ -123,6 +152,8 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             raise Deferred("exact private recovery paths required")
     inventory,dependencies,selection,approval=(bundle[k] for k in ("inventory","dependencies","selection","approval"))
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    if bundle["schema_version"]==2:
+        _component_pins(bundle)
     # Pure review validation before any provider import, slot claim or unit
     # effect. Actual base hashes/space are verified again by the coordinator.
     budget=coordinator.system.ResourceBudget(**review["budget"])
@@ -174,17 +205,74 @@ def _gate(bundle,policy_raw,mode,now):
     return None
 
 
-def _provider(raw):
-    # Compile the exact authenticated bytes, never a stale .pyc or a
-    # configuration-specified import/path. This is trusted local root code.
-    module=ModuleType("gway_box_reviewed_owner_provider")
-    module.__file__=str(PROVIDER)
-    exec(compile(raw,str(PROVIDER),"exec",dont_inherit=True),module.__dict__)
+def _compile_builder(raw,path):
+    module=ModuleType("gway_box_reviewed_owner_"+path.stem.replace("-","_"))
+    module.__file__=str(path)
+    exec(compile(raw,str(path),"exec",dont_inherit=True),module.__dict__)
     builder=getattr(module,"build_authorities",None)
     if not callable(builder):
         raise Deferred("installed owner provider unavailable")
     return builder
 
+
+def _capture_sqlite_set(binding,captured,restored,remaining,proof):
+    """Source-owned capture of an exact owner-selected SQLite set.
+
+    Every database gets a real online snapshot and standalone restore check.
+    A group owner must opt into this helper and still verify the full coupled
+    replay invariant (including any separately selected session files).
+    """
+    sv=selected.supervisor
+    if (binding["method"]!="sqlite-discovery" or binding["basis"]["kind"]!="owner-source"
+            or not binding["selectors"] or len(binding["selectors"])>100
+            or any(row["kind"]!="sqlite" for row in binding["selectors"])):
+        raise Deferred("exact reviewed SQLite set required")
+    if type(remaining) not in (int,float) or not 0<remaining<=86400:
+        raise Deferred("bounded SQLite set required")
+    deadline=time.monotonic()+remaining
+    captured,restored=map(Path,(captured,restored))
+    if captured.parent!=restored.parent or captured==restored:
+        raise Deferred("separate staging outputs required")
+    parent=sv.private_directory(captured.parent)
+    if os.path.lexists(captured) or os.path.lexists(restored):
+        raise Deferred("new SQLite staging outputs required")
+    rows=binding["selectors"]
+    labels=[selected.inv.identifier(row["id"]) for row in rows]
+    if len(labels)!=len(set(labels)) or len({row["path"] for row in rows})!=len(rows):
+        raise Deferred("duplicate SQLite set member")
+    def identities():
+        sv.remaining(deadline)
+        sv.recheck(proof)
+        return {row["id"]:selected._path_identity(row,parent) for row in rows}
+    expected=identities()
+    captured.mkdir(mode=0o700)
+    restored.mkdir(mode=0o700)
+    for row in rows:
+        if identities()!=expected:
+            raise Deferred("selected SQLite set identity changed")
+        name=row["id"]
+        sv.native_roundtrip("sqlite",Path(row["path"]),captured/name,restored/name,deadline)
+        if identities()!=expected:
+            raise Deferred("selected SQLite set identity changed")
+    sv.tree.sync_dir(captured)
+    sv.tree.sync_dir(restored)
+    sv.tree.sync_dir(parent)
+    if identities()!=expected:
+        raise Deferred("selected SQLite set identity changed")
+
+
+def _provider(raw):
+    # Authenticate the complete fixed component closure before executing any
+    # provider/fragment byte (never a .pyc or a JSON-selected import).
+    def build(bundle):
+        if bundle["schema_version"]==1:
+            return _compile_builder(raw,PROVIDER)(bundle)
+        sources=_component_bytes(bundle)
+        builder=_compile_builder(raw,PROVIDER)
+        parts={name:_compile_builder(data,COMPONENTS/(name+".py"))
+               for name,data in sources.items()}
+        return builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
+    return build
 
 class Combined:
     def __init__(self,*proofs):
@@ -333,6 +421,10 @@ def _installed_inputs(pin,mode):
     policy_raw=_read(POLICY,uid=0,private=True)
     provider_raw=_read(PROVIDER,uid=0,private=False)
     _validate(bundle,policy_raw,provider_raw,bundle["review"]["mode"] if mode is None else mode)
+    if bundle["schema_version"]==2:
+        # Timer planning and initial admission verify component availability
+        # without importing anything. Reverify at the actual provider load.
+        _component_bytes(bundle)
     return bundle,policy_raw,provider_raw
 
 
