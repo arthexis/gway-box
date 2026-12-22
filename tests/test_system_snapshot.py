@@ -78,3 +78,35 @@ class SystemSnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.snapshot.roundtrip("node-identity", self.root/"capture", self.root/"restore",
                                     self.deadline, mutate)
+
+    def test_sqlite_restored_and_assembled_payloads(self):
+        import sqlite3
+        import shutil
+        bindings = {"mail-index": {"method":"sqlite","selectors":[{"kind":"sqlite","id":"db"}]}}
+        db = self.root/"db"
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("CREATE TABLE messages (id INTEGER)")
+            conn.commit()
+        finally:
+            conn.close()
+        expected = adapters.sqlite_payloads(runtime, bindings, self.deadline,
+                                             restored={"mail-index":self.root})
+        target = self.root/"receipts.sqlite3"
+        shutil.copyfile(db, target)
+        def observed():
+            return adapters.sqlite_payloads(runtime, bindings, self.deadline,
+                                             outputs={"mail-index":{"db":target}})
+        self.assertEqual(expected, observed())
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(target)+suffix)
+            sidecar.touch()
+            with self.assertRaises(ValueError):
+                observed()
+            sidecar.unlink()
+        target.write_bytes(b"changed")
+        self.assertNotEqual(expected, observed())
+        target.unlink()
+        target.symlink_to(db)
+        with self.assertRaises(ValueError):
+            observed()

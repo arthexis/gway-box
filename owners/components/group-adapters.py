@@ -69,6 +69,36 @@ class Rules:
         require(all(states.get(key) == "pending" for key in resume))
 
 
+def sqlite_payloads(runtime, bindings, deadline, *, restored=None, outputs=None):
+    """Compare only offline native snapshots, never open a live SQLite store."""
+    import os
+    import stat
+    require((restored is None) != (outputs is None))
+    result = {}
+    for key, binding in bindings.items():
+        if binding["method"] != "sqlite" or not runtime.selected._native(binding):
+            continue
+        labels = {row["id"] for row in binding["selectors"]}
+        require(labels and len(labels) == len(binding["selectors"]))
+        parts = {".": restored[key]} if restored is not None else outputs[key]
+        require(set(parts) == labels or set(parts) == {"."})
+        for label in sorted(labels):
+            runtime.supervisor.remaining(deadline)
+            require(Path(label).name == label and label not in ("", ".", ".."))
+            path = Path(parts["."])/label if "." in parts else Path(parts[label])
+            require(path.is_absolute() and path.resolve(strict=True) == path)
+            before = path.lstat()
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size > 0)
+            def standalone():
+                require(all(not os.path.lexists(str(path)+suffix)
+                            for suffix in ("-wal", "-shm", "-journal")))
+            standalone()
+            result[(key, label)] = runtime.card._file_hash(path, before, deadline)
+            standalone()
+            require(runtime.card._stamp(path.lstat()) == runtime.card._stamp(before))
+    return result
+
+
 class SystemSnapshot:
     """Exact, independently remeasured system resources under a held site guard."""
 
@@ -353,6 +383,8 @@ class Group:
                                     self.active.restore_measurement(restored, prior, self.deadline))
         require(self.runtime.digest(source) == self.runtime.digest(recovered))
         self.witness.recheck()
+        self.sqlite = sqlite_payloads(self.runtime, self.bindings, self.deadline, restored=restored)
+        self.witness.recheck()
         self.pending = {"facts": recovered, "paths": dict(restored)}
         return True
 
@@ -386,6 +418,8 @@ class Group:
         require(self.runtime.digest(observed) == self.runtime.digest(self.sealed[self.name]["facts"]))
         self.check()
         self.runtime.supervisor.remaining(deadline)
+        require(self.sqlite == sqlite_payloads(self.runtime, self.bindings, deadline, outputs=outputs))
+        self.check()
         self.assembled = True
         return True
 
