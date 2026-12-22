@@ -220,3 +220,34 @@ outputs named `state` and `devices` there. The base must omit the worktree.
 All other outputs remain disjoint. Verify both subtrees independently and
 verify the whole assembled card before release. Rebuild all selection,
 dependency, approval and dispatch pins after changing the inventory.
+
+### Linked Git checkouts
+
+The default standalone capture still rejects linked metadata. For an owner-reviewed
+set, include `"git_layout":{"inactive":[]}` in the private `worktrees` amendment
+alongside its exact selectors. The limit is 512 checkout roots for this mode,
+within the existing 1,000-selector total. Select each common checkout once
+and every live linked checkout separately. Map each selector ID to its original
+root-relative location. Git administrative paths are preserved verbatim.
+Do not run Git in private staging. Absolute pointers there can still name
+the live source. Test with original sources unavailable in isolation.
+
+Capture holds the developer reservation across the set. It restores each tree
+privately, then compares a fresh full source scan to each pinned receipt. Allow
+capacity and time for the extra pass. Only reciprocal absolute gitfiles with
+a normal common directory and complete selected object-store chains are
+supported. Shallow boundaries are retained. Relative alternates, cycles,
+submodules, active locks, partial clone packs and external dependencies defer.
+Owner checks must still establish repository integrity, including object
+availability and usable local changes. Metadata alone cannot prove this.
+
+Never prune a registration automatically. For each separately reviewed missing
+checkout, the owner may pin the SHA-256 of the canonical JSON array
+`[absolute_admin_directory, absolute_missing_gitfile]` (same encoding as the
+selection digest) in `inactive`. The marker must still be absent under
+no-follow inspection. The registration and its local metadata remain in the
+common checkout. A changed pointer, live marker, unused pin or unselected live
+checkout prevents acceptance. A temporary checkout must first be reconciled
+by its owner at a durable location. Never add a temporary directory to the
+include policy or mark a live checkout missing. Refresh the selection, layout,
+approval, mappings and capacity review together after changes.

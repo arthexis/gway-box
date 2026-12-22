@@ -167,6 +167,8 @@ def native_roundtrip(method, source, captured, restored, deadline, *, delegated=
         if checked.get("resource_metadata_verified") is not True:
             raise Deferred("stable resource restore evidence unavailable")
     remaining(deadline)
+    if method != "sqlite":
+        return receipt["receipt_sha256"]
 
 
 def stage_fixture_generation(destination, *, source_root, inventory, dependencies,

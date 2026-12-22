@@ -127,6 +127,7 @@ def check_mappings(rows, inventory, bindings):
     """Validate layout lexically before staging. Actual payload coverage is rechecked later."""
     members = {key: g["id"] for g in inventory["groups"] for key in g["members"]}
     require(type(rows) is list and 0 < len(rows) <= 4096)
+    selected.git_destinations(bindings, rows)
     overlays = runtime.assembly.kindle_overlays(rows)
     delegated = {}
     for item in bindings.get("worktrees", {}).get("selectors", []):
