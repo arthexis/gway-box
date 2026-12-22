@@ -25,10 +25,10 @@ class SelectionTests(unittest.TestCase):
 
     def test_candidate_inventory_complete_as_review_only(self):
         result = self.verify()
-        self.assertEqual(result["resource_count"], 23)
+        self.assertEqual(result["resource_count"], 22)
         self.assertEqual(result["group_count"], 9)
         self.assertEqual(result["resources_with_candidate_paths"], 11)
-        self.assertEqual(result["resources_without_paths"], 12)
+        self.assertEqual(result["resources_without_paths"], 11)
         self.assertEqual(result["candidate_path_count"], 11)
         for flag in ("inventory_complete", "installed_paths_verified", "owner_contracts_verified",
                      "backup_admitted", "restore_verified", "activation_authorized"):
@@ -137,4 +137,3 @@ class SelectionTests(unittest.TestCase):
         # Success does not depend on a user's machine or any actual node.
         self.row("remote-jobs")["selectors"][0]["path"] = "/does-not-exist/fixture.db"
         self.assertFalse(self.verify()["installed_paths_verified"])
-

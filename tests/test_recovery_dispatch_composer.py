@@ -105,7 +105,7 @@ class ComposeTests(unittest.TestCase):
             self.assertFalse(output.exists())
             result = c.process(self.directory, pin, self.now, write=True)
         self.assertEqual(check["dispatch_sha256"], result["dispatch_sha256"])
-        self.assertEqual((result["group_count"], result["resource_count"]), (9, 23))
+        self.assertEqual((result["group_count"], result["resource_count"]), (9, 22))
         self.assertFalse(result["admitted"] or result["activation_authorized"] or result["owner_authenticated"])
         raw = output.read_bytes()
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)

@@ -276,7 +276,7 @@ class GroupTests(unittest.TestCase):
     def test_nine_groups_real_selected_stage_and_assembly_checks(self):
         self.build()
         self.assertEqual(len(self.guards), 9)
-        self.assertEqual(len(self.bindings), 23)
+        self.assertEqual(len(self.bindings), 22)
         with self.hold():
             receipt = self.stage()
             self.assertEqual(receipt["status"], "selected-stage-verified")

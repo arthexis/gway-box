@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "box_id": "gway-001",
-  "inventory_sha256": "5ca6a3904297cc728e4d558716049d8a15c00bb2a1ffc1447f6aa2eb967929c1",
-  "dependencies_sha256": "0db4ccaf460497557cb4d4e2d1494e89cb9391dececd24f725db06163226e4dc",
+  "inventory_sha256": "f9f75b0f80a4e3c87bcf1816b6212aa2f716052b85aa88709fd2a18106aec218",
+  "dependencies_sha256": "d9de3d86c0f1427b905210b6269792b2c79f462d432ab11646b1b472129f1159",
   "bindings": [
     {
       "id": "boot-root",
@@ -260,18 +260,6 @@
       ],
       "unresolved": [
         "Confirm active receipt DB and required sender/account identity with no-loss/idempotent replay contract."
-      ]
-    },
-    {
-      "id": "mail-queue",
-      "owner": "gway-mail",
-      "method": "owner-contract",
-      "basis": {
-        "kind": "unresolved"
-      },
-      "selectors": [],
-      "unresolved": [
-        "Resolve exact queue and payload locations plus delivery acknowledgement semantics."
       ]
     },
     {

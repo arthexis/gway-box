@@ -42,6 +42,22 @@ def absolute_selector(path):
     return value
 
 
+def kindle_delegation(bindings, source):
+    """Only the paired top-level data directories can change capture owner."""
+    source = PurePosixPath(source)
+    if source.name != "kindle-postbox":
+        return ()
+    kindle = bindings.get("kindle-state", {})
+    work = bindings.get("worktrees", {})
+    if (kindle.get("owner") != "kindle-postbox" or kindle.get("method") != "owner-contract"
+            or work.get("method") != "git-worktree"
+            or any(b.get("basis", {}).get("kind") != "owner-source" for b in (kindle, work))):
+        return ()
+    directories = {PurePosixPath(x["path"]) for x in kindle["selectors"] if x["kind"] == "directory"}
+    names = ("state", "devices")
+    return names if all(source / name in directories for name in names) else ()
+
+
 def validate(data, graph, selection):
     order = contract.order_groups(data, graph)
     inventory.fields(selection, ("schema_version", "box_id", "inventory_sha256",
@@ -59,7 +75,7 @@ def validate(data, graph, selection):
         inventory.description(reason)
     resources = {row["id"]: row for row in data["resources"]}
     covered = set()
-    paths = set()
+    paths = {}
     candidate_count = 0
     for row in inventory.sequence(selection["bindings"]):
         inventory.fields(row, ("id", "owner", "method", "basis", "selectors", "unresolved"))
@@ -99,10 +115,9 @@ def validate(data, graph, selection):
                 raise ValueError("duplicate selector or unknown selector kind")
             labels.add(label)
             candidate = absolute_selector(item["path"])
-            if any(candidate == other or candidate in other.parents or other in candidate.parents
-                   for other in paths):
+            if candidate in paths:
                 raise ValueError("duplicate or overlapping candidate selectors")
-            paths.add(candidate)
+            paths[candidate] = (key, item["kind"])
             if len(paths) > 1000:
                 raise ValueError("candidate selector bound exceeded")
             kinds.append(item["kind"])
@@ -124,6 +139,15 @@ def validate(data, graph, selection):
             candidate_count += 1
     if covered != set(resources):
         raise ValueError("missing required resource selection")
+    bindings = {b["id"]: b for b in selection["bindings"]}
+    for child, owner in paths.items():
+        for parent in child.parents:
+            if parent not in paths:
+                continue
+            if (paths[parent] != ("worktrees", "git-worktree")
+                    or owner != ("kindle-state", "directory") or parent != child.parent
+                    or child.name not in kindle_delegation(bindings, parent)):
+                raise ValueError("duplicate or overlapping candidate selectors")
     return {"status": "candidate-selection-validated", "box_id": data["box_id"],
             "resource_count": len(resources), "group_count": len(order),
             "resources_with_candidate_paths": candidate_count, "candidate_path_count": len(paths),

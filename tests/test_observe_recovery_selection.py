@@ -50,7 +50,7 @@ class ObserveSelectionTests(unittest.TestCase):
         self.assertEqual(self.result(result, "reports-auth")["status"], "symlink-not-followed")
         self.assertEqual(self.result(result, "reports-warehouse")["status"], "missing")
         self.assertEqual(result["selection_sha256"], observation.selection.canonical_digest(self.plan))
-        self.assertEqual(len(result["resources"]), 23)
+        self.assertEqual(len(result["resources"]), 22)
         for flag in ("node_identity_verified", "installed_paths_verified", "inventory_complete",
                      "owner_contracts_verified", "backup_admitted", "restore_verified",
                      "activation_authorized"):

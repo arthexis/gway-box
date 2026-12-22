@@ -72,6 +72,9 @@ def order_groups(data, plan):
     if {"reports-replay", "charging-recovery"} <= expected:
         if "charging-recovery" not in ancestors["reports-replay"]:
             raise ValueError("reports requires recovered charging state")
+    if {"kindle-replay", "developer-continuation"} <= expected:
+        if "developer-continuation" not in ancestors["kindle-replay"]:
+            raise ValueError("Kindle requires restored worktrees")
     return order
 
 

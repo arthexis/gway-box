@@ -60,7 +60,7 @@ def attributes(target, *, symlink=False):
     return result
 
 
-def scan(source, *, payloads, deadline, max_entries, max_bytes):
+def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=()):
     """Traverse descriptor-relative, never follow links or cross mount devices."""
     root=os.open(source,DIR)
     rows=[]
@@ -90,6 +90,8 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes):
             raise ValueError("cross-device resource rejected")
         add(path,before,"directory",attributes(fd))
         names=sorted(os.listdir(fd))
+        if path == "." and not set(delegated).issubset(names):
+            raise ValueError("delegated directory missing")
         if len(names)>max_entries:
             raise ValueError("resource entry bound exceeded")
         for name in names:
@@ -98,6 +100,10 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes):
             st=os.stat(name,dir_fd=fd,follow_symlinks=False)
             if st.st_dev!=device:
                 raise ValueError("cross-device resource rejected")
+            if child in delegated:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ValueError("delegated directory replaced")
+                continue
             if stat.S_ISDIR(st.st_mode):
                 sub=os.open(name,DIR,dir_fd=fd)
                 try:
@@ -214,8 +220,11 @@ def verify_payloads(rows,payloads,deadline):
 
 
 def capture(source,destination, *, kind="tree",attempts=3,timeout=120,
-            max_entries=MAX_ENTRIES,max_bytes=MAX_BYTES):
+            max_entries=MAX_ENTRIES,max_bytes=MAX_BYTES,delegated=()):
     source,destination=Path(source),Path(destination)
+    if delegated and (kind != "worktree" or source.name != "kindle-postbox"
+                      or delegated != ("state", "devices")):
+        raise ValueError("invalid worktree delegation")
     if (kind not in ("tree","worktree") or type(attempts) is not int or not 1<=attempts<=5
             or type(timeout) not in (int,float) or not 0<timeout<=600
             or type(max_entries) is not int or not 1<=max_entries<=MAX_ENTRIES
@@ -239,7 +248,7 @@ def capture(source,destination, *, kind="tree",attempts=3,timeout=120,
                 stage=Path(tmp)
                 payloads=stage/"payloads"
                 payloads.mkdir(mode=0o700)
-                args=dict(deadline=deadline,max_entries=max_entries,max_bytes=max_bytes)
+                args=dict(deadline=deadline,delegated=delegated,max_entries=max_entries,max_bytes=max_bytes)
                 rows=scan(source,payloads=payloads,**args)
                 if kind=="worktree":
                     validate_worktree(rows)

@@ -29,7 +29,7 @@ Production changes and P5 require separate authorization.
 
 ## Candidate selection bindings
 
-`gway-001.selection.json` is a companion to the 23-scope inventory and nine
+`gway-001.selection.json` is a companion to the 22-scope inventory and nine
 restore groups. It binds the canonical JSON SHA-256 of both exact documents
 and records one review entry for each required resource, including unresolved
 ones. Historical observed SQLite paths and enumeration roots are candidates,
@@ -206,3 +206,17 @@ only, not the newly selected members.
 
 See [owner reconciliation](owner-reconciliation.md) for source-reviewed
 constraints and the remaining installed decisions.
+
+### Kindle data inside an exact worktree
+
+Pin both owner selections. Select the canonical standalone `kindle-postbox`
+Git worktree individually. Give its direct `state` and `devices` directories
+together to `kindle-state`, alongside the inbox and public library. Keep
+the registry, backups, original Tome input and protected configuration under
+owner review. Never use a symlink alias or the repository enumeration root.
+Both scans skip only the paired directories. Restore the worktree by selector
+ID at its original root-relative location before mapping the two Kindle
+outputs named `state` and `devices` there. The base must omit the worktree.
+All other outputs remain disjoint. Verify both subtrees independently and
+verify the whole assembled card before release. Rebuild all selection,
+dependency, approval and dispatch pins after changing the inventory.

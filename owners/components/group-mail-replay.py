@@ -10,6 +10,5 @@ def validate(r, row, deps):
 def build_authorities():
     members = {
         "mail-index": ("gway-mail", "sqlite"),
-        "mail-queue": ("gway-mail", "owner-contract"),
     }
     return "mail-replay", members, ('system-rebuild',), validate

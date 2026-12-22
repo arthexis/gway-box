@@ -116,6 +116,11 @@ def _review(inventory, dependencies, selection, approval, approved_sha256):
         if (row["basis"]["kind"] != "owner-source" or not row["selectors"]
                 or any(x["kind"] in {"repository-parent", "discovery-root"} for x in row["selectors"])):
             raise Deferred("exact owner-selected resource paths unavailable")
+    if "kindle-state" in bindings and "worktrees" in bindings:
+        for item in bindings["worktrees"]["selectors"]:
+            if (Path(item["path"]).name == "kindle-postbox"
+                    and not selection_module.kindle_delegation(bindings, item["path"])):
+                raise Deferred("paired Kindle data ownership required")
     return bindings
 
 
@@ -313,8 +318,13 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                 restored.mkdir(mode=0o700)
                 for row in selected["selectors"]:
                     recheck_sources()
+                    options = {}
+                    if name == "worktrees":
+                        names = selection_module.kindle_delegation(binding, row["path"])
+                        if names:
+                            options["delegated"] = names
                     supervisor.native_roundtrip(selected["method"], Path(row["path"]),
-                                                captured / row["id"], restored / row["id"], bound)
+                                                captured / row["id"], restored / row["id"], bound, **options)
                     recheck_sources()
                 supervisor.tree.sync_dir(captured)
                 supervisor.tree.sync_dir(restored)

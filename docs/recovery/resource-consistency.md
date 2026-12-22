@@ -233,7 +233,7 @@ continued writer from invalidating the selected capture.
 
 ### Remaining production P2 acceptance
 
-- Resolve the proposed 23-resource inventory and nine groups for the installed node,
+- Resolve the proposed 22-resource inventory and nine groups for the installed node,
   including actual native DB selections, exact owner-protected identities/secrets,
   Codex/AgentOps state, boot/root and operational receipts; bind each to a reviewed
   method and cross-resource/replay evidence. A fixture seal is not that inventory.
@@ -729,7 +729,7 @@ are available. P2 and physical acceptance remain open.
 
 ### P1.3.4 — 001 recovery groups
 
-The bundled group adapters cover the nine groups and 23 members in the
+The bundled group adapters cover the nine groups and 22 members in the
 001 inventory. They are opt-in source components. They require private
 site code with authentic access to each application's recovery contracts.
 No application data, private site implementation, privileged installation
@@ -850,7 +850,7 @@ outputs off Git and outside installed configuration directories.
    at most 1 MiB. Use the same effective account for offline review.
 
    - `selection.json` is the protected result of the
-     [selection handoff](selected-resource-inventory.md). All 23 resources
+     [selection handoff](selected-resource-inventory.md). All 22 resources
      need exact owner-source bindings. Historical roots are insufficient.
    - `approval.json` is the owner's independent selected-stage approval.
      It contains schema version 1, box ID, the canonical selection digest,
