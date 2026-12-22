@@ -1,7 +1,7 @@
 """Prepare a private site source draft from nine independently reviewed builders.
 
 Check-only by default. No imports of private modules, owner calls, node access,
-service changes, installation, or activation. Static shape is not authentication.
+service changes or activation. Explicit installation requires an approved dispatch digest. Static shape is not authentication.
 """
 import argparse
 import ast
@@ -58,7 +58,7 @@ def fragment(raw, index, system):
     return source.replace(HEADER, f"def _box_group_{index}(bundle, *, group):", 1)
 
 
-def compose(directory, pin):
+def _compose(directory, pin):
     inv, _, _, public = dispatch.source_inputs()
     groups = sorted(row["id"] for row in inv["groups"])
 
@@ -118,7 +118,116 @@ def build_authorities(bundle, *, group):
         raw = text.encode("utf-8")
         require(len(raw) <= dispatch.installed.LIMIT)
         compile(raw, "<private site>", "exec", dont_inherit=True)
+    return raw, parent, review
+
+
+def compose(directory, pin):
+    raw, parent, _ = _compose(directory, pin)
     return raw, parent
+
+
+def prepare_pair(directory, site_pin, dispatch_pin, now):
+    """Bind both private reviews before publishing either executable input."""
+    raw, parent, scope = _compose(directory, site_pin)
+    review, inputs, other = dispatch.read_inputs(directory, dispatch_pin)
+    require(parent == other and review["site_sha256"] == dispatch.raw_hash(raw))
+    bundle = dispatch.compose(review, inputs, now)
+    require(bundle["schema_version"] == 2)
+    require(all(scope[key] == bundle["review"][key] for key in PINS))
+    require(sorted(scope["system_groups"]) == sorted(bundle["system_reviews"]))
+    require(scope["system_reviews_sha256"] == dispatch.digest(bundle["system_reviews"]))
+    require(scope["source_sha256"] == review["source_sha256"])
+    require(bundle["provider_components"]["site"] == dispatch.raw_hash(raw))
+    encoded = dispatch.private.encode_private(bundle)
+    require(0 < len(encoded) <= dispatch.installed.LIMIT)
+    return raw, encoded, parent
+
+
+def pair(directory, site_pin, dispatch_pin, now, *, write=False):
+    site, plan, parent = prepare_pair(directory, site_pin, dispatch_pin, now)
+    files = {"site.py": site, "recovery-dispatch.json": plan}
+    digests = {name: dispatch.raw_hash(data) for name, data in files.items()}
+    result = {"status": "private-pair-checked", "files": digests,
+              "group_count": 9, "resource_count": 23,
+              "owner_authenticated": False, "admitted": False,
+              "activation_authorized": False, "installed": False}
+    if not write:
+        return result
+    # One private envelope avoids partial publication and never overwrites
+    # an existing review. Neither file is imported or installed here.
+    envelope = dispatch.private.encode_private({
+        "schema_version": 1, "box_id": dispatch.BOX, "site_review_sha256": site_pin,
+        "dispatch_review_sha256": dispatch_pin, "files": {
+            name: data.decode("utf-8") for name, data in files.items()}})
+    require(prepare_pair(directory, site_pin, dispatch_pin, now) == (site, plan, parent))
+    dispatch.private.write_private_bytes(directory/"recovery-pair.draft.json", envelope,
+                                         expected_parent=parent)
+    result.update(status="private-pair-draft", pair_sha256=dispatch.raw_hash(envelope))
+    return result
+
+
+def _publish(path, raw):
+    """Exclusive publication. Resume only an identical interrupted installation."""
+    import os
+    import stat
+    with dispatch.private.private_parent(path) as (fd, name):
+        info = os.fstat(fd)
+        require(stat.S_IMODE(info.st_mode) == 0o700)
+        parent = dispatch.private.stamp(info)
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            dispatch.private.write_private_bytes(path, raw, expected_parent=parent)
+    require(dispatch.installed._read(path, uid=os.geteuid(), private=True) == raw)
+
+
+def _trusted_destinations(installed):
+    for path in (installed.COMPONENTS, installed.DISPATCH.parent):
+        require(path.resolve(strict=True) == path)
+        for parent in (path, *path.parents):
+            st = parent.lstat()
+            require(st.st_uid == 0 and not st.st_mode & 0o022)
+
+
+def install_pair(directory, site_pin, dispatch_pin, approved, now):
+    """Root-only first installation. Never activate a policy, timer or service."""
+    import os
+    import socket
+    import sys
+    require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and
+            socket.gethostname().split(".")[0] == dispatch.BOX)
+    dispatch.sha(approved)
+    installed = dispatch.installed
+    site, raw, _ = prepare_pair(directory, site_pin, dispatch_pin, now)
+    require(dispatch.raw_hash(raw) == approved)
+    bundle = installed._parse(raw)
+    def check():
+        read = installed._read
+        policy = read(installed.POLICY, uid=0, private=True)
+        provider = read(installed.PROVIDER, uid=0, private=False)
+        installed._validate(bundle, policy, provider, bundle["review"]["mode"])
+        manifest = {name: dispatch.raw_hash(read(Path("/opt/gway-box")/name, uid=0, private=False))
+                    for name in dispatch.package.RECOVERY_RUNTIME_FILES}
+        require(dispatch.raw_hash(dispatch.media.canonical(manifest)) ==
+                bundle["custody"]["runtime_manifest_sha256"])
+        for key, pin in bundle["provider_components"].items():
+            if key != "site":
+                data = read(installed.COMPONENTS/(key+".py"), uid=0, private=False)
+                require(dispatch.raw_hash(data) == pin)
+        _trusted_destinations(installed)
+    check()
+    # A pre-existing dispatch must never become active by filling a missing site.
+    if os.path.lexists(installed.DISPATCH):
+        installed._installed_inputs(approved, None)
+    else:
+        _publish(installed.COMPONENTS/"site.py", site)
+        check()
+        installed._component_bytes(bundle)
+        _publish(installed.DISPATCH, raw)
+        installed._installed_inputs(approved, None)
+    return {"status": "private-pair-installed", "dispatch_sha256": approved,
+            "site_sha256": dispatch.raw_hash(site), "installed": True,
+            "admitted": False, "activation_authorized": False}
 
 
 def process(directory, pin, *, write=False):
@@ -135,10 +244,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--review-sha256", required=True)
-    parser.add_argument("--write-draft", action="store_true")
+    parser.add_argument("--dispatch-review-sha256", help="also bind review.json and produce one private pair")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write-draft", action="store_true")
+    mode.add_argument("--install-approved-dispatch-sha256")
     args = parser.parse_args(argv)
     try:
-        result = process(args.directory, args.review_sha256, write=args.write_draft)
+        if args.install_approved_dispatch_sha256 is not None:
+            require(args.dispatch_review_sha256 is not None)
+            result = install_pair(args.directory, args.review_sha256, args.dispatch_review_sha256,
+                                  args.install_approved_dispatch_sha256,
+                                  dispatch.datetime.now(dispatch.timezone.utc))
+        elif args.dispatch_review_sha256 is None:
+            result = process(args.directory, args.review_sha256, write=args.write_draft)
+        else:
+            result = pair(args.directory, args.review_sha256, args.dispatch_review_sha256,
+                          dispatch.datetime.now(dispatch.timezone.utc), write=args.write_draft)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
             AttributeError, SyntaxError, Warning):
         print(json.dumps({"status": "rejected", "admitted": False, "activation_authorized": False}))

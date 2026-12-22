@@ -53,6 +53,82 @@ class SiteTests(unittest.TestCase):
         self.f.review["site_sha256"] = c.raw_hash(raw)
         return raw, c.compose(self.f.review,self.f.data,self.f.now)
 
+    def pair_inputs(self):
+        pin = self.save()
+        raw, _ = site.compose(self.folder, pin)
+        self.f.review["site_sha256"] = c.raw_hash(raw)
+        return pin, self.f.save()
+
+    def test_pair_is_private_and_round_trips_without_executing_owners(self):
+        pins = self.pair_inputs()
+        path = self.folder/"recovery-pair.draft.json"
+        with patch.object(c.installed, "_compile_builder", side_effect=AssertionError):
+            result = site.pair(self.folder, *pins, self.f.now)
+            self.assertFalse(path.exists())
+            written = site.pair(self.folder, *pins, self.f.now, write=True)
+            self.assertEqual(written["files"], result["files"])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            files = json.loads(path.read_bytes())["files"]
+            plan = json.loads(files["recovery-dispatch.json"])
+            self.assertEqual(c.raw_hash(files["site.py"].encode()), plan["provider_components"]["site"])
+            with self.assertRaises(FileExistsError):
+                site.pair(self.folder, *pins, self.f.now, write=True)
+
+    def test_mixed_approval_rejected_before_publication(self):
+        self.review["approval_sha256"] = "c"*64
+        pins = self.pair_inputs()
+        with self.assertRaises(ValueError):
+            site.pair(self.folder, *pins, self.f.now, write=True)
+        self.assertFalse((self.folder/"recovery-pair.draft.json").exists())
+
+    def test_installer_checks_real_package_and_publishes_dispatch_last(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        pins = self.pair_inputs()
+        approved = site.pair(self.folder, *pins, self.f.now)["files"]["recovery-dispatch.json"]
+        inst = c.installed
+        published = {}
+        def read(path, **kwargs):
+            if path == inst.POLICY:
+                return self.f.data["policy"]
+            if path in published:
+                return published[path]
+            return (c.ROOT/path.relative_to("/opt/gway-box")).read_bytes()
+        def publish(path, data):
+            self.assertNotIn(path, published)
+            published[path] = data
+        with ExitStack() as stack:
+            for target, value in (("os.getresuid", (0,0,0)), ("socket.gethostname", "gway-001"),
+                                  ("os.path.lexists", False)):
+                stack.enter_context(patch(target, return_value=value))
+            stack.enter_context(patch("sys.flags", SimpleNamespace(isolated=1, verbose=0, optimize=0, dont_write_bytecode=1)))
+            stack.enter_context(patch.object(site, "_publish", side_effect=publish))
+            stack.enter_context(patch.object(inst, "_read", side_effect=read))
+            stack.enter_context(patch.object(site, "_trusted_destinations"))
+            stack.enter_context(patch.object(inst, "_compile_builder", side_effect=AssertionError))
+            with self.assertRaises(ValueError):
+                site.install_pair(self.folder, *pins, "a"*64, self.f.now)
+            self.assertFalse(published)
+            result = site.install_pair(self.folder, *pins, approved, self.f.now)
+            self.assertTrue(result["installed"])
+            self.assertFalse(result["admitted"])
+            self.assertEqual(list(published), [inst.COMPONENTS/"site.py", inst.DISPATCH])
+            self.assertEqual(c.raw_hash(published[inst.DISPATCH]), approved)
+
+    def test_no_pair_install_with_foreign_dispatch_digest(self):
+        pins = self.pair_inputs()
+        with patch.object(site, "_publish", side_effect=AssertionError), self.assertRaises(ValueError):
+            site.install_pair(self.folder, *pins, "a"*64, self.f.now)
+
+    def test_publication_never_replaces_an_existing_file(self):
+        out = self.folder/"site.py"
+        with patch.object(c.installed, "_read", side_effect=lambda path, **kw: path.read_bytes()):
+            site._publish(out, b"first")
+            site._publish(out, b"first")
+            with self.assertRaises(ValueError):
+                site._publish(out, b"second")
+        self.assertEqual(out.read_bytes(), b"first")
+
     def test_check_only_exclusive_draft_and_receipt(self):
         pin = self.save()
         out = self.folder/"site.draft.py"
