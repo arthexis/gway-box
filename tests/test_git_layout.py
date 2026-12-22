@@ -89,7 +89,29 @@ class GitLayoutTests(unittest.TestCase):
 
     def test_lock(self):
         (self.main / ".git/index.lock").touch()
-        with self.assertRaises(Deferred):
+        with self.assertRaises(stage["supervisor"].Deferred):
+            self.capture()
+
+    def test_large_set_seal_and_tamper(self):
+        for n in range(10001):
+            (self.saved / str(n)).symlink_to("never-open")
+        seal = stage["supervisor"].artifact
+        deadline = time.monotonic() + 60
+        with self.assertRaises(ValueError):
+            seal(self.saved, deadline)
+        first = seal(self.saved, deadline, grouped=True)
+        self.assertEqual(first["kind"], "git-set")
+        (self.saved / "42").unlink()
+        self.assertNotEqual(first, seal(self.saved, deadline, grouped=True))
+
+    def test_hardlinks_preserved(self):
+        os.link(self.main / "tracked", self.main / "alias")
+        self.capture()
+        self.assertTrue((self.restore / "main/alias").samefile(self.restore / "main/tracked"))
+
+    def test_external_hardlink_rejected(self):
+        os.link(self.main / "tracked", self.base / "alias")
+        with self.assertRaises(stage["supervisor"].Deferred):
             self.capture()
 
     def test_change_between_trees(self):

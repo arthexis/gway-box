@@ -110,8 +110,102 @@ def recheck(proof):
         raise Deferred("held owner witness rejected")
 
 
-def artifact(path, deadline):
+class GitStream:
+    """Stream a reserved tree into a fresh private destination or measure only."""
+    def __init__(self, target=None, *, inspect_git=False):
+        self.target = target
+        self.inspect_git = inspect_git
+        self.full = hashlib.sha256()
+        self.portable = hashlib.sha256()
+        self.links = {}
+        self.metadata = []
+        self.count = 0
+        self.metadata_bytes = 0
+
+    def writer(self, name, info):
+        if self.target is None:
+            return None
+        if info.st_nlink > 1 and (info.st_dev, info.st_ino) in self.links:
+            return None
+        return os.fdopen(os.open(self.target / name, os.O_WRONLY | os.O_CREAT |
+                                 os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
+
+    def add(self, row):
+        self.count += 1
+        name, kind = row["path"], row["kind"]
+        if self.target is not None or self.inspect_git:
+            if (row["uid"] != os.geteuid() or row["gid"] != os.getegid()
+                    or row["mode"] > 0o777):
+                raise Deferred("unsupported Git ownership or mode")
+            restore_tree.validate_attributes(row["xattrs"], kind)
+        if kind == "symlink" and (row["links"] != 1 or row["mode"] != 0o777):
+            raise Deferred("unsupported Git symlink")
+        if kind == "file" and row["links"] > 1:
+            key = row["source_device"], row["source_inode"]
+            if len(self.links) >= 10000 and key not in self.links:
+                raise Deferred("Git hardlink group limit")
+            group = self.links.setdefault(key, [name, row["links"], 0, row["sha256"]])
+            if group[1] != row["links"] or group[3] != row["sha256"]:
+                raise Deferred("Git hardlink changed")
+            if group[2]:
+                row["link_to"] = group[0]
+            group[2] += 1
+        self.full.update(canonical_json(row))
+        if self.target is not None or self.inspect_git:
+            self.portable.update(canonical_json(restore_tree.project([row])[0]))
+        if self.inspect_git:
+            if name.endswith("/.git") or (name.startswith(".git/") and
+                    (kind == "symlink" or name.endswith((".promisor", ".lock")))):
+                raise Deferred("unsupported Git metadata")
+            if (name in {".git", ".git/HEAD", ".git/commondir", ".git/modules",
+                         ".git/objects", ".git/objects/info/alternates",
+                         ".git/objects/info/http-alternates", ".git/shallow", ".git/worktrees"}
+                    or name.startswith(".git/worktrees/") and name.count("/") <= 3):
+                self.metadata_bytes += len(canonical_json(row))
+                if self.metadata_bytes > tree.MAX_METADATA:
+                    raise Deferred("Git administration metadata limit")
+                self.metadata.append(row)
+        if self.target is not None:
+            path = self.target / name
+            if kind == "directory":
+                if name != ".":
+                    path.mkdir(mode=0o700)
+                return
+            if kind == "symlink":
+                path.symlink_to(row["target"])
+            elif "link_to" in row:
+                os.link(self.target / row["link_to"], path, follow_symlinks=False)
+            restore_tree.apply_metadata(path, row)
+
+    def finish_directory(self, row):
+        if self.target is not None:
+            restore_tree.apply_metadata(self.target / row["path"], row)
+
+
+def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False):
+    remaining(deadline)
+    if source.resolve(strict=True) != source:
+        raise Deferred("noncanonical Git source")
+    if target is not None:
+        private_directory(target.parent)
+        if overlaps(source, target):
+            raise Deferred("Git staging overlaps source")
+        target.mkdir(mode=0o700)
+    stream = GitStream(target, inspect_git=inspect_git)
+    tree.scan(source, payloads=None, deadline=deadline, max_entries=1_000_000,
+              max_bytes=tree.MAX_BYTES, delegated=delegated, sink=stream)
+    if any(count != expected for _, expected, count, _ in stream.links.values()):
+        raise Deferred("external Git hardlink")
+    if target is not None:
+        tree.sync_dir(target.parent)
+    return stream
+
+
+def artifact(path, deadline, *, grouped=False):
     """Hash actual private staging contents (not a caller's success flag)."""
+    if grouped:
+        stream = git_stream(private_directory(path), deadline)
+        return {"kind": "git-set", "sha256": stream.full.hexdigest()}
     remaining(deadline)
     st = path.lstat()
     if stat.S_ISDIR(st.st_mode):
@@ -167,8 +261,6 @@ def native_roundtrip(method, source, captured, restored, deadline, *, delegated=
         if checked.get("resource_metadata_verified") is not True:
             raise Deferred("stable resource restore evidence unavailable")
     remaining(deadline)
-    if method != "sqlite":
-        return receipt["receipt_sha256"]
 
 
 def stage_fixture_generation(destination, *, source_root, inventory, dependencies,
@@ -251,7 +343,7 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
 
 def _stage_graph(destination, *, parent, order, resources, groups, requires, scopes,
                  verifiers, capture, deadline, attempt, group_scope, invariant_flag,
-                 final_flags, external_check):
+                 final_flags, external_check, git_set=False):
     """Shared verified staging engine; callers must validate exact bindings first.
 
     It never establishes or publishes a bootable last-good generation.
@@ -280,7 +372,9 @@ def _stage_graph(destination, *, parent, order, resources, groups, requires, sco
                 capture(name, captured, restored, deadline, proof)
                 recheck(proof)
                 external_check()
-                cap, out = artifact(captured, deadline), artifact(restored, deadline)
+                grouped = git_set and name == "worktrees"
+                cap = artifact(captured, deadline, grouped=grouped)
+                out = artifact(restored, deadline, grouped=grouped)
                 current[name] = {"owner": row["owner"], "method": row["method"],
                                  "capture": cap, "restored": out}
                 current_artifacts.update({captured: cap, restored: out})
@@ -293,7 +387,7 @@ def _stage_graph(destination, *, parent, order, resources, groups, requires, sco
                 raise Deferred("owner coupled restore invariant unavailable")
             recheck(proof)
             for path, expected in current_artifacts.items():
-                if artifact(path, deadline) != expected:
+                if artifact(path, deadline, grouped=expected["kind"] == "git-set") != expected:
                     raise Deferred("resource changed after owner verification")
             recheck(proof)
         external_check()
@@ -301,7 +395,7 @@ def _stage_graph(destination, *, parent, order, resources, groups, requires, sco
         # reconciliation) before recording a completed group. Rehash after
         # exit, then seal only staged evidence, never an authority token.
         for path, expected in current_artifacts.items():
-            if artifact(path, deadline) != expected:
+            if artifact(path, deadline, grouped=expected["kind"] == "git-set") != expected:
                 raise Deferred("resource changed after owner scope exit")
         # A quiescence context may leave its durable journal in this exact
         # group directory. Bind successful reconciliation (not a live token)
@@ -331,7 +425,7 @@ def _stage_graph(destination, *, parent, order, resources, groups, requires, sco
     # inputs; the overall seal binds the exact graph, receipts and outputs.
     external_check()
     for path, expected in all_artifacts.items():
-        if artifact(path, deadline) != expected:
+        if artifact(path, deadline, grouped=expected["kind"] == "git-set") != expected:
             raise Deferred("accepted group resource changed")
     for path, expected in group_files.items():
         if digest(contract.bundle.read_regular(path.parent, path.name, contract.inventory.LIMIT)) != expected:

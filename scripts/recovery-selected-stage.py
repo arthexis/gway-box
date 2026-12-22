@@ -275,33 +275,31 @@ def _git_closure(nodes, inactive, deadline):
 def git_roundtrip(bindings, captured, restored, deadline, check):
     """One held owner scope across all selected worktrees and their shared stores."""
     work = bindings["worktrees"]
-    tree = supervisor.tree
     nodes = {}
     receipts = {}
     for item in work["selectors"]:
         check()
         path, label = Path(item["path"]), item["id"]
         delegated = selection_module.kindle_delegation(bindings, path)
-        # Preserve the standalone Kindle boundary when data is delegated.
-        method = "git-worktree" if delegated else "stable-tree"
-        receipts[label] = supervisor.native_roundtrip(
-            method, path, captured / label, restored / label, deadline, delegated=delegated)
+        first = supervisor.git_stream(path, deadline, target=captured / label,
+                                      delegated=delegated, inspect_git=True)
         check()
-    # Re-scan the entire set after the last copy. This also catches a common
-    # index or reference changing while a later linked checkout was copied.
+        second = supervisor.git_stream(captured / label, deadline, target=restored / label,
+                                       inspect_git=True)
+        check()
+        final = supervisor.git_stream(restored / label, deadline, inspect_git=True)
+        if not (first.portable.digest() == second.portable.digest() == final.portable.digest()):
+            raise Deferred("Git restore projection mismatch")
+        nodes[path] = _git_metadata(restored / label, final.metadata, deadline)
+        receipts[label] = first.full.digest()
+    # Re-scan the set after the last copy to detect changes to earlier members.
     for item in work["selectors"]:
         check()
         path, label = Path(item["path"]), item["id"]
-        raw = supervisor.restore_tree.bundle.read_regular(
-            captured / label / "capture", "receipt.json", tree.MAX_METADATA + 1024 * 1024)
-        if hashlib.sha256(raw).hexdigest() != receipts[label]:
-            raise Deferred("Git receipt changed")
-        rows = tree.scan(path, payloads=None, deadline=deadline,
-                         max_entries=tree.MAX_ENTRIES, max_bytes=tree.MAX_BYTES,
-                         delegated=selection_module.kindle_delegation(bindings, path))
-        if rows != json.loads(raw)["entries"]:
+        current = supervisor.git_stream(path, deadline, inspect_git=True,
+            delegated=selection_module.kindle_delegation(bindings, path))
+        if current.full.digest() != receipts[label]:
             raise Deferred("Git set changed during capture")
-        nodes[path] = _git_metadata(restored / label, rows, deadline)
     _git_closure(nodes, work["git_layout"]["inactive"], deadline)
     check()
 
@@ -351,8 +349,9 @@ def _verify_stage_after_exit(destination, staged, identity, deadline):
             raise Deferred("unexpected selected reconciliation journal")
         for resource, evidence in receipt["members"].items():
             folder = supervisor.private_directory(group_dir / resource)
-            if (supervisor.artifact(folder / "captured", deadline) != evidence["capture"]
-                    or supervisor.artifact(folder / "restored", deadline) != evidence["restored"]):
+            grouped = resource == "worktrees" and evidence["capture"]["kind"] == "git-set"
+            if (supervisor.artifact(folder / "captured", deadline, grouped=grouped) != evidence["capture"]
+                    or supervisor.artifact(folder / "restored", deadline, grouped=grouped) != evidence["restored"]):
                 raise Deferred("selected resource changed after outer scope exit")
 
 
@@ -499,6 +498,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                 recheck_sources()
 
         staged = supervisor._stage_graph(destination, parent=parent, order=order,
+                    git_set="git_layout" in binding.get("worktrees", {}),
                     resources=resources, groups=groups, requires=requires, scopes=scopes,
                     verifiers=verifiers, capture=capture, deadline=deadline, attempt=attempt,
                     group_scope="selected-resource-group", invariant_flag="owner_restore_invariant_verified",

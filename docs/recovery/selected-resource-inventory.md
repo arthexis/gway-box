@@ -251,3 +251,12 @@ checkout prevents acceptance. A temporary checkout must first be reconciled
 by its owner at a durable location. Never add a temporary directory to the
 include policy or mark a live checkout missing. Refresh the selection, layout,
 approval, mappings and capacity review together after changes.
+
+The opt-in set uses descriptor-relative streaming into new private captured
+and restored directories. Compare both portable projections and re-scan
+source identities after the final checkout. The stage seal hashes entries
+incrementally in deterministic traversal order. Limits per grouped scan
+are 1,000,000 entries, 128 GiB and 10,000 hardlink groups. The Git
+administrative subset retained for pointer checks is bounded at 8 MiB.
+The same-owner, no external hardlinks and approved xattr restrictions
+still apply. Standalone capture limits are unchanged.
