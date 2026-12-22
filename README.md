@@ -126,3 +126,13 @@ reviewed installed-owner dispatch can use the explicit
 require independently approved private inputs and do not authorize activation.
 The SQLite snapshot helper
 is a staging primitive, not a complete recovery guarantee.
+
+### System snapshot limits
+
+The opt-in `system_snapshot_v1` adapter accepts individual regular-file
+selectors up to **64 MiB (67,108,864 bytes)** inclusive. Larger files stop
+the attempt before copying. Directory selectors use the separate stable-tree
+limits. A single-file copy checks the held reservation between 1 MiB chunks,
+syncs data and metadata, and publishes the completed file exclusively.
+An interrupted attempt must be reconciled before starting a fresh attempt.
+A partial capture is never proof of a usable recovery card.
