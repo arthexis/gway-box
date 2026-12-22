@@ -311,9 +311,9 @@ class GroupTests(unittest.TestCase):
         owners = {key:adapter(obj.owner, obj.method, obj.binding_sha256, obj.execute)
                   for key,obj in self.auth["owner_adapters"].items()}
 
-        def verify(directory, result, deadline):
+        def verify(directory, result):
             for name in self.order:
-                self.assertTrue(self.guards[name][1](directory, result, deadline))
+                self.assertTrue(self.guards[name][1](directory, result, self.deadline))
             return True
 
         fixture.review = self.review
