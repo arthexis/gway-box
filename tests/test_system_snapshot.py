@@ -171,3 +171,36 @@ class SystemSnapshotTests(unittest.TestCase):
         run(expected, "valid")
         owner.capture_restore.assert_not_called()
         self.assertEqual(owner.verify_snapshot.call_count, 8)
+
+    def test_interruption_mid_stream_leaves_no_published_partial_file(self):
+        source = self.root/"node-identity"
+        payload = b"x" * (2 * 1024 * 1024 + 1)
+        source.write_bytes(payload)
+        for phase in ("capture", "restore"):
+            saved = self.root/(phase+"-saved")
+            restored = self.root/(phase+"-restored")
+            interrupted = saved if phase == "capture" else restored
+            def guard():
+                if any(p.stat().st_size > 0 for p in interrupted.glob("*/payload")):
+                    raise InterruptedError("reservation lost mid-stream")
+            with self.subTest(phase=phase), self.assertRaises(InterruptedError):
+                self.snapshot.roundtrip("node-identity", saved, restored, self.deadline, guard)
+            self.assertEqual(list(interrupted.iterdir()), [])
+            self.assertEqual(list(restored.iterdir()), [])
+            self.assertEqual(source.read_bytes(), payload)
+            if phase == "restore":
+                self.assertEqual((saved/"part").read_bytes(), payload)
+
+    def test_regular_file_limit_is_inclusive(self):
+        source = self.root/"node-identity"
+        limit = 64 * 1024 * 1024
+        with source.open("wb") as stream:
+            stream.truncate(limit)
+        self.snapshot.measure(source, "file", self.deadline)
+        with source.open("ab") as stream:
+            stream.write(b"x")
+        with self.assertRaises(ValueError):
+            self.snapshot.measure(source, "file", self.deadline)
+        with self.assertRaises(ValueError):
+            self.snapshot.copy_file(source, self.root/"oversize", self.deadline, lambda: None)
+        self.assertFalse((self.root/"oversize").exists())

@@ -132,6 +132,7 @@ class GroupTests(unittest.TestCase):
         @contextmanager
         def admission(pins, deadline):
             class Guard:
+                system_snapshot_v1 = getattr(outer, "system_snapshot", False)
                 def recheck(self):
                     return dict(**pins, installed_identity_verified=True,
                                 owner_coverage_verified=True, customer_impact_clear=outer.live)
@@ -139,13 +140,28 @@ class GroupTests(unittest.TestCase):
                 def assembled_measurement(self, paths, result, deadline):
                     outer.assertEqual(set(paths), set(outer.groups[group]))
                     for key in paths:
-                        outer.assertEqual(paths[key], {".": outer.base / "assembly/root" / key})
+                        outer.assertEqual(paths[key], {".": outer.base / "assembly/root" / getattr(outer, "prefix", "") / key})
                     return outer.assembled_rows[group]
             yield Guard()
 
         @contextmanager
         def capture(pins, directory, held, deadline):
             class Lease:
+                system_snapshot_v1 = getattr(outer, "system_snapshot", False)
+
+                def verify_snapshot(self, binding, captured, restored, deadline, proof):
+                    proof.recheck()
+                    key = binding["id"]
+                    outer.assertEqual(key, "peripheral-config")
+                    outer.calls.append(key)
+                    source = Path(binding["selectors"][0]["path"])
+                    for path in (captured/"item", restored/"item"):
+                        outer.assertEqual(path.read_bytes(), source.read_bytes())
+                        outer.assertEqual(path.stat().st_mode, source.stat().st_mode)
+                    return dict(group=group, resource=key, attempt_sha256=pins["attempt_sha256"],
+                                binding_sha256=digest(binding), owner_evidence_sha256=B,
+                                checks=dict(capture_verified=True, isolated_restore_verified=True))
+
                 def recheck(self):
                     return dict(**pins, capture_scope_held=outer.held)
 
@@ -268,6 +284,60 @@ class GroupTests(unittest.TestCase):
             self.verify_assembly()
         self.assertEqual(set(self.calls), {k for k,v in self.bindings.items()
                          if v["method"] in ("postgres-logical", "owner-contract")})
+
+    def test_system_snapshot_through_coordinator(self):
+        import test_recovery_coordinator as coordinator
+        fixture = coordinator.IntegrationTests("test_end_to_end_real_capture_assembly_payload_and_journal")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.system_snapshot = True
+        self.prefix = "var/lib/recovery"
+        self.base.rmdir()
+        for key, mode in (("node-identity/content", 0o600), ("peripheral-config", 0o640),
+                          ("boot-root/content", 0o644)):
+            (self.source/key).chmod(mode)
+        plan = self.bundle["plan"]
+        plan.update({k:v for k,v in fixture.plan.items() if k != "mappings"})
+        for row in plan["mappings"]:
+            row["destination"] = self.prefix + "/" + row["resource"]
+        for key in ("inventory", "dependencies", "selection", "approval"):
+            plan[key+"_sha256"] = digest(self.bundle[key])
+        self.review.update({k:v for k,v in fixture.review.items() if k not in self.review})
+        self.review.update(inventory_sha256=plan["inventory_sha256"],
+                           dependencies_sha256=plan["dependencies_sha256"],
+                           assembly_plan_sha256=digest(plan))
+        self.build()
+        adapter = coordinator.c.selected.SelectedOwnerAdapter
+        owners = {key:adapter(obj.owner, obj.method, obj.binding_sha256, obj.execute)
+                  for key,obj in self.auth["owner_adapters"].items()}
+
+        def verify(directory, result, deadline):
+            for name in self.order:
+                self.assertTrue(self.guards[name][1](directory, result, deadline))
+            return True
+
+        fixture.review = self.review
+        fixture.kw.update({k:self.bundle[k] for k in ("inventory", "dependencies", "selection",
+                                                       "approval", "plan", "review")})
+        fixture.kw.update(workspace=self.workspace, policy_raw=self.policy,
+                          group_scope_factory=self.auth["group_scope_factory"],
+                          owner_adapters=owners, verifiers=self.auth["verifiers"],
+                          assembled_verifier=verify)
+        with self.hold():
+            result = fixture.run_fixture()
+        self.assertEqual(result["status"], "candidate-offline-verified")
+        self.assertFalse(result["boot_tested"])
+        self.assertEqual(self.calls.count("peripheral-config"), 1)
+        for key, relative in (("boot-root", "item/content"), ("node-identity", "item/content"),
+                              ("peripheral-config", "item")):
+            src = self.source/key
+            if src.is_dir():
+                src = src/"content"
+            dst = fixture.w.dst_root/self.prefix/key/relative
+            self.assertEqual(src.read_bytes(), dst.read_bytes())
+            self.assertEqual(src.stat().st_mode, dst.stat().st_mode)
+            self.assertEqual((src.stat().st_uid, src.stat().st_gid),
+                             (dst.stat().st_uid, dst.stat().st_gid))
 
     def test_every_group_has_a_replay_rejection(self):
         cases = [

@@ -102,6 +102,7 @@ def sqlite_payloads(runtime, bindings, deadline, *, restored=None, outputs=None)
 class SystemSnapshot:
     """Exact, independently remeasured system resources under a held site guard."""
 
+    MAX_FILE_BYTES = 64 * 1024 * 1024
     fields = {"boot-root": "boot_root", "node-identity": "identity",
               "peripheral-config": "peripherals"}
 
@@ -132,7 +133,7 @@ class SystemSnapshot:
             data = card.manifest(path, firmware=firmware, deadline=deadline)
         else:
             require(kind == "file" and stat.S_ISREG(before.st_mode)
-                    and before.st_nlink == 1 and before.st_size <= 64 * 1024 * 1024)
+                    and before.st_nlink == 1 and before.st_size <= self.MAX_FILE_BYTES)
             data = card._file_hash(path, before, deadline)
         require(card._stamp(before) == card._stamp(path.lstat()))
         return self.runtime.digest([kind, attrs, data]), self.runtime.digest(attrs)
@@ -173,19 +174,32 @@ class SystemSnapshot:
         facts["ownership"] = self.runtime.digest(ownership)
         return facts
 
-    def copy_file(self, source, target, deadline):
+    def copy_file(self, source, target, deadline, guard):
+        import os
+        import tempfile
+        # Publish only a complete file. Never replace an existing attempt.
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            staged = Path(tmp) / "payload"
+            self._stream_file(source, staged, deadline, guard)
+            guard()
+            self.runtime.supervisor.remaining(deadline)
+            os.link(staged, target, follow_symlinks=False)
+        self.runtime.supervisor.tree.sync_dir(target.parent)
+
+    def _stream_file(self, source, target, deadline, guard):
         import os
         import stat
         card = self.runtime.card
         before = source.lstat()
         require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
-                and before.st_size <= 64 * 1024 * 1024)
+                and before.st_size <= self.MAX_FILE_BYTES)
         with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
             require(card._stamp(os.fstat(src.fileno())) == card._stamp(before))
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as dst:
                 left = before.st_size
                 while left:
+                    guard()
                     self.runtime.supervisor.remaining(deadline)
                     block = src.read(min(left, 1024 * 1024))
                     require(block)
@@ -212,10 +226,10 @@ class SystemSnapshot:
             if row["kind"] == "directory":
                 self.runtime.supervisor.native_roundtrip("stable-tree", src, saved, recovered, deadline)
             else:
-                self.copy_file(src, saved, deadline)
+                self.copy_file(src, saved, deadline, guard)
                 guard()
                 require(self.measure(saved, "file", deadline) == original)
-                self.copy_file(saved, recovered, deadline)
+                self.copy_file(saved, recovered, deadline, guard)
             guard()
             require(original == self.measure(recovered, row["kind"], deadline)
                     == self.measure(src, row["kind"], deadline))
