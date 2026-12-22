@@ -260,3 +260,24 @@ are 1,000,000 entries, 128 GiB and 10,000 hardlink groups. The Git
 administrative subset retained for pointer checks is bounded at 8 MiB.
 The same-owner, no external hardlinks and approved xattr restrictions
 still apply. Standalone capture limits are unchanged.
+
+### Git companion entries and the local account
+
+An explicit worktrees set may include additional, disjoint top-level
+selectors alongside at least one git-worktree. Use git-note for a single
+regular file up to 1 MiB, git-bundles for a flat directory of bundle files,
+git-bare for a self-contained bare repository and git-container for a
+directory containing one independent checkout. These types preserve their
+original absolute destinations. They cannot replace the reciprocal link
+checks on regular worktrees. Alternate stores and linked worktrees in
+companion repositories defer. Recovery never runs Git on captured data.
+Byte equality alone cannot establish the semantic integrity of a bundle.
+
+The optional git_layout.owner array contains the reviewed numeric UID and
+primary GID. Both must be positive and match the selected local account.
+Omission keeps same-owner capture. The root supervisor may preserve that
+specific pair only on freshly created private staging entries. Mixed owners,
+special modes, external hardlinks and unsupported attributes defer. Recheck
+final owner metadata and content during restore and assembly. No in-place
+ownership repair is performed. Changes require a new private selection,
+approval and runtime commitment.

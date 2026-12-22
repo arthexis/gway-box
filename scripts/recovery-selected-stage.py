@@ -128,7 +128,9 @@ def _native(binding):
     method = binding["method"]
     kinds = {row["kind"] for row in binding["selectors"]}
     return ((method == "sqlite" and kinds == {"sqlite"})
-            or (method == "git-worktree" and kinds == {"git-worktree"})
+            or (method == "git-worktree" and "git-worktree" in kinds and
+                (kinds == {"git-worktree"} or ("git_layout" in binding and
+                 kinds <= selection_module.COMPANIONS | {"git-worktree"})))
             or (method == "stable-tree" and kinds == {"directory"}))
 
 
@@ -140,12 +142,24 @@ def _path_identity(selector, destination):
     if (path.resolve(strict=True) != path or supervisor.overlaps(path, destination)):
         raise Deferred("selected source or staging path is unsafe")
     info = path.lstat()
-    regular = selector["kind"] in {"sqlite", "file"}
+    regular = selector["kind"] in {"sqlite", "file", "git-note"}
     if (not stat.S_ISREG(info.st_mode) if regular else not stat.S_ISDIR(info.st_mode)):
         raise Deferred("selected source type changed")
     if regular and info.st_nlink != 1:
         raise Deferred("selected regular source has unexpected hardlinks")
     return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_uid, info.st_gid)
+
+
+def git_owner(bindings, selected_user):
+    """Tie the reviewed numeric pair to the independently selected local account."""
+    import pwd
+    pair = bindings.get("worktrees", {}).get("git_layout", {}).get("owner")
+    if pair is None:
+        return None
+    account = pwd.getpwnam(selected_user)
+    if pair != [account.pw_uid, account.pw_gid] or os.geteuid() not in (0, account.pw_uid):
+        raise Deferred("selected Git account differs")
+    return tuple(pair)
 
 
 def git_destinations(bindings, mappings):
@@ -272,7 +286,41 @@ def _git_closure(nodes, inactive, deadline):
             del stores[path]
 
 
-def git_roundtrip(bindings, captured, restored, deadline, check):
+def git_member(item, path, deadline, owner, *, target=None, delegated=()):
+    kind = item["kind"]
+    if kind != "git-note":
+        return supervisor.git_stream(path, deadline, target=target, delegated=delegated,
+            inspect_git=True, owner=owner, companion=None if kind == "git-worktree" else kind)
+    supervisor.remaining(deadline)
+    if path.resolve(strict=True) != path:
+        raise Deferred("noncanonical companion file")
+    stream = supervisor.GitStream(None, inspect_git=True, owner=owner)
+    tree = supervisor.tree
+    with os.fdopen(os.open(path, tree.FILE), "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > tree.CHUNK:
+            raise Deferred("unsupported companion file")
+        data = src.read(tree.CHUNK + 1)
+        attrs = tree.attributes(src.fileno())
+        tree.unchanged(st, os.fstat(src.fileno()))
+        tree.unchanged(st, path.lstat())
+    if len(data) != st.st_size:
+        raise Deferred("changed companion file")
+    row = dict(path=".", kind="file", mode=stat.S_IMODE(st.st_mode), uid=st.st_uid,
+               gid=st.st_gid, links=1, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+               mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns, xattrs=attrs,
+               source_inode=st.st_ino, source_device=st.st_dev)
+    stream.add(row)
+    if target is not None:
+        supervisor.private_directory(target.parent)
+        with target.open("xb") as dst:
+            dst.write(data)
+        stream.metadata_for(target, row)
+        tree.sync_dir(target.parent)
+    return stream
+
+
+def git_roundtrip(bindings, captured, restored, deadline, check, *, owner=None):
     """One held owner scope across all selected worktrees and their shared stores."""
     work = bindings["worktrees"]
     nodes = {}
@@ -281,22 +329,21 @@ def git_roundtrip(bindings, captured, restored, deadline, check):
         check()
         path, label = Path(item["path"]), item["id"]
         delegated = selection_module.kindle_delegation(bindings, path)
-        first = supervisor.git_stream(path, deadline, target=captured / label,
-                                      delegated=delegated, inspect_git=True)
+        first = git_member(item, path, deadline, owner, target=captured / label, delegated=delegated)
         check()
-        second = supervisor.git_stream(captured / label, deadline, target=restored / label,
-                                       inspect_git=True)
+        second = git_member(item, captured / label, deadline, owner, target=restored / label)
         check()
-        final = supervisor.git_stream(restored / label, deadline, inspect_git=True)
+        final = git_member(item, restored / label, deadline, owner)
         if not (first.portable.digest() == second.portable.digest() == final.portable.digest()):
             raise Deferred("Git restore projection mismatch")
-        nodes[path] = _git_metadata(restored / label, final.metadata, deadline)
+        if item["kind"] == "git-worktree":
+            nodes[path] = _git_metadata(restored / label, final.metadata, deadline)
         receipts[label] = first.full.digest()
     # Re-scan the set after the last copy to detect changes to earlier members.
     for item in work["selectors"]:
         check()
         path, label = Path(item["path"]), item["id"]
-        current = supervisor.git_stream(path, deadline, inspect_git=True,
+        current = git_member(item, path, deadline, owner,
             delegated=selection_module.kindle_delegation(bindings, path))
         if current.full.digest() != receipts[label]:
             raise Deferred("Git set changed during capture")
@@ -372,7 +419,7 @@ def stage_attempt(inventory,dependencies,pins):
 
 def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory, dependencies,
                            selection, approval, approved_sha256, request_id, estimated_seconds,
-                           minimum_free_bytes, admission, scopes, verifiers, owner_adapters):
+                           minimum_free_bytes, admission, scopes, verifiers, owner_adapters, selected_user=None):
     """Run all selected resources/groups with real captures and restore checks.
 
     This trusted Python API never constructs authority from a file or CLI
@@ -393,6 +440,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     inventory, dependencies, selection, approval = (
         _freeze(x) for x in (inventory, dependencies, selection, approval))
     binding = _review(inventory, dependencies, selection, approval, approved_sha256)
+    owner = git_owner(binding, selected_user)
     policy = schedule.policy_module.parse(policy_raw)
     schedule.policy_module.validate(policy)
     if (policy["box_id"] != inventory["box_id"] or policy["profile"] != "operational-recovery"
@@ -474,7 +522,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                 captured.mkdir(mode=0o700)
                 restored.mkdir(mode=0o700)
                 if name == "worktrees" and "git_layout" in selected:
-                    git_roundtrip(binding, captured, restored, bound, recheck_sources)
+                    git_roundtrip(binding, captured, restored, bound, recheck_sources, owner=owner)
                     supervisor.tree.sync_dir(captured)
                     supervisor.tree.sync_dir(restored)
                     return

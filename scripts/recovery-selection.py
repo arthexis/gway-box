@@ -21,7 +21,8 @@ SHA = re.compile(r"[a-f0-9]{64}\Z")
 REVISION = re.compile(r"[a-f0-9]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 PATH = re.compile(r"/[A-Za-z0-9._+@/-]{1,1023}\Z")
-SELECTOR = {"sqlite", "file", "directory", "repository-parent", "discovery-root", "git-worktree"}
+COMPANIONS = {"git-note", "git-bundles", "git-bare", "git-container"}
+SELECTOR = COMPANIONS | {"sqlite", "file", "directory", "repository-parent", "discovery-root", "git-worktree"}
 VOLATILE = tuple(PurePosixPath(p) for p in
                  ("/dev", "/proc", "/sys", "/run", "/tmp", "/var/tmp", "/media", "/mnt"))
 
@@ -83,7 +84,12 @@ def validate(data, graph, selection):
         inventory.fields(row, fields + (("git_layout",) if grouped else ()))
         if grouped:
             layout = row["git_layout"]
-            inventory.fields(layout, ("inactive",))
+            inventory.fields(layout, ("inactive", "owner") if "owner" in layout else ("inactive",))
+            if "owner" in layout:
+                owner = layout["owner"]
+                if (type(owner) is not list or len(owner) != 2 or
+                        any(type(i) is not int or not 0 < i < 2**32-1 for i in owner)):
+                    raise ValueError("invalid Git owner")
             pins = layout["inactive"]
             if (row["id"] != "worktrees" or row["method"] != "git-worktree"
                     or type(pins) is not list or len(pins) > 1000
@@ -132,7 +138,10 @@ def validate(data, graph, selection):
             if len(paths) > 1000:
                 raise ValueError("candidate selector bound exceeded")
             kinds.append(item["kind"])
-        if grouped and (basis["kind"] != "owner-source" or set(kinds) != {"git-worktree"}):
+        if set(kinds) & COMPANIONS and not grouped:
+            raise ValueError("companions require an explicit Git set")
+        if grouped and (basis["kind"] != "owner-source" or "git-worktree" not in kinds
+                        or set(kinds) - COMPANIONS - {"git-worktree"}):
             raise ValueError("Git layout requires exact owner worktrees")
         if selectors:
             method = row["method"]
@@ -144,7 +153,7 @@ def validate(data, graph, selection):
                 raise ValueError("SQLite discovery requires one root or exact owner-selected databases")
             if method == "git-worktree" and not (
                     kinds == ["repository-parent"] or
-                    (basis["kind"] == "owner-source" and set(kinds) == {"git-worktree"})):
+                    (basis["kind"] == "owner-source" and (grouped or set(kinds) == {"git-worktree"}))):
                 raise ValueError("worktrees require enumeration or exact owner-selected worktrees")
             if method in {"stable-tree", "owner-contract", "postgres-logical"} and not set(kinds) <= {
                     "directory", "file"}:
