@@ -215,6 +215,8 @@ def _validate(bundle,policy_raw,provider_raw,mode):
     if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!="gway-001":
         raise Deferred("private recovery policy not enabled")
     selected._policy_paths(policy,bindings)
+    if "git_layout" in bindings.get("worktrees", {}):
+        selected.git_destinations(bindings, bundle["plan"]["mappings"])
     groups={g["id"] for g in inventory["groups"]}
     reviews=bundle["system_reviews"]
     if type(reviews) is not dict or set(reviews)-set(SYSTEM_GROUPS) or set(reviews)-groups:

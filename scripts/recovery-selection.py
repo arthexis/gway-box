@@ -78,7 +78,18 @@ def validate(data, graph, selection):
     paths = {}
     candidate_count = 0
     for row in inventory.sequence(selection["bindings"]):
-        inventory.fields(row, ("id", "owner", "method", "basis", "selectors", "unresolved"))
+        fields = ("id", "owner", "method", "basis", "selectors", "unresolved")
+        grouped = isinstance(row, dict) and "git_layout" in row
+        inventory.fields(row, fields + (("git_layout",) if grouped else ()))
+        if grouped:
+            layout = row["git_layout"]
+            inventory.fields(layout, ("inactive",))
+            pins = layout["inactive"]
+            if (row["id"] != "worktrees" or row["method"] != "git-worktree"
+                    or type(pins) is not list or len(pins) > 1000
+                    or any(type(x) is not str or not SHA.fullmatch(x) for x in pins)
+                    or len(set(pins)) != len(pins)):
+                raise ValueError("invalid Git registration review")
         key = inventory.identifier(row["id"])
         if key in covered or key not in resources:
             raise ValueError("unknown or duplicate resource selection")
@@ -102,7 +113,7 @@ def validate(data, graph, selection):
         for reason in inventory.sequence(row["unresolved"]):
             inventory.description(reason)
         selectors = row["selectors"]
-        if type(selectors) is not list or len(selectors) > 100:
+        if type(selectors) is not list or len(selectors) > (512 if grouped else 100):
             raise ValueError("invalid candidate selectors")
         if (not selectors) != (basis["kind"] == "unresolved"):
             raise ValueError("selector availability/provenance mismatch")
@@ -121,6 +132,8 @@ def validate(data, graph, selection):
             if len(paths) > 1000:
                 raise ValueError("candidate selector bound exceeded")
             kinds.append(item["kind"])
+        if grouped and (basis["kind"] != "owner-source" or set(kinds) != {"git-worktree"}):
+            raise ValueError("Git layout requires exact owner worktrees")
         if selectors:
             method = row["method"]
             if method == "sqlite" and kinds != ["sqlite"]:

@@ -148,6 +148,162 @@ def _path_identity(selector, destination):
     return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_uid, info.st_gid)
 
 
+def git_destinations(bindings, mappings):
+    """Absolute gitfiles remain valid only at their reviewed destinations."""
+    work = bindings.get("worktrees", {})
+    if "git_layout" not in work:
+        return
+    expected = {s["id"]: str(Path(s["path"]).relative_to("/")) for s in work["selectors"]}
+    for row in mappings:
+        if row["resource"] == "worktrees":
+            if (row["volume"] != "root" or row["source"] not in expected
+                    or row["destination"] != expected.pop(row["source"])):
+                raise Deferred("Git mapping must preserve each original location")
+    if expected:
+        raise Deferred("Git mapping incomplete")
+
+
+def _missing_gitfile(path):
+    """Check absence of an explicitly pinned marker without following symlinks."""
+    fd = os.open("/", supervisor.tree.DIR)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, supervisor.tree.DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        os.stat(".git", dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _git_metadata(root, rows, deadline):
+    """Parse bounded bytes in the private restore. Never dereference Git pointers."""
+    index = {r["path"]: r for r in rows}
+    def require(ok):
+        if not ok:
+            raise Deferred("Git metadata incomplete or unsafe")
+
+    def lines(name, limit=4096):
+        supervisor.remaining(deadline)
+        row = index.get(name)
+        require(row and row["kind"] == "file" and 0 < row["bytes"] <= limit)
+        raw = supervisor.restore_tree.bundle.read_regular(root, name, limit)
+        require(hashlib.sha256(raw).hexdigest() == row["sha256"] and b"\0" not in raw)
+        return raw.decode("utf-8").splitlines()
+
+    def one(name):
+        values = lines(name)
+        require(len(values) == 1 and values[0])
+        return values[0]
+
+    def absolute(value):
+        path = Path(value)
+        require(path.is_absolute() and str(path) == value and ".." not in path.parts
+                and not value.startswith("//"))
+        return path
+
+    for path, row in index.items():
+        require(not path.endswith("/.git"))
+        if path.startswith(".git/"):
+            require(row["kind"] != "symlink" and not path.endswith((".lock", ".promisor")))
+    marker = index.get(".git", {}).get("kind")
+    if marker == "file":
+        line = one(".git")
+        require(line.startswith("gitdir: "))
+        return absolute(line[8:]), {}, set()
+    require(marker == "directory")
+    require(not {".git/commondir", ".git/objects/info/http-alternates",
+                 ".git/modules"} & index.keys())
+    require(index.get(".git/HEAD", {}).get("kind") == "file")
+    require(index.get(".git/objects", {}).get("kind") == "directory")
+    if ".git/shallow" in index:
+        for oid in lines(".git/shallow", 1024 * 1024):
+            require(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid))
+    alternates = ".git/objects/info/alternates"
+    objects = {absolute(s) for s in lines(alternates)} if alternates in index else set()
+    registrations = {}
+    if ".git/worktrees" in index:
+        require(index[".git/worktrees"]["kind"] == "directory")
+    for name in index:
+        if not name.startswith(".git/worktrees/") or name.count("/") != 2:
+            continue
+        require(index[name]["kind"] == "directory" and one(name + "/commondir") == "../..")
+        require(index.get(name + "/HEAD", {}).get("kind") == "file")
+        target = absolute(one(name + "/gitdir"))
+        require(target.name == ".git")
+        registrations[name] = target
+    return None, registrations, objects
+
+
+def _git_closure(nodes, inactive, deadline):
+    """Match reciprocal links and reject unselected or cyclic object stores."""
+    pointers, registrations, stores = {}, {}, {}
+    pending = set(inactive)
+    for path, (pointer, links, alternates) in nodes.items():
+        supervisor.remaining(deadline)
+        if pointer is not None:
+            pointers[path / ".git"] = pointer
+            continue
+        stores[path / ".git/objects"] = alternates
+        for name, target in links.items():
+            admin = path / name
+            pin = _digest([str(admin), str(target)])
+            if pin in pending:
+                if target.parent in nodes or not _missing_gitfile(target):
+                    raise Deferred("inactive Git marker is present")
+                pending.remove(pin)
+            elif target in registrations:
+                raise Deferred("duplicate Git registration")
+            else:
+                registrations[target] = admin
+    if pending or registrations != pointers:
+        raise Deferred("Git worktree selection is not closed")
+    resolved = set()
+    while stores:
+        supervisor.remaining(deadline)
+        ready = {path for path, deps in stores.items() if deps <= resolved}
+        if not ready:
+            raise Deferred("external or cyclic Git object dependency")
+        resolved.update(ready)
+        for path in ready:
+            del stores[path]
+
+
+def git_roundtrip(bindings, captured, restored, deadline, check):
+    """One held owner scope across all selected worktrees and their shared stores."""
+    work = bindings["worktrees"]
+    nodes = {}
+    receipts = {}
+    for item in work["selectors"]:
+        check()
+        path, label = Path(item["path"]), item["id"]
+        delegated = selection_module.kindle_delegation(bindings, path)
+        first = supervisor.git_stream(path, deadline, target=captured / label,
+                                      delegated=delegated, inspect_git=True)
+        check()
+        second = supervisor.git_stream(captured / label, deadline, target=restored / label,
+                                       inspect_git=True)
+        check()
+        final = supervisor.git_stream(restored / label, deadline, inspect_git=True)
+        if not (first.portable.digest() == second.portable.digest() == final.portable.digest()):
+            raise Deferred("Git restore projection mismatch")
+        nodes[path] = _git_metadata(restored / label, final.metadata, deadline)
+        receipts[label] = first.full.digest()
+    # Re-scan the set after the last copy to detect changes to earlier members.
+    for item in work["selectors"]:
+        check()
+        path, label = Path(item["path"]), item["id"]
+        current = supervisor.git_stream(path, deadline, inspect_git=True,
+            delegated=selection_module.kindle_delegation(bindings, path))
+        if current.full.digest() != receipts[label]:
+            raise Deferred("Git set changed during capture")
+    _git_closure(nodes, work["git_layout"]["inactive"], deadline)
+    check()
+
+
 def _policy_paths(policy, bindings):
     # The native stage is a complete-resource capture, not a filtered copy.
     # Refuse any possibly intersecting excluded subtree (including wildcard
@@ -193,8 +349,9 @@ def _verify_stage_after_exit(destination, staged, identity, deadline):
             raise Deferred("unexpected selected reconciliation journal")
         for resource, evidence in receipt["members"].items():
             folder = supervisor.private_directory(group_dir / resource)
-            if (supervisor.artifact(folder / "captured", deadline) != evidence["capture"]
-                    or supervisor.artifact(folder / "restored", deadline) != evidence["restored"]):
+            grouped = resource == "worktrees" and evidence["capture"]["kind"] == "git-set"
+            if (supervisor.artifact(folder / "captured", deadline, grouped=grouped) != evidence["capture"]
+                    or supervisor.artifact(folder / "restored", deadline, grouped=grouped) != evidence["restored"]):
                 raise Deferred("selected resource changed after outer scope exit")
 
 
@@ -316,6 +473,11 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
             if _native(selected):
                 captured.mkdir(mode=0o700)
                 restored.mkdir(mode=0o700)
+                if name == "worktrees" and "git_layout" in selected:
+                    git_roundtrip(binding, captured, restored, bound, recheck_sources)
+                    supervisor.tree.sync_dir(captured)
+                    supervisor.tree.sync_dir(restored)
+                    return
                 for row in selected["selectors"]:
                     recheck_sources()
                     options = {}
@@ -336,6 +498,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                 recheck_sources()
 
         staged = supervisor._stage_graph(destination, parent=parent, order=order,
+                    git_set="git_layout" in binding.get("worktrees", {}),
                     resources=resources, groups=groups, requires=requires, scopes=scopes,
                     verifiers=verifiers, capture=capture, deadline=deadline, attempt=attempt,
                     group_scope="selected-resource-group", invariant_flag="owner_restore_invariant_verified",

@@ -44,7 +44,9 @@ def compose(data, graph, baseline, amendments):
         basis = {"kind": "owner-source", "repository": handoff["repository"],
                  "revision": handoff["revision"]}
         for change in inventory.sequence(handoff["changes"]):
-            inventory.fields(change, ("resource", "selectors", "reason"))
+            fields = ("resource", "selectors", "reason")
+            grouped = isinstance(change, dict) and "git_layout" in change
+            inventory.fields(change, fields + (("git_layout",) if grouped else ()))
             key = inventory.identifier(change["resource"])
             if key in seen or key not in by_id or by_id[key]["owner"] != owner:
                 raise ValueError("duplicate, unknown or foreign owner amendment")
@@ -52,6 +54,10 @@ def compose(data, graph, baseline, amendments):
             if not isinstance(change["selectors"], list) or not change["selectors"]:
                 raise ValueError("required resource cannot be removed")
             row = by_id[key]
+            if grouped:
+                row["git_layout"] = copy.deepcopy(change["git_layout"])
+            elif "git_layout" in row:
+                raise ValueError("explicit Git layout review required")
             row["basis"] = dict(basis)
             row["selectors"] = copy.deepcopy(change["selectors"])
             # Keep all original obligations, even for replaced selectors.

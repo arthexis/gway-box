@@ -60,8 +60,10 @@ def attributes(target, *, symlink=False):
     return result
 
 
-def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=()):
+def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=(), sink=None):
     """Traverse descriptor-relative, never follow links or cross mount devices."""
+    if sink is not None and payloads is not None:
+        raise ValueError("conflicting capture sinks")
     root=os.open(source,DIR)
     rows=[]
     total=metadata=0
@@ -76,6 +78,11 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=()):
              "ctime_ns":st.st_ctime_ns,"source_device":st.st_dev,
              "source_inode":st.st_ino,"links":st.st_nlink,
              "source_size":st.st_size,"xattrs":attrs,**extra}
+        if sink is not None:
+            if sink.count >= max_entries:
+                raise ValueError("stream entry bound exceeded")
+            sink.add(row)
+            return row
         metadata+=len(json.dumps(row,ensure_ascii=True))
         if len(rows)>=max_entries or metadata>MAX_METADATA:
             raise ValueError("resource metadata bound exceeded")
@@ -88,7 +95,7 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=()):
         before=os.fstat(fd)
         if before.st_dev!=device:
             raise ValueError("cross-device resource rejected")
-        add(path,before,"directory",attributes(fd))
+        directory=add(path,before,"directory",attributes(fd))
         names=sorted(os.listdir(fd))
         if path == "." and not set(delegated).issubset(names):
             raise ValueError("delegated directory missing")
@@ -125,7 +132,9 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=()):
                     blob=f"{len(rows):08d}.blob"
                     out=None
                     try:
-                        if payloads is not None:
+                        if sink is not None:
+                            out=sink.writer(child,st)
+                        elif payloads is not None:
                             out=os.fdopen(os.open(payloads/blob,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),"wb")
                         while True:
                             check()
@@ -157,6 +166,8 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=()):
                 raise ValueError("special resource file rejected")
             unchanged(st,os.stat(name,dir_fd=fd,follow_symlinks=False))
         unchanged(before,os.fstat(fd))
+        if sink is not None:
+            sink.finish_directory(directory)
     try:
         walk(root,".",0)
         unchanged(os.fstat(root),source.lstat())
