@@ -69,6 +69,117 @@ class Rules:
         require(all(states.get(key) == "pending" for key in resume))
 
 
+class SystemSnapshot:
+    """Exact, independently remeasured system resources under a held site guard."""
+
+    fields = {"boot-root": "boot_root", "node-identity": "identity",
+              "peripheral-config": "peripherals"}
+
+    def __init__(self, runtime, bindings):
+        require(set(bindings) == set(self.fields))
+        self.runtime = runtime
+        self.rows = {}
+        for key, binding in bindings.items():
+            rows = {r["id"]: r for r in binding["selectors"]}
+            require(rows and len(rows) == len(binding["selectors"]))
+            for label, row in rows.items():
+                require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", label)
+                        and row["kind"] in ("file", "directory"))
+            self.rows[key] = rows
+
+    def measure(self, path, kind, deadline):
+        import os
+        import stat
+        path = Path(path)
+        require(path.is_absolute() and path.resolve(strict=True) == path)
+        card = self.runtime.card
+        self.runtime.supervisor.remaining(deadline)
+        before = path.lstat()
+        attrs = (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode),
+                 before.st_mtime_ns, card._xattrs(path))
+        if kind == "directory":
+            require(stat.S_ISDIR(before.st_mode))
+            data = card.manifest(path, firmware=False, deadline=deadline)
+        else:
+            require(kind == "file" and stat.S_ISREG(before.st_mode)
+                    and before.st_nlink == 1 and before.st_size <= 64 * 1024 * 1024)
+            data = card._file_hash(path, before, deadline)
+        require(card._stamp(before) == card._stamp(path.lstat()))
+        return self.runtime.digest([kind, attrs, data]), self.runtime.digest(attrs)
+
+    def projection(self, deadline, *, restored=None, outputs=None):
+        require(restored is None or outputs is None)
+        supplied = restored if restored is not None else outputs
+        if supplied is not None:
+            require(set(supplied) == set(self.rows))
+        facts, ownership = {}, {}
+        for key, rows in self.rows.items():
+            hashes = facts[self.fields[key]] = {}
+            ownership[key] = {}
+            if outputs is not None:
+                parts = outputs[key]
+                require(set(parts) == set(rows) or set(parts) == {"."})
+            for label, row in rows.items():
+                path = Path(row["path"])
+                if restored is not None:
+                    path = Path(restored[key]) / label
+                elif outputs is not None:
+                    path = Path(parts["."]) / label if "." in parts else Path(parts[label])
+                hashes[label], ownership[key][label] = self.measure(path, row["kind"], deadline)
+        facts["ownership"] = self.runtime.digest(ownership)
+        return facts
+
+    def copy_file(self, source, target, deadline):
+        import os
+        import stat
+        card = self.runtime.card
+        before = source.lstat()
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and before.st_size <= 64 * 1024 * 1024)
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+            require(card._stamp(os.fstat(src.fileno())) == card._stamp(before))
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as dst:
+                left = before.st_size
+                while left:
+                    self.runtime.supervisor.remaining(deadline)
+                    block = src.read(min(left, 1024 * 1024))
+                    require(block)
+                    dst.write(block)
+                    left -= len(block)
+                dst.flush()
+                os.fchown(fd, before.st_uid, before.st_gid)
+                os.fchmod(fd, stat.S_IMODE(before.st_mode))
+                for name, _ in card._xattrs(source):
+                    os.setxattr(fd, name, os.getxattr(src.fileno(), name))
+                os.utime(fd, ns=(before.st_atime_ns, before.st_mtime_ns))
+                os.fsync(fd)
+            require(card._stamp(os.fstat(src.fileno())) == card._stamp(before))
+
+    def roundtrip(self, key, captured, restored, deadline, guard):
+        guard()
+        for base in (captured, restored):
+            base.mkdir(mode=0o700)
+            self.runtime.supervisor.private_directory(base)
+        for label, row in self.rows[key].items():
+            guard()
+            src, saved, recovered = Path(row["path"]), captured / label, restored / label
+            original = self.measure(src, row["kind"], deadline)
+            if row["kind"] == "directory":
+                self.runtime.supervisor.native_roundtrip("stable-tree", src, saved, recovered, deadline)
+            else:
+                self.copy_file(src, saved, deadline)
+                guard()
+                require(self.measure(saved, "file", deadline) == original)
+                self.copy_file(saved, recovered, deadline)
+            guard()
+            require(original == self.measure(recovered, row["kind"], deadline)
+                    == self.measure(src, row["kind"], deadline))
+        for base in (captured, restored):
+            self.runtime.supervisor.tree.sync_dir(base)
+        guard()
+
+
 class Group:
     def __init__(self, runtime, bundle, name, profile, site, sealed):
         self.runtime, self.bundle, self.name = runtime, bundle, name
@@ -81,6 +192,7 @@ class Group:
         fields = {"hold_admission", "capture_scope"} | ({"reconcile"} if self.system else set())
         require(type(site) is dict and set(site) == fields and all(callable(x) for x in site.values()))
         self.site = site
+        self.snapshot = None
         self.bindings = {r["id"]: r for r in bundle["selection"]["bindings"] if r["id"] in self.members}
         self.explicit = {key for key, row in self.bindings.items()
                          if row["method"] != "sqlite-discovery" and not runtime.selected._native(row)}
@@ -112,7 +224,10 @@ class Group:
         self.deadline = deadline
         completed = False
         with self.site["hold_admission"](pins, deadline) as owner:
-            require(callable(getattr(owner, "assembled_measurement", None)))
+            if self.name == "system-rebuild" and getattr(owner, "system_snapshot_v1", None) is True:
+                self.snapshot = SystemSnapshot(self.runtime, self.bindings)
+            else:
+                require(callable(getattr(owner, "assembled_measurement", None)))
             self.admission = owner
             try:
                 self.check()
@@ -138,7 +253,10 @@ class Group:
         with self.site["capture_scope"](pins, directory, held, self.deadline) as owner:
             # Missing callbacks must defer before the dispatcher pauses a unit.
             methods = {"source_measurement", "restore_measurement"}
-            if self.explicit:
+            if self.snapshot is not None:
+                require(getattr(owner, "system_snapshot_v1", None) is True)
+                methods.clear()
+            elif self.explicit:
                 methods.add("capture_restore")
             if self.system:
                 methods.add("restoration_recheck")
@@ -185,6 +303,12 @@ class Group:
             self.runtime.supervisor.recheck(proof)
             # Native SQLite, worktrees, stable directories and Codex sets
             # never come through this owner-specific capture boundary.
+            if self.snapshot is not None:
+                def guard():
+                    self.witness.recheck()
+                    self.runtime.supervisor.recheck(proof)
+                self.snapshot.roundtrip(key, Path(captured), Path(restored), deadline, guard)
+                return
             receipt = self.active.capture_restore(binding, captured, restored, deadline, proof)
             expected = {"group": self.name, "resource": key, "attempt_sha256": self.attempt,
                         "binding_sha256": self.runtime.digest(self.bindings[key]),
@@ -221,9 +345,12 @@ class Group:
         require(set(prior) == set(self.requires))
         for group in self.requires:
             require(dict(prior[group]) == self.sealed[group]["paths"])
-        source = self.projection(self.active.source_measurement(self.deadline))
+        source = self.projection(self.snapshot.projection(self.deadline) if self.snapshot is not None else
+                                 self.active.source_measurement(self.deadline))
         self.witness.recheck()
-        recovered = self.projection(self.active.restore_measurement(restored, prior, self.deadline))
+        recovered = self.projection(self.snapshot.projection(self.deadline, restored=restored)
+                                    if self.snapshot is not None else
+                                    self.active.restore_measurement(restored, prior, self.deadline))
         require(self.runtime.digest(source) == self.runtime.digest(recovered))
         self.witness.recheck()
         self.pending = {"facts": recovered, "paths": dict(restored)}
@@ -253,7 +380,9 @@ class Group:
             parts[part] = path
         require(set(outputs) == set(self.members))
         self.runtime.supervisor.remaining(deadline)
-        observed = self.projection(self.admission.assembled_measurement(outputs, result, deadline))
+        observed = self.projection(self.snapshot.projection(deadline, outputs=outputs)
+                                   if self.snapshot is not None else
+                                   self.admission.assembled_measurement(outputs, result, deadline))
         require(self.runtime.digest(observed) == self.runtime.digest(self.sealed[self.name]["facts"]))
         self.check()
         self.runtime.supervisor.remaining(deadline)
