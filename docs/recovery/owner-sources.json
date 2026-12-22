@@ -1,0 +1,50 @@
+{
+  "arthexis-recovery": {
+    "blob": "82a5ce81f1f35cbac6169c46b590e88e3ffbde1f",
+    "commit": "d0864493e069191714cb11f6743eaaa7d792bcf6",
+    "repo": "arthexis",
+    "sha256": "4245c2d6405d114ee99e73e8cf358db7c4d2fff5dfd6f0e3917236ade49cde86"
+  },
+  "artifact-recovery": {
+    "blob": "a89b47821e289e42c9f297c0f0e75913fd5e1ecf",
+    "commit": "b665d0c09ac07c91c7213e62ca717dd185cfa6ca",
+    "repo": "gway-remote",
+    "sha256": "29f7b43ae8ad487122f377207134eaf5a60ba62885552b1d9395a0d430508914"
+  },
+  "charging-recovery": {
+    "blob": "2b21d1af33fe000e342a0c208f501c458e491b35",
+    "commit": "068e35660b7989a40c01dd7a07ce007c98d475a4",
+    "repo": "ocpp-csms",
+    "sha256": "28d0a58dac9cca9b85f98af23653a5b7be4753f0f6cfef2520ed44ed57acf46f"
+  },
+  "developer-continuation": {
+    "blob": "6c5209375640adc69f0a3a3f47e1aae3b615325c",
+    "commit": "b0ea4bd5031870954413730d7c2a60fceb52faba",
+    "repo": "gway-agent-ops",
+    "sha256": "39fc1a05862c6b1dde7e894868bf61fa0a9ae5bcb462faeb555d3ad2f0b6cc89"
+  },
+  "kindle-replay": {
+    "blob": "125d05aaaee86b8e441fe52d83badab8c60014cc",
+    "commit": "a4a8dfaf88c619afee88011ba87843ccc0e65698",
+    "repo": "kindle-postbox",
+    "sha256": "789b949e90f7f36b3cba122e7d0b9aef537096f27a16833f979a45478eb878bd"
+  },
+  "mail-replay": {
+    "blob": "6cf430212b8987667c230447dfa7c92232ce9aa5",
+    "commit": "9f5516641baebb428d19016bf77eb8ba14f50059",
+    "repo": "gway-remote",
+    "sha256": "f948319514d1a0cff778924c86fef3167b20b0ba6b600d708b93fc07eddf509f"
+  },
+  "remote-continuation": {
+    "blob": "89cf5058466a65c9cd792be465122980ce9fa0ef",
+    "commit": "b665d0c09ac07c91c7213e62ca717dd185cfa6ca",
+    "repo": "gway-remote",
+    "sha256": "0543e1daec301be2e1b7244655cb1051b9cc489118d3e19018f95c24edfe2de3"
+  },
+  "reports-replay": {
+    "blob": "505f6777bef50f7e46e9a8873f1bfb3608019a97",
+    "commit": "69e5ebfd73a25d809a3afd62b93f224e91804a43",
+    "repo": "ocpp-reports",
+    "sha256": "9f65f81030792189a10c537d2ab2b0ffd68db54908ed17ac56df105122292e11"
+  }
+}

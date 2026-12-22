@@ -262,6 +262,9 @@ def _compile_builder(raw,path):
     builder=getattr(module,"build_authorities",None)
     if not callable(builder):
         raise Deferred("installed owner provider unavailable")
+    if path.stem.startswith("group-") and path.stem != "group-adapters":
+        # Only the authenticated component's own namespace supplies hooks.
+        builder.owner_module = module
     return builder
 
 
