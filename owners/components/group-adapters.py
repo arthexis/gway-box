@@ -117,7 +117,7 @@ class SystemSnapshot:
                         and row["kind"] in ("file", "directory"))
             self.rows[key] = rows
 
-    def measure(self, path, kind, deadline):
+    def measure(self, path, kind, deadline, *, firmware=False):
         import os
         import stat
         path = Path(path)
@@ -125,11 +125,11 @@ class SystemSnapshot:
         card = self.runtime.card
         self.runtime.supervisor.remaining(deadline)
         before = path.lstat()
-        attrs = (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode),
+        attrs = None if firmware else (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode),
                  before.st_mtime_ns, card._xattrs(path))
         if kind == "directory":
             require(stat.S_ISDIR(before.st_mode))
-            data = card.manifest(path, firmware=False, deadline=deadline)
+            data = card.manifest(path, firmware=firmware, deadline=deadline)
         else:
             require(kind == "file" and stat.S_ISREG(before.st_mode)
                     and before.st_nlink == 1 and before.st_size <= 64 * 1024 * 1024)
@@ -137,7 +137,19 @@ class SystemSnapshot:
         require(card._stamp(before) == card._stamp(path.lstat()))
         return self.runtime.digest([kind, attrs, data]), self.runtime.digest(attrs)
 
-    def projection(self, deadline, *, restored=None, outputs=None):
+    def firmware_labels(self, mappings):
+        labels = set()
+        for row in mappings:
+            if row["group"] != "system-rebuild" or row["volume"] != "firmware":
+                continue
+            require(row["resource"] == "boot-root")
+            source = row["source"]
+            selected = set(self.rows["boot-root"]) if source == "." else {source}
+            require(selected <= self.rows["boot-root"].keys() and labels.isdisjoint(selected))
+            labels.update(selected)
+        return frozenset(labels)
+
+    def projection(self, deadline, *, restored=None, outputs=None, firmware=frozenset()):
         require(restored is None or outputs is None)
         supplied = restored if restored is not None else outputs
         if supplied is not None:
@@ -155,7 +167,9 @@ class SystemSnapshot:
                     path = Path(restored[key]) / label
                 elif outputs is not None:
                     path = Path(parts["."]) / label if "." in parts else Path(parts[label])
-                hashes[label], ownership[key][label] = self.measure(path, row["kind"], deadline)
+                is_fat = key == "boot-root" and label in firmware
+                hashes[label], ownership[key][label] = self.measure(
+                    path, row["kind"], deadline, firmware=is_fat)
         facts["ownership"] = self.runtime.digest(ownership)
         return facts
 
@@ -285,7 +299,7 @@ class Group:
             methods = {"source_measurement", "restore_measurement"}
             if self.snapshot is not None:
                 require(getattr(owner, "system_snapshot_v1", None) is True)
-                methods.clear()
+                methods = {"verify_snapshot"} if self.explicit else set()
             elif self.explicit:
                 methods.add("capture_restore")
             if self.system:
@@ -338,8 +352,12 @@ class Group:
                     self.witness.recheck()
                     self.runtime.supervisor.recheck(proof)
                 self.snapshot.roundtrip(key, Path(captured), Path(restored), deadline, guard)
-                return
-            receipt = self.active.capture_restore(binding, captured, restored, deadline, proof)
+                # The site independently attests the finished round trip. Never
+                # issue our own owner receipt or repeat the capture.
+                guard()
+                receipt = self.active.verify_snapshot(binding, captured, restored, deadline, proof)
+            else:
+                receipt = self.active.capture_restore(binding, captured, restored, deadline, proof)
             expected = {"group": self.name, "resource": key, "attempt_sha256": self.attempt,
                         "binding_sha256": self.runtime.digest(self.bindings[key]),
                         "owner_evidence_sha256": self.rules.evidence[key]}
@@ -385,7 +403,21 @@ class Group:
         self.witness.recheck()
         self.sqlite = sqlite_payloads(self.runtime, self.bindings, self.deadline, restored=restored)
         self.witness.recheck()
-        self.pending = {"facts": recovered, "paths": dict(restored)}
+        # Keep strict POSIX evidence for source and isolated restore. Only the
+        # separately sealed assembly comparison uses FAT semantics.
+        self.firmware = (self.snapshot.firmware_labels(self.bundle["plan"]["mappings"])
+                         if self.snapshot is not None else frozenset())
+        assembly_facts = recovered
+        if self.firmware:
+            expected_fat = self.projection(self.snapshot.projection(
+                self.deadline, firmware=self.firmware))
+            self.witness.recheck()
+            assembly_facts = self.projection(self.snapshot.projection(
+                self.deadline, restored=restored, firmware=self.firmware))
+            require(self.runtime.digest(assembly_facts) == self.runtime.digest(expected_fat))
+            self.witness.recheck()
+        self.pending = {"facts": recovered, "paths": dict(restored),
+                        "assembly_sha256": self.runtime.digest(assembly_facts)}
         return True
 
     def verify_assembled(self, directory, result, deadline):
@@ -412,10 +444,10 @@ class Group:
             parts[part] = path
         require(set(outputs) == set(self.members))
         self.runtime.supervisor.remaining(deadline)
-        observed = self.projection(self.snapshot.projection(deadline, outputs=outputs)
+        observed = self.projection(self.snapshot.projection(deadline, outputs=outputs, firmware=self.firmware)
                                    if self.snapshot is not None else
                                    self.admission.assembled_measurement(outputs, result, deadline))
-        require(self.runtime.digest(observed) == self.runtime.digest(self.sealed[self.name]["facts"]))
+        require(self.runtime.digest(observed) == self.sealed[self.name]["assembly_sha256"])
         self.check()
         self.runtime.supervisor.remaining(deadline)
         require(self.sqlite == sqlite_payloads(self.runtime, self.bindings, deadline, outputs=outputs))

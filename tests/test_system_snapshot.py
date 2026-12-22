@@ -110,3 +110,64 @@ class SystemSnapshotTests(unittest.TestCase):
         target.symlink_to(db)
         with self.assertRaises(ValueError):
             observed()
+
+    def test_fat_projection_only_for_mapped_firmware(self):
+        import shutil
+        snap = self.snapshot
+        mapping = dict(group="system-rebuild", resource="boot-root", volume="firmware")
+        labels = snap.firmware_labels([dict(mapping, source="part")])
+        self.assertEqual(labels, {"part"})
+        self.assertEqual(labels, snap.firmware_labels([dict(mapping, source=".")]))
+        with self.assertRaises(ValueError):
+            snap.firmware_labels([dict(mapping, resource="node-identity", source=".")])
+        outputs = {k: {"part": self.root/k} for k in self.bindings}
+        target = self.root/"firmware"
+        shutil.copytree(self.root/"boot-root", target)
+        outputs["boot-root"]["part"] = target
+        file = target/"config.txt"
+        file.chmod(0o600 if file.stat().st_mode & 0o077 else 0o644)
+        expected = snap.projection(self.deadline, firmware=labels)
+        def assembled():
+            return snap.projection(self.deadline, outputs=outputs, firmware=labels)
+        self.assertEqual(expected, assembled())
+        self.assertNotEqual(snap.projection(self.deadline),
+                            snap.projection(self.deadline, outputs=outputs))
+        (self.root/"node-identity").chmod(0o644)
+        self.assertNotEqual(expected, assembled())
+        (self.root/"node-identity").chmod(0o600)
+        file.write_bytes(b"wrong payload")
+        self.assertNotEqual(expected, assembled())
+
+    def test_system_capture_requires_bound_owner_receipt(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        key = "peripheral-config"
+        binding = self.bindings[key]
+        expected = dict(group="system-rebuild", resource=key, attempt_sha256="a"*64,
+                        binding_sha256=runtime.digest(binding), owner_evidence_sha256="b"*64,
+                        checks=dict(capture_verified=True, isolated_restore_verified=True))
+        guard = Mock()
+        guard.recheck.return_value = True
+        owner = Mock()
+        group = SimpleNamespace(name="system-rebuild", runtime=runtime, bindings=self.bindings,
+                                attempt="a"*64, rules=SimpleNamespace(evidence={key:"b"*64}),
+                                snapshot=self.snapshot, active=owner, deadline=self.deadline,
+                                witness=guard)
+        execute = adapters.Group.capture(group, key)
+        def run(receipt, index):
+            owner.verify_snapshot.return_value = receipt
+            group.directory = self.root/str(index)
+            base = group.directory/key
+            base.mkdir(parents=True)
+            execute(binding, base/"captured", base/"restored", 20, guard)
+        for i, invalid in enumerate([None, {}, dict(expected, attempt_sha256="c"*64),
+                                     dict(expected, owner_evidence_sha256="c"*64),
+                                     dict(expected, binding_sha256="c"*64),
+                                     dict(expected, checks={"capture_verified":True}),
+                                     dict(expected, checks=dict(capture_verified=True,
+                                                                 isolated_restore_verified=False))]):
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                run(invalid, i)
+        run(expected, "valid")
+        owner.capture_restore.assert_not_called()
+        self.assertEqual(owner.verify_snapshot.call_count, 8)
