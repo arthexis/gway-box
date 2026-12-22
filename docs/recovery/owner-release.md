@@ -24,3 +24,31 @@ methods and dependencies. It cannot establish semantic equivalence or
 authorize execution. Never import these staged packages in discovery.
 Keep existing installed profiles and private reservation checks until the
 owner capture and replay implementation passes operational acceptance.
+
+## P2.4 installed adapter
+
+The eight external components in owners/components match the source revisions
+and hashes in owner-sources.json. System recovery remains native to Box.
+Update the lock and components together after review. Dispatch still checks
+the approved closure before compilation. No discovered package is imported.
+
+Each application capture lease must implement the context manager
+`restore_inputs(restored, deadline)`. Keep the reservation and all input
+streams open until exit. Use independently reviewed producer evidence and
+the isolated restore only. Do not open production databases or resume tasks.
+Provide exactly these fields per group:
+
+- developer-continuation uses selected session digests and streams as
+  `selected` and `streams`.
+- remote-continuation uses records under `remote-jobs` and `executor-jobs`.
+- charging-recovery uses `exports` of (source ID, recovered head, pages).
+- reports-replay uses an empty mapping. Box checks the single restored
+  warehouse against the sealed CSMS witnesses. Schema differences defer.
+- artifact-recovery and arthexis-recovery use `payloads` of (ID, stream).
+- mail-replay uses `reviewed_holds` against the single restored receipt DB.
+- kindle-replay uses `entries`, `producer_receipt` and `producer_inbox`.
+
+These checks supplement the existing normalized projections, independent
+admission proofs and assembly checks. A missing site, lease, input or
+approval blocks live use. Disposable tests do not establish operational
+acceptance. Keep private site code and dispatch separate from this release.

@@ -1,6 +1,7 @@
 """Nine groups on disposable data. No installed owner or block device access."""
 from contextlib import ExitStack, closing, contextmanager
 import copy
+from io import BytesIO
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -29,6 +30,17 @@ def doc(name):
     return json.loads((ROOT / "docs/recovery" / ("gway-001." + name + ".json")).read_text())
 
 
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+SOURCE = sha(b"fixture")
+PAYLOAD = sha(b"content")
+EMPTY = sha(b"[]")
+EVENTS = sha(b"ocpp-events-v1\n" + SOURCE.encode() + b'\n{"id":6}\n{"id":7}\n')
+COMBINED = sha(json.dumps({SOURCE: EVENTS}, separators=(",", ":")).encode())
+
+
 def projections():
     restart = {"states": {A: "pending", B: "uncertain"}, "resume": [A]}
     delivery = {"expected": {A: B, B: C}, "pending": {A: B}, "delivered": {B: C}}
@@ -36,17 +48,17 @@ def projections():
         "system-rebuild": dict(boot_root={"item": A}, identity={"item": A},
                                peripherals={"item": B}, ownership=C),
         "developer-continuation": {"worktrees": {"item": A}, "codex-primary": {"item": B},
-                                   "codex-agent": {"item": C}, "sessions": A, "tasks": restart},
+                                   "codex-agent": {"item": C}, "sessions": EMPTY, "tasks": restart},
         "remote-continuation": {"remote-jobs": restart, "executor-jobs": restart,
                                 "deployment_receipts": {A: B}, "registration": A},
-        "charging-recovery": dict(csms_schema=A, source_heads={A: 7}, databases={A: B},
+        "charging-recovery": dict(csms_schema=A, source_heads={SOURCE: 7}, databases={A: B},
                                   globals=A, roles=B, extensions=C),
-        "reports-replay": dict(warehouse=B, auth=C, cursors={A: 6}, replayed={A: 7}, events=A),
-        "artifact-recovery": dict(index=A, required={A: C}, retained={A: C}, omission_review=B),
-        "mail-replay": dict(index=C, deliveries=delivery),
-        "arthexis-recovery": dict(local=A, app=B, local_refs={A: C}, app_refs={B: C},
-                                  payloads={A: C, B: C}),
-        "kindle-replay": dict(inbox=A, producer_inbox=A, producer_receipt=B, unfinished=[],
+        "reports-replay": dict(warehouse=B, auth=C, cursors={SOURCE: 6}, replayed={SOURCE: 7}, events=COMBINED),
+        "artifact-recovery": dict(index=A, required={A: PAYLOAD}, retained={A: PAYLOAD}, omission_review=B),
+        "mail-replay": dict(index=EMPTY, deliveries=dict(expected={}, pending={}, delivered={})),
+        "arthexis-recovery": dict(local=A, app=B, local_refs={A: PAYLOAD}, app_refs={B: PAYLOAD},
+                                  payloads={A: PAYLOAD, B: PAYLOAD}),
+        "kindle-replay": dict(inbox=EMPTY, producer_inbox=EMPTY, producer_receipt=B, unfinished=[],
                               triggers=B, registry=C, tome=A, deliveries=delivery),
     }
 
@@ -77,6 +89,16 @@ class GroupTests(unittest.TestCase):
             if method in ("sqlite", "sqlite-discovery"):
                 kind = "sqlite"
                 with closing(sqlite3.connect(path)) as db, db:
+                    if key == "mail-index":
+                        db.execute("CREATE TABLE mail_receipt(principal,request_id,state,created,"
+                                   "PRIMARY KEY(principal,request_id))")
+                    if key == "reports-warehouse":
+                        db.execute("CREATE TABLE sources(source_id,cursor)")
+                        db.execute("CREATE TABLE events(source_id,event_id,payload)")
+                        db.execute("INSERT INTO sources VALUES ('fixture',7)")
+                        for i in (6, 7):
+                            db.execute("INSERT INTO events VALUES ('fixture',?,?)",
+                                       (i, json.dumps({"id":i}, separators=(",", ":"))))
                     db.execute("CREATE TABLE records(name TEXT)")
                     db.execute("INSERT INTO records VALUES (?)", (key,))
             elif method in ("git-worktree", "stable-tree"):
@@ -185,6 +207,22 @@ class GroupTests(unittest.TestCase):
                         checks[outer.capture_fault] = False
                     return dict(group=group, resource=key, attempt_sha256=pins["attempt_sha256"],
                                 binding_sha256=digest(binding), owner_evidence_sha256=B, checks=checks)
+
+                @contextmanager
+                def restore_inputs(self, restored, deadline):
+                    page = dict(schema="ocpp-csms/export/v1", data=dict(source_id="fixture",
+                        cursor=dict(after=0, more=False, next=7), events=[dict(id=6), dict(id=7)]))
+                    records = [(A, "pending"), (B, "uncertain")]
+                    yield {
+                        "charging-recovery": dict(exports=[("fixture", 7, [page])]),
+                        "reports-replay": {},
+                        "remote-continuation": {"remote-jobs": records, "executor-jobs": records},
+                        "developer-continuation": dict(selected={}, streams=[]),
+                        "mail-replay": dict(reviewed_holds={}),
+                        "kindle-replay": dict(producer_receipt=B, producer_inbox=EMPTY, entries=[]),
+                        "arthexis-recovery": dict(payloads=[(k, BytesIO(b"content")) for k in (A, B)]),
+                        "artifact-recovery": dict(payloads=[(A, BytesIO(b"content"))]),
+                    }[group]
 
                 def source_measurement(self, deadline):
                     return outer.source_rows[group]
@@ -393,6 +431,27 @@ class GroupTests(unittest.TestCase):
                 raise RuntimeError("interrupted")
         with self.assertRaises(ValueError):
             proof.restoration_recheck(pins)
+
+    def test_missing_interior_event_rejected_despite_matching_projections(self):
+        with closing(sqlite3.connect(self.source/"reports-warehouse")) as db, db:
+            db.execute("DELETE FROM events WHERE event_id=6")
+        self.build()
+        with self.assertRaisesRegex(ValueError, "incomplete or divergent replay"), self.hold():
+            self.stage()
+        self.assertFalse((self.base/"stage/reports-replay/receipt.json").exists())
+
+    def test_unreviewed_receipt_cannot_pass_with_matching_projections(self):
+        with closing(sqlite3.connect(self.source/"mail-index")) as db, db:
+            db.execute("INSERT INTO mail_receipt VALUES ('user',?,'uncertain',1)", (A[:32],))
+        self.build()
+        with self.assertRaisesRegex(ValueError, "independent reconciliation"), self.hold():
+            self.stage()
+
+    def test_pinned_sources(self):
+        pins = json.loads((ROOT/"docs/recovery/owner-sources.json").read_bytes())
+        self.assertEqual(set(pins), set(self.groups) - {"system-rebuild"})
+        for group, pin in pins.items():
+            self.assertEqual(sha(self.raw["group-"+group]), pin["sha256"])
 
     def test_restore_divergence_leaves_no_seal(self):
         self.restore_rows["reports-replay"]["events"] = C

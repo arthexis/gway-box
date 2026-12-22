@@ -238,11 +238,24 @@ class SystemSnapshot:
         guard()
 
 
+HOOKS = {
+    "system-rebuild": (),
+    "remote-continuation": ("restart_plan", "verify_roundtrip"),
+    "developer-continuation": ("session_digest", "verify_roundtrip"),
+    "charging-recovery": ("export_witness", "verify_roundtrip"),
+    "reports-replay": ("verify_warehouse",),
+    "mail-replay": ("receipt_evidence", "verify_roundtrip"),
+    "artifact-recovery": ("measure_payloads",),
+    "arthexis-recovery": ("measure_references", "verify_roundtrip"),
+    "kindle-replay": ("inbox_digest", "verify_roundtrip"),
+}
+
+
 class Group:
     def __init__(self, runtime, bundle, name, profile, site, sealed):
         self.runtime, self.bundle, self.name = runtime, bundle, name
         self.review = bundle["review"]
-        self.members, self.requires, self.validate = profile
+        self.members, self.requires, self.validate, self.owner = profile
         self.sealed = sealed
         self.admission = self.active = self.pending = None
         self.started = self.scoped = self.assembled = False
@@ -316,6 +329,8 @@ class Group:
                 methods = {"verify_snapshot"} if self.explicit else set()
             elif self.explicit:
                 methods.add("capture_restore")
+            if self.name != "system-rebuild":
+                methods.add("restore_inputs")
             if self.system:
                 methods.add("restoration_recheck")
             require(all(callable(getattr(owner, method, None)) for method in methods))
@@ -400,6 +415,63 @@ class Group:
         self.validate(self.rules, value, deps)
         return value
 
+    def verify_owner(self, restored, source, recovered):
+        """Consume isolated evidence inside the held site lease. Never enqueue."""
+        name, api = self.name, self.owner
+        if name == "system-rebuild":
+            return None
+
+        def database(key):
+            labels = self.rules.labels[key]
+            require(len(labels) == 1 and self.runtime.selected._native(self.bindings[key]))
+            return restored[key] / next(iter(labels))
+
+        witnesses = None
+        completed = False
+        with self.active.restore_inputs(dict(restored), self.deadline) as data:
+            if name == "charging-recovery":
+                self.rules.fields(data, ("exports",))
+                witnesses = []
+                for identity, head, pages in data["exports"]:
+                    require(len(witnesses) < len(source["source_heads"]))
+                    witnesses.append(api.export_witness(pages, source_id=identity, recovered_head=head))
+                api.verify_roundtrip(self.rules, source, recovered, witnesses)
+            elif name == "reports-replay":
+                self.rules.fields(data, ())
+                measured = api.verify_warehouse(database("reports-warehouse"),
+                    self.sealed["charging-recovery"]["witnesses"], source["cursors"])
+                require(all(recovered[key] == value for key, value in measured.items()))
+            elif name == "artifact-recovery":
+                self.rules.fields(data, ("payloads",))
+                require(api.measure_payloads(source["required"], data["payloads"]) == recovered["retained"])
+            elif name == "kindle-replay":
+                self.rules.fields(data, ("entries", "producer_receipt", "producer_inbox"))
+                require(api.inbox_digest(data["entries"]) == recovered["inbox"])
+                api.verify_roundtrip(self.rules, source, recovered,
+                    producer_receipt=data["producer_receipt"], producer_inbox=data["producer_inbox"])
+            else:
+                if name == "mail-replay":
+                    self.rules.fields(data, ("reviewed_holds",))
+                    require(api.receipt_evidence(database("mail-index"),
+                        reviewed_holds=data["reviewed_holds"]) == recovered)
+                elif name == "developer-continuation":
+                    self.rules.fields(data, ("selected", "streams"))
+                    require(api.session_digest(data["selected"], data["streams"]) == recovered["sessions"])
+                elif name == "remote-continuation":
+                    self.rules.fields(data, ("remote-jobs", "executor-jobs"))
+                    for key in data:
+                        require(api.restart_plan(data[key], source[key]["resume"]) == recovered[key])
+                elif name == "arthexis-recovery":
+                    self.rules.fields(data, ("payloads",))
+                    require(api.measure_references(source["local_refs"], source["app_refs"],
+                                                   data["payloads"]) == recovered["payloads"])
+                else:
+                    raise ValueError("unsupported owner")
+                api.verify_roundtrip(self.rules, source, recovered)
+            completed = True
+        require(completed)
+        return witnesses
+
     def verify(self, restored, prior):
         require(self.active is not None and self.pending is None)
         self.witness.recheck()
@@ -417,6 +489,8 @@ class Group:
         self.witness.recheck()
         self.sqlite = sqlite_payloads(self.runtime, self.bindings, self.deadline, restored=restored)
         self.witness.recheck()
+        witnesses = self.verify_owner(restored, source, recovered)
+        self.witness.recheck()
         # Keep strict POSIX evidence for source and isolated restore. Only the
         # separately sealed assembly comparison uses FAT semantics.
         self.firmware = (self.snapshot.firmware_labels(self.bundle["plan"]["mappings"])
@@ -430,7 +504,7 @@ class Group:
                 self.deadline, restored=restored, firmware=self.firmware))
             require(self.runtime.digest(assembly_facts) == self.runtime.digest(expected_fat))
             self.witness.recheck()
-        self.pending = {"facts": recovered, "paths": dict(restored),
+        self.pending = {"facts": recovered, "witnesses": witnesses, "paths": dict(restored),
                         "assembly_sha256": self.runtime.digest(assembly_facts)}
         return True
 
@@ -507,7 +581,10 @@ def build_authorities(bundle, *, runtime, profiles, site):
         key, members, requires, validate = build()
         require(key == name and tuple(members) == groups[name] and requires == graph[name])
         require(all(resources[k] == spec for k, spec in members.items()))
-        checked[name] = members, requires, validate
+        owner = build.owner_module
+        for hook in HOOKS[name]:
+            require(callable(getattr(owner, hook, None)))
+        checked[name] = members, requires, validate, owner
     sealed = {}
     return {name: Group(runtime, bundle, name, profile,
                         site(copy.deepcopy(bundle), group=name), sealed).callbacks()
