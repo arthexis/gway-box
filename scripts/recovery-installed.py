@@ -197,6 +197,7 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             raise Deferred("exact private recovery paths required")
     inventory,dependencies,selection,approval=(bundle[k] for k in ("inventory","dependencies","selection","approval"))
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    selected.git_owner(bindings,review["selected_user"])
     if bundle["schema_version"]==2:
         _component_pins(bundle)
         _custody_review(bundle)

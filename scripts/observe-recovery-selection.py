@@ -215,7 +215,7 @@ def inspect(root_fd, item, device, budget):
                 current = child
             name = parts[-1]
             st = inspected_stat(current, name, device)
-            directory = item["kind"] in {"directory", "git-worktree"} | ENUMERATION_KINDS
+            directory = item["kind"] in {"directory", "git-worktree", "git-container", "git-bare", "git-bundles"} | ENUMERATION_KINDS
             if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
                 raise ObservationError("wrong-type")
             if not access_hint(current, name, directory):

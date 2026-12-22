@@ -160,3 +160,59 @@ class GitLayoutTests(unittest.TestCase):
         row["git_layout"]["inactive"] = ["a"*64]*2
         with self.assertRaises(ValueError):
             validate(data, graph, plan)
+
+    def companion(self, name, kind):
+        path = self.base / name
+        self.work["selectors"].append(dict(path=str(path), id=name, kind=kind))
+        return path
+
+    def test_companion_roundtrip(self):
+        note = self.companion("note", "git-note")
+        note.write_text("relocated")
+        archive = self.companion("archive", "git-bundles")
+        archive.mkdir()
+        self.git(self.main, "bundle", "create", str(archive / "one.bundle"), "--all")
+        bare = self.companion("bare", "git-bare")
+        self.git(self.main, "clone", "-q", "--bare", "--no-local", ".", str(bare))
+        nested = self.companion("nested", "git-container")
+        nested.mkdir()
+        self.git(self.main, "clone", "-q", "--no-local", ".", str(nested / "repo"))
+        self.capture()
+        self.assertEqual((self.restore / "note").read_text(), "relocated")
+        self.git(self.main, "bundle", "verify", str(self.restore / "archive/one.bundle"))
+        for path in ("bare", "nested/repo"):
+            self.assertEqual(self.git(self.restore / path, "show", "HEAD:tracked"), "original")
+
+    def test_companion_external_store_rejected(self):
+        bare = self.companion("bare", "git-bare")
+        self.git(self.main, "clone", "-q", "--shared", "--bare", ".", str(bare))
+        with self.assertRaises(stage["supervisor"].Deferred):
+            self.capture()
+
+    def test_companion_note_symlink_rejected(self):
+        self.companion("note", "git-note").symlink_to(self.main / "tracked")
+        with self.assertRaises(ValueError):
+            self.capture()
+
+    def test_account_mismatch(self):
+        import pwd
+        user = pwd.getpwuid(os.getuid())
+        self.work["git_layout"]["owner"] = [user.pw_uid + 1, user.pw_gid]
+        with self.assertRaises(Deferred):
+            stage["git_owner"](self.bindings, user.pw_name)
+
+    @unittest.skipUnless(os.geteuid() == 0, "isolated root fixture")
+    def test_selected_account_ownership(self):
+        import pwd
+        user = pwd.getpwnam("nobody")
+        pair = (user.pw_uid, user.pw_gid)
+        self.work["git_layout"]["owner"] = list(pair)
+        owner = stage["git_owner"](self.bindings, user.pw_name)
+        note = self.companion("note", "git-note")
+        note.write_text("original")
+        for p in (note, self.main, self.link, *self.main.rglob("*"), *self.link.rglob("*")):
+            os.chown(p, *pair, follow_symlinks=False)
+        stage["git_roundtrip"](self.bindings, self.saved, self.restore, time.monotonic()+30,
+                               lambda: None, owner=owner)
+        for p in self.restore.rglob("*"):
+            self.assertEqual((p.lstat().st_uid, p.lstat().st_gid), pair)

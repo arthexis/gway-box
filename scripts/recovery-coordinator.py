@@ -157,6 +157,7 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
             or not all(type(review[k]) is int and review[k]>0 for k in ("target_reserve_bytes","target_reserve_inodes"))):
         raise Deferred("bounded exact run required")
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    selected.git_owner(bindings,review["selected_user"])
     policy=selected.schedule.policy_module.parse(policy_raw)
     if single != (policy["storage"]["generation_strategy"] == "single-reader"):
         raise Deferred("single-reader policy mismatch")
@@ -316,7 +317,7 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                 request_id=request,estimated_seconds=min(capture,int(supervisor.remaining(deadline))),
                 minimum_free_bytes=budget.required_bytes,admission=admit,
                 scopes={g:lambda d,a,g=g:group_scope(g,d,a) for g in groups},
-                verifiers=verifiers,owner_adapters=owner_adapters)
+                verifiers=verifiers,owner_adapters=owner_adapters,selected_user=review["selected_user"])
         execution=result["execution_receipt_sha256"]
         unmounted()
         assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,

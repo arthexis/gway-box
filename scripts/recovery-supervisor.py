@@ -112,7 +112,10 @@ def recheck(proof):
 
 class GitStream:
     """Stream a reserved tree into a fresh private destination or measure only."""
-    def __init__(self, target=None, *, inspect_git=False):
+    def __init__(self, target=None, *, inspect_git=False, owner=None, companion=None):
+        self.owner = owner or (os.geteuid(), os.getegid())
+        self.companion = companion
+        self.markers = set()
         self.target = target
         self.inspect_git = inspect_git
         self.full = hashlib.sha256()
@@ -134,7 +137,7 @@ class GitStream:
         self.count += 1
         name, kind = row["path"], row["kind"]
         if self.target is not None or self.inspect_git:
-            if (row["uid"] != os.geteuid() or row["gid"] != os.getegid()
+            if ((row["uid"], row["gid"]) != self.owner
                     or row["mode"] > 0o777):
                 raise Deferred("unsupported Git ownership or mode")
             restore_tree.validate_attributes(row["xattrs"], kind)
@@ -153,7 +156,9 @@ class GitStream:
         self.full.update(canonical_json(row))
         if self.target is not None or self.inspect_git:
             self.portable.update(canonical_json(restore_tree.project([row])[0]))
-        if self.inspect_git:
+        if self.companion:
+            self.inspect_companion(name, kind)
+        elif self.inspect_git:
             if name.endswith("/.git") or (name.startswith(".git/") and
                     (kind == "symlink" or name.endswith((".promisor", ".lock")))):
                 raise Deferred("unsupported Git metadata")
@@ -175,14 +180,52 @@ class GitStream:
                 path.symlink_to(row["target"])
             elif "link_to" in row:
                 os.link(self.target / row["link_to"], path, follow_symlinks=False)
-            restore_tree.apply_metadata(path, row)
+            self.metadata_for(path, row)
 
     def finish_directory(self, row):
         if self.target is not None:
-            restore_tree.apply_metadata(self.target / row["path"], row)
+            self.metadata_for(self.target / row["path"], row)
+
+    def metadata_for(self, path, row):
+        # Only newly created inodes under a private stage. Never follow links.
+        if self.owner != (os.geteuid(), os.getegid()) and "link_to" not in row:
+            os.chown(path, *self.owner, follow_symlinks=False)
+        restore_tree.apply_metadata(path, row)
+
+    def inspect_companion(self, name, kind):
+        if name == ".":
+            return
+        parts = name.split("/")
+        if self.companion == "git-bundles":
+            if kind != "file" or not name.endswith(".bundle"):
+                raise Deferred("unexpected bundle entry")
+            self.markers.add("bundle")
+            return
+        if self.companion == "git-container":
+            if len(parts) == 1:
+                if self.markers or kind != "directory" or name == ".git":
+                    raise Deferred("expected a single contained checkout")
+                self.markers.add("checkout")
+                return
+            if parts[1] != ".git":
+                if ".git" in parts:
+                    raise Deferred("nested Git metadata")
+                return
+            if len(parts) == 2 and kind != "directory":
+                raise Deferred("linked companion checkout")
+            parts = parts[2:]
+        elif self.companion != "git-bare":
+            raise Deferred("unknown Git companion")
+        key = "/".join(parts)
+        if (kind == "symlink" or ".git" in parts or key.endswith((".lock", ".promisor"))
+                or key in {"commondir", "worktrees", "modules", "objects/info/alternates",
+                           "objects/info/http-alternates"}):
+            raise Deferred("external or unsafe companion metadata")
+        if (key, kind) in {("HEAD", "file"), ("objects", "directory")}:
+            self.markers.add(key)
 
 
-def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False):
+def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None):
     remaining(deadline)
     if source.resolve(strict=True) != source:
         raise Deferred("noncanonical Git source")
@@ -191,9 +234,13 @@ def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False
         if overlaps(source, target):
             raise Deferred("Git staging overlaps source")
         target.mkdir(mode=0o700)
-    stream = GitStream(target, inspect_git=inspect_git)
+    stream = GitStream(target, inspect_git=inspect_git, owner=owner, companion=companion)
     tree.scan(source, payloads=None, deadline=deadline, max_entries=1_000_000,
               max_bytes=tree.MAX_BYTES, delegated=delegated, sink=stream)
+    if companion:
+        required = {"bundle"} if companion == "git-bundles" else {"HEAD", "objects"}
+        if not required <= stream.markers:
+            raise Deferred("incomplete Git companion")
     if any(count != expected for _, expected, count, _ in stream.links.values()):
         raise Deferred("external Git hardlink")
     if target is not None:
