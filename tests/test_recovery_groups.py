@@ -276,7 +276,7 @@ class GroupTests(unittest.TestCase):
     def test_nine_groups_real_selected_stage_and_assembly_checks(self):
         self.build()
         self.assertEqual(len(self.guards), 9)
-        self.assertEqual(len(self.bindings), 23)
+        self.assertEqual(len(self.bindings), 22)
         with self.hold():
             receipt = self.stage()
             self.assertEqual(receipt["status"], "selected-stage-verified")
@@ -381,6 +381,9 @@ class GroupTests(unittest.TestCase):
         pins = installed._restore_pins(self.bundle, A, "kindle-replay", adapter.attempt)
         with self.assertRaisesRegex(RuntimeError, "interrupted"), self.hold():
             adapter.sealed[group] = {"facts": self.source_rows[group]}
+            with self.assertRaises(ValueError), adapter.scope(directory, adapter.attempt, Outer()):
+                self.fail("Kindle started without the restored worktree")
+            adapter.sealed["developer-continuation"] = {"facts": self.source_rows["developer-continuation"]}
             with adapter.scope(directory, adapter.attempt, Outer()) as proof:
                 self.live = False
                 with self.assertRaises(ValueError):

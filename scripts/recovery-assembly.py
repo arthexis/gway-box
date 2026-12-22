@@ -129,10 +129,30 @@ def _relative(value):
     return path
 
 
+def kindle_overlays(rows):
+    """Return only paired root overlays, ordered after their worktree."""
+    parents = {}
+    children = {}
+    for row in rows:
+        inv.fields(row, ("group", "resource", "source", "volume", "destination"))
+        if row["volume"] != "root":
+            continue
+        path = _relative(row["destination"])
+        key = row["group"], row["resource"]
+        if key == ("developer-continuation", "worktrees") and path.name == "kindle-postbox" and row["source"] != ".":
+            parents[path] = row["source"]
+        if (key == ("kindle-replay", "kindle-state") and path.parent in parents
+                and path.name in ("state", "devices") and row["source"] == path.name):
+            children[path] = parents[path.parent]
+    return {path: label for path, label in children.items()
+            if all(path.parent / name in children for name in ("state", "devices"))}
+
+
 def _mapping(plan, paths):
     rows = plan["mappings"]
     if type(rows) is not list or not 0<len(rows)<=4096:
         raise Deferred("exact assembly mapping required")
+    overlays = kindle_overlays(rows)
     covered={}
     destinations={"root":[],"firmware":[]}
     output=[]
@@ -158,7 +178,7 @@ def _mapping(plan, paths):
             raise Deferred("selected restore output mapped more than once")
         previous.add(part)
         destination=_relative(row["destination"])
-        if destination == PurePosixPath(".") or any(destination==old or destination in old.parents or old in destination.parents
+        if destination == PurePosixPath(".") or any(destination==old or destination in old.parents or (old in destination.parents and not (row["volume"]=="root" and destination in overlays and old==destination.parent))
                                                   for old in destinations[row["volume"]]):
             raise Deferred("overlapping assembly destinations")
         destinations[row["volume"]].append(destination)
@@ -248,6 +268,8 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     paths=verify_execution(stage,pins=pins,execution_sha256=execution_sha256,
                            inventory=inventory,dependencies=dependencies,deadline=deadline)
     mappings=_mapping(plan,paths)
+    overlays = kindle_overlays(plan["mappings"])
+    worktrees = {dest: src for src, vol, dest in mappings if vol == "root"}
     destination=Path(destination)
     parent=supervisor.private_directory(destination.parent)
     base_root,base_firmware=Path(base_root),Path(base_firmware)
@@ -262,6 +284,11 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     # Check every overlay path before writing even the private assembly.
     bases={"root":base_root,"firmware":base_firmware}
     for source,volume,relative in mappings:
+        if volume == "root" and relative in overlays:
+            worktree = worktrees[relative.parent]
+            if not source.is_dir() or not worktree.is_dir() or os.path.lexists(worktree / relative.name):
+                raise Deferred("Kindle overlay requires an empty worktree slot")
+            continue
         dest=bases[volume]/relative
         if dest.parent.resolve(strict=True)!=dest.parent or not dest.parent.is_dir() or os.path.lexists(dest):
             raise Deferred("reviewed base must omit overlay target and retain canonical parent")
@@ -309,7 +336,11 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         supervisor.tree.sync_dir(directory)
     for source,target,firmware,is_dir,evidence in expected:
         for path in (source,target):
-            actual=(card.manifest(path,firmware=firmware,deadline=deadline) if is_dir else _file_evidence(path,firmware,deadline))
+            if path == target and not firmware and (target / "state").relative_to(roots["root"]) in overlays:
+                # Each delegated directory is checked independently below.
+                actual = card.worktree_manifest(target, deadline=deadline)
+            else:
+                actual=(card.manifest(path,firmware=firmware,deadline=deadline) if is_dir else _file_evidence(path,firmware,deadline))
             if actual!=evidence:
                 raise Deferred("assembled output changed")
     # Verify no mutation of the validated stage or base, and exact target-

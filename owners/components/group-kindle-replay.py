@@ -15,4 +15,4 @@ def build_authorities():
     members = {
         "kindle-state": ("kindle-postbox", "owner-contract"),
     }
-    return "kindle-replay", members, ('system-rebuild',), validate
+    return "kindle-replay", members, ('system-rebuild', 'developer-continuation'), validate

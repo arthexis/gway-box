@@ -58,7 +58,7 @@ def source_inputs():
     inv, graph = (installed._parse(read("docs/recovery/gway-001." + kind + ".json"))
                   for kind in ("resources", "dependencies"))
     order = runtime.supervisor.contract.order_groups(inv, graph)
-    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 23)
+    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 22)
     names = ["root", "media", "group-adapters", *("group-" + key for key in order)]
     parts = {name: raw_hash(read("owners/components/" + name + ".py")) for name in names}
     provider = read("owners/recovery-provider.py")
@@ -127,6 +127,13 @@ def check_mappings(rows, inventory, bindings):
     """Validate layout lexically before staging. Actual payload coverage is rechecked later."""
     members = {key: g["id"] for g in inventory["groups"] for key in g["members"]}
     require(type(rows) is list and 0 < len(rows) <= 4096)
+    overlays = runtime.assembly.kindle_overlays(rows)
+    delegated = {}
+    for item in bindings.get("worktrees", {}).get("selectors", []):
+        names = selected.selection_module.kindle_delegation(bindings, item["path"])
+        for name in names:
+            delegated[Path(item["path"]).relative_to("/") / name] = item["id"]
+    require(overlays == delegated)
     seen, targets = {}, {"root": set(), "firmware": set()}
     for row in rows:
         fields(row, ("group", "resource", "source", "volume", "destination"))
@@ -144,7 +151,9 @@ def check_mappings(rows, inventory, bindings):
             require(not set(path.parts) & {"cmdline.txt", "config.txt", "kernel8.img"})
         else:
             require(str(path) not in ("etc/fstab", "usr/lib/systemd/systemd"))
-        require(not any(runtime.supervisor.overlaps(path, old) for old in targets[vol]))
+        require(not any(runtime.supervisor.overlaps(path, old)
+                        and not (vol == "root" and path in overlays and old == path.parent)
+                        for old in targets[vol]))
         targets[vol].add(path)
     require(seen.keys() == members.keys())
     for key, parts in seen.items():

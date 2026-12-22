@@ -148,7 +148,7 @@ def pair(directory, site_pin, dispatch_pin, now, *, write=False):
     files = {"site.py": site, "recovery-dispatch.json": plan}
     digests = {name: dispatch.raw_hash(data) for name, data in files.items()}
     result = {"status": "private-pair-checked", "files": digests,
-              "group_count": 9, "resource_count": 23,
+              "group_count": 9, "resource_count": 22,
               "owner_authenticated": False, "admitted": False,
               "activation_authorized": False, "installed": False}
     if not write:

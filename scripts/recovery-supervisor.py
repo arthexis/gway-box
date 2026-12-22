@@ -143,7 +143,7 @@ def artifact(path, deadline):
             "identity_sha256": digest(canonical_json(tree.stamp(before)))}
 
 
-def native_roundtrip(method, source, captured, restored, deadline):
+def native_roundtrip(method, source, captured, restored, deadline, *, delegated=()):
     if method == "sqlite":
         receipt = sqlite_capture.snapshot(source, captured, timeout=min(remaining(deadline), 30))
         checked = sqlite_restore.restore(captured, restored, receipt["sha256"],
@@ -154,7 +154,7 @@ def native_roundtrip(method, source, captured, restored, deadline):
             raise Deferred("SQLite restore evidence unavailable")
     else:
         kind = "worktree" if method == "git-worktree" else "tree"
-        receipt = tree.capture(source, captured, kind=kind, timeout=min(remaining(deadline), 120))
+        receipt = tree.capture(source, captured, kind=kind, delegated=delegated, timeout=min(remaining(deadline), 120))
         if receipt.get("resource_stability_verified") is not True:
             raise Deferred("stable capture unavailable")
         captured_root = captured / "capture"

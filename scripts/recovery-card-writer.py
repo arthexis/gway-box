@@ -106,6 +106,18 @@ def _file_hash(path, before, deadline):
 
 
 def manifest(path, *, firmware, deadline, allow_empty_lost_found=False):
+    return _manifest(path, firmware=firmware, deadline=deadline,
+                     allow_empty_lost_found=allow_empty_lost_found, delegated=())
+
+
+def worktree_manifest(path, *, deadline):
+    if Path(path).name != "kindle-postbox":
+        raise Deferred("unexpected delegated worktree")
+    return _manifest(path, firmware=False, deadline=deadline,
+                     allow_empty_lost_found=False, delegated=("state", "devices"))
+
+
+def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated):
     """Hash actual payloads incrementally, including root metadata and links.
 
     FAT has no Unix xattrs/ACLs/ownership. Compare exact paths/types/contents,
@@ -144,6 +156,10 @@ def manifest(path, *, firmware, deadline, allow_empty_lost_found=False):
             row.update(kind="directory")
             emit(row)
             for child in sorted(node.iterdir(), key=lambda p: os.fsencode(p.name)):
+                if relative == "." and child.name in delegated:
+                    if not stat.S_ISDIR(child.lstat().st_mode):
+                        raise Deferred("delegated directory replaced")
+                    continue
                 if allow_empty_lost_found and relative == "." and child.name == "lost+found":
                     lost = child.lstat()
                     if not stat.S_ISDIR(lost.st_mode) or lost.st_dev != start.st_dev or any(child.iterdir()):

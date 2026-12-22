@@ -60,7 +60,7 @@ class PrivateSelectionTests(unittest.TestCase):
         original = copy.deepcopy(self.baseline)
         result, receipt = self.build(self.handoff)
         self.assertEqual(self.baseline, original)
-        self.assertEqual(len(result["bindings"]), 23)
+        self.assertEqual(len(result["bindings"]), 22)
         old = next(row for row in original["bindings"] if row["id"] == "kindle-state")
         new = next(row for row in result["bindings"] if row["id"] == "kindle-state")
         self.assertEqual(new["owner"], old["owner"])
@@ -68,7 +68,7 @@ class PrivateSelectionTests(unittest.TestCase):
         self.assertEqual(new["unresolved"][:-1], old["unresolved"])
         self.assertEqual(new["basis"]["revision"], "a"*40)
         self.assertEqual(receipt["amended_resource_count"], 1)
-        self.assertEqual(receipt["resources_without_paths"], 11)
+        self.assertEqual(receipt["resources_without_paths"], 10)
         for flag in ("inventory_complete", "owner_contracts_verified", "backup_admitted",
                      "restore_verified", "activation_authorized", "owner_handoffs_authenticated"):
             self.assertIs(receipt[flag], False)
