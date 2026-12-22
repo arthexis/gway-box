@@ -64,3 +64,46 @@ durable restart and actual service recovery separately in each owner repo.
 Keep private selectors and identities local. Integrating authenticated
 inventory collection, owner implementations, package distribution and
 installed execution remains gated on parity with the current recovery path.
+
+## Linux inventory discovery (P2.2)
+
+Run the read-only CLI from a trusted checkout against a reviewed release
+directory and a separately selected system root. Use the expected digest
+from the authenticated release or operator review, never an unchecked hash
+taken from the same directory.
+
+```sh
+python3 -B scripts/recovery_discovery.py "$release" \
+  --system-root "$system" --inventory-sha256 "$approved_digest"
+```
+
+The release contains `inventory.json` and a dedicated `providers/` directory.
+Each installed group has one subdirectory named by its ID with exactly
+`manifest.json` and `package`. The latter is opaque and never executed.
+The total file budget for provider pairs is 64 MiB. The inventory is at
+most 1 MiB and contains exactly these keys:
+
+- `profile` and `catalog` as defined above.
+- `previous`, the independently reconciled group IDs of the last known
+  good generation. Use an empty list only for a reviewed first generation.
+- `probes`, one record per required and optional group. For example,
+  `{"installation":["usr/bin/example","etc/example.service"],"state":["var/lib/example"]}`.
+  Paths are relative to the selected system root. Every parent must be
+  accessible, including for absent markers. Use established parent
+  directories. A missing mount can hide files, so independently confirm
+  the intended filesystem and mount coverage before reviewing evidence.
+
+Supply trusted stable roots. The caller must authorize both root paths.
+Use installation markers independent of whether a service is running.
+All installation markers must agree. Any state marker counts as durable
+data. Only regular files and directories qualify. Missing parents,
+symlinks, unknown providers, inconsistent observations, orphan data and
+package mismatches defer the preview with exit 1 and no plan on stdout.
+The CLI repeats marker checks after package verification. This cannot
+guarantee a point-in-time snapshot or detect an application omitted from
+both the approved probes and the package directory.
+
+Exit 0 prints an inert JSON report with no private marker paths. Reverify
+under reservation before any future execution. This command neither
+installs providers nor modifies existing timer or dispatch configuration.
+See `tests/test_recovery_discovery.py` for a complete synthetic inventory.
