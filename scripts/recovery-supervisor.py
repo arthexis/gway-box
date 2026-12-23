@@ -112,9 +112,11 @@ def recheck(proof):
 
 class GitStream:
     """Stream a reserved tree into a fresh private destination or measure only."""
-    def __init__(self, target=None, *, inspect_git=False, owner=None, companion=None):
+    def __init__(self, target=None, *, inspect_git=False, owner=None, companion=None, review=None):
         self.owner = owner or (os.geteuid(), os.getegid())
         self.companion = companion
+        self.review = review
+        self.exceptions = []
         self.markers = set()
         self.target = target
         self.inspect_git = inspect_git
@@ -125,10 +127,19 @@ class GitStream:
         self.count = 0
         self.metadata_bytes = 0
 
+    def detached(self, name, links):
+        return (self.review is not None and links > 1
+                and name.startswith((".git/objects/", ".venv/")))
+
+    def verify_review(self):
+        if self.review is not None and digest(canonical_json(sorted(self.exceptions))) != self.review:
+            raise Deferred("Git exception evidence changed")
+
     def writer(self, name, info):
         if self.target is None:
             return None
-        if info.st_nlink > 1 and (info.st_dev, info.st_ino) in self.links:
+        if (info.st_nlink > 1 and not self.detached(name, info.st_nlink)
+                and (info.st_dev, info.st_ino) in self.links):
             return None
         return os.fdopen(os.open(self.target / name, os.O_WRONLY | os.O_CREAT |
                                  os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
@@ -137,8 +148,22 @@ class GitStream:
         self.count += 1
         name, kind = row["path"], row["kind"]
         if self.target is not None or self.inspect_git:
-            if ((row["uid"], row["gid"]) != self.owner
-                    or row["mode"] > 0o777):
+            pair = row["uid"], row["gid"]
+            special = pair != self.owner
+            detach = kind == "file" and self.detached(name, row["links"])
+            if special or detach:
+                if (self.review is None or self.companion or not self.inspect_git
+                        or len(self.exceptions) >= 50000 or row["xattrs"]
+                        or (special and (pair != (0, 0) or kind not in ("directory", "file")
+                                        or row["mode"] & 0o022 or name == "."))):
+                    raise Deferred("unsupported Git ownership or mode")
+                evidence = [name, kind, *pair, row["mode"], row.get("sha256"),
+                            row["links"] if kind == "file" else None]
+                self.exceptions.append(digest(canonical_json(evidence)))
+                if detach:
+                    # Retain the original in the source receipt. Project a new inode.
+                    row = dict(row, original_links=row["links"], links=1)
+            if row["mode"] > 0o777:
                 raise Deferred("unsupported Git ownership or mode")
             restore_tree.validate_attributes(row["xattrs"], kind)
         if kind == "symlink" and (row["links"] != 1 or row["mode"] != 0o777):
@@ -188,8 +213,9 @@ class GitStream:
 
     def metadata_for(self, path, row):
         # Only newly created inodes under a private stage. Never follow links.
-        if self.owner != (os.geteuid(), os.getegid()) and "link_to" not in row:
-            os.chown(path, *self.owner, follow_symlinks=False)
+        pair = row["uid"], row["gid"]
+        if pair != (os.geteuid(), os.getegid()) and "link_to" not in row:
+            os.chown(path, *pair, follow_symlinks=False)
         restore_tree.apply_metadata(path, row)
 
     def inspect_companion(self, name, kind):
@@ -225,7 +251,7 @@ class GitStream:
             self.markers.add(key)
 
 
-def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None):
+def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None, review=None):
     remaining(deadline)
     if source.resolve(strict=True) != source:
         raise Deferred("noncanonical Git source")
@@ -234,9 +260,10 @@ def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False
         if overlaps(source, target):
             raise Deferred("Git staging overlaps source")
         target.mkdir(mode=0o700)
-    stream = GitStream(target, inspect_git=inspect_git, owner=owner, companion=companion)
+    stream = GitStream(target, inspect_git=inspect_git, owner=owner, companion=companion, review=review)
     tree.scan(source, payloads=None, deadline=deadline, max_entries=1_000_000,
               max_bytes=tree.MAX_BYTES, delegated=delegated, sink=stream)
+    stream.verify_review()
     if companion:
         required = {"bundle"} if companion == "git-bundles" else {"HEAD", "objects"}
         if not required <= stream.markers:

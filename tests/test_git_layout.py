@@ -216,3 +216,71 @@ class GitLayoutTests(unittest.TestCase):
                                lambda: None, owner=owner)
         for p in self.restore.rglob("*"):
             self.assertEqual((p.lstat().st_uid, p.lstat().st_gid), pair)
+
+    def review(self, path, *, root=False):
+        s = stage["supervisor"]
+        st = path.stat()
+        evidence = [str(path.relative_to(self.main)), "file", st.st_uid, st.st_gid,
+                    st.st_mode & 0o777, s.digest(path.read_bytes()), st.st_nlink]
+        def pin(rows):
+            return s.digest(s.canonical_json(rows))
+        source = [pin(evidence)]
+        self.work["git_layout"]["exceptions"] = {
+            "main": dict(source=pin(source), restored=pin(source if root else []))}
+
+    def external(self, name):
+        path = self.main / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("payload")
+        os.link(path, self.base / "outside")
+        self.review(path)
+        return path
+
+    def test_reviewed_object_detaches(self):
+        path = self.external(".git/objects/example")
+        self.capture()
+        target = self.restore / "main/.git/objects/example"
+        self.assertEqual(target.read_bytes(), path.read_bytes())
+        self.assertEqual(target.stat().st_nlink, 1)
+        self.assertFalse(target.samefile(path))
+        self.assertEqual(path.stat().st_nlink, 2)
+
+    def test_reviewed_venv_detaches(self):
+        self.external(".venv/package")
+        self.capture()
+        self.assertEqual((self.restore / "main/.venv/package").stat().st_nlink, 1)
+
+    def test_review_changed_content_fails(self):
+        self.external(".venv/package").write_text("changed")
+        with self.assertRaises(stage["supervisor"].Deferred):
+            self.capture()
+
+    def test_review_does_not_authorize_arbitrary_path(self):
+        self.external("other")
+        with self.assertRaises(stage["supervisor"].Deferred):
+            self.capture()
+
+    def test_review_missing_link_fails(self):
+        self.external(".venv/package")
+        (self.base / "outside").unlink()
+        with self.assertRaises(stage["supervisor"].Deferred):
+            self.capture()
+
+    @unittest.skipUnless(os.geteuid() == 0, "isolated root fixture")
+    def test_reviewed_root_preserved(self):
+        import pwd
+        user = pwd.getpwnam("nobody")
+        owner = user.pw_uid, user.pw_gid
+        self.work["git_layout"]["owner"] = list(owner)
+        for p in (self.main, self.link, *self.main.rglob("*"), *self.link.rglob("*")):
+            os.chown(p, *owner, follow_symlinks=False)
+        path = self.main / "note"
+        path.write_text("private")
+        path.chmod(0o600)
+        self.review(path, root=True)
+        stage["git_roundtrip"](self.bindings, self.saved, self.restore, time.monotonic()+30,
+                               lambda: None, owner=owner)
+        for base in (self.saved, self.restore):
+            st = (base / "main/note").stat()
+            self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o777), (0, 0, 0o600))
+            self.assertEqual((base / "main/tracked").stat().st_uid, owner[0])
