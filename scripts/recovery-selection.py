@@ -84,7 +84,8 @@ def validate(data, graph, selection):
         inventory.fields(row, fields + (("git_layout",) if grouped else ()))
         if grouped:
             layout = row["git_layout"]
-            inventory.fields(layout, ("inactive", "owner") if "owner" in layout else ("inactive",))
+            fields = ("inactive", "owner") if "owner" in layout else ("inactive",)
+            inventory.fields(layout, fields + (("exceptions",) if "exceptions" in layout else ()))
             if "owner" in layout:
                 owner = layout["owner"]
                 if (type(owner) is not list or len(owner) != 2 or
@@ -138,6 +139,16 @@ def validate(data, graph, selection):
             if len(paths) > 1000:
                 raise ValueError("candidate selector bound exceeded")
             kinds.append(item["kind"])
+        if grouped and "exceptions" in layout:
+            reviews = layout["exceptions"]
+            trees = {x["id"] for x in selectors if x["kind"] == "git-worktree"}
+            if ("owner" not in layout or type(reviews) is not dict or not reviews
+                    or not set(reviews) <= trees):
+                raise ValueError("invalid Git exception scope")
+            for review in reviews.values():
+                inventory.fields(review, ("source", "restored"))
+                if any(type(v) is not str or not SHA.fullmatch(v) for v in review.values()):
+                    raise ValueError("invalid Git exception evidence")
         if set(kinds) & COMPANIONS and not grouped:
             raise ValueError("companions require an explicit Git set")
         if grouped and (basis["kind"] != "owner-source" or "git-worktree" not in kinds

@@ -1,0 +1,30 @@
+name: Reduced Bookworm base
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/reduced-base.yml'
+      - 'scripts/build-reduced-base.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare native ARM64 builder
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring
+      - name: Build clean base in disposable runner
+        run: sudo bash scripts/build-reduced-base.sh "$RUNNER_TEMP/base"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bookworm-arm64-candidate
+          path: ${{ runner.temp }}/base/output/
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error

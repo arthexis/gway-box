@@ -286,11 +286,11 @@ def _git_closure(nodes, inactive, deadline):
             del stores[path]
 
 
-def git_member(item, path, deadline, owner, *, target=None, delegated=()):
+def git_member(item, path, deadline, owner, *, target=None, delegated=(), review=None):
     kind = item["kind"]
     if kind != "git-note":
         return supervisor.git_stream(path, deadline, target=target, delegated=delegated,
-            inspect_git=True, owner=owner, companion=None if kind == "git-worktree" else kind)
+            inspect_git=True, owner=owner, review=review, companion=None if kind == "git-worktree" else kind)
     supervisor.remaining(deadline)
     if path.resolve(strict=True) != path:
         raise Deferred("noncanonical companion file")
@@ -325,15 +325,19 @@ def git_roundtrip(bindings, captured, restored, deadline, check, *, owner=None):
     work = bindings["worktrees"]
     nodes = {}
     receipts = {}
+    reviews = work["git_layout"].get("exceptions", {})
     for item in work["selectors"]:
         check()
         path, label = Path(item["path"]), item["id"]
         delegated = selection_module.kindle_delegation(bindings, path)
-        first = git_member(item, path, deadline, owner, target=captured / label, delegated=delegated)
+        review = reviews.get(label, {})
+        first = git_member(item, path, deadline, owner, target=captured / label,
+                           delegated=delegated, review=review.get("source"))
         check()
-        second = git_member(item, captured / label, deadline, owner, target=restored / label)
+        second = git_member(item, captured / label, deadline, owner, target=restored / label,
+                            review=review.get("restored"))
         check()
-        final = git_member(item, restored / label, deadline, owner)
+        final = git_member(item, restored / label, deadline, owner, review=review.get("restored"))
         if not (first.portable.digest() == second.portable.digest() == final.portable.digest()):
             raise Deferred("Git restore projection mismatch")
         if item["kind"] == "git-worktree":
@@ -343,7 +347,7 @@ def git_roundtrip(bindings, captured, restored, deadline, check, *, owner=None):
     for item in work["selectors"]:
         check()
         path, label = Path(item["path"]), item["id"]
-        current = git_member(item, path, deadline, owner,
+        current = git_member(item, path, deadline, owner, review=reviews.get(label, {}).get("source"),
             delegated=selection_module.kindle_delegation(bindings, path))
         if current.full.digest() != receipts[label]:
             raise Deferred("Git set changed during capture")
