@@ -136,3 +136,43 @@ limits. A single-file copy checks the held reservation between 1 MiB chunks,
 syncs data and metadata, and publishes the completed file exclusively.
 An interrupted attempt must be reconciled before starting a fresh attempt.
 A partial capture is never proof of a usable recovery card.
+
+### Reduced Bookworm ARM64 candidate and restore acceptance
+
+The [Reduced Bookworm base workflow](.github/workflows/reduced-base.yml)
+builds a source-node-independent root filesystem on a disposable hosted ARM64
+runner. Its `bookworm-arm64-candidate` artifact contains
+`root.tar.zst`, `packages.tsv`, `size.txt`, and `SHA256SUMS`.
+It does not contain source-node data, enrollment, or a partitioned boot image.
+The five-day artifact retention is not a recovery archive; preserve the
+reviewed artifact and authenticated digest outside the source node before
+taking the node offline. Do not rebuild on a degraded source SD.
+
+Before an offline recovery rehearsal:
+
+1. Bind the artifact to its successful build run and exact source revision.
+   Verify the downloaded artifact digest against authenticated GitHub metadata,
+   then validate the extracted files with `sha256sum -c SHA256SUMS` and
+   `zstd -t root.tar.zst`. Preserve the manifest and package inventory.
+   Rebuilding against signed repositories may resolve newer packages; it is
+   not a substitute for the reviewed artifact.
+2. Keep the verified backup and original boot media intact. Record changes
+   made after the backup separately. Resolve the approved private selectors,
+   capacity and complete dependencies and verify the assembly before selecting
+   a separate, positively identified destination medium.
+3. Review firmware and boot/root mappings, ownership, permissions, databases
+   and Git restore projections, including any separately pinned worktree
+   exception evidence. Confirm that every required resource is covered.
+   A successful base build alone proves none of these conditions.
+4. Plan independent console/recovery access, pause incompatible deployments
+   and work, and never bring the original and restored identities online
+   concurrently. A physical boot, identity reconciliation and acceptance of
+   restored services require a separate operator-authorized test.
+
+For the current GWay Remote inactive-runtime delivery workflow, merge the
+reviewed same-repository PR with a **merge commit**, not squash or rebase.
+The workflow verifies that current main has the tested head as its second
+parent, the identical tree, the fixed required offline CI jobs and the
+existing operation lock. Installation is not activation, a backup run, or
+permission to write a recovery medium. Recheck the corresponding deployment
+contract before relying on it during an outage.
