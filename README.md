@@ -141,8 +141,14 @@ A partial capture is never proof of a usable recovery card.
 
 The [Reduced Bookworm base workflow](.github/workflows/reduced-base.yml)
 builds a source-node-independent root filesystem on a disposable hosted ARM64
-runner. Its `bookworm-arm64-candidate` artifact contains
-`root.tar.zst`, `packages.tsv`, `size.txt`, and `SHA256SUMS`.
+runner. Its `bookworm-arm64-control-candidate` artifact contains
+`root.tar.zst`, `packages.tsv`, `size.txt`, `profile.txt`, and `SHA256SUMS`.
+The builder's default `minimal` profile remains available; the CI `control`
+profile adds explicit OS package roots for Bluetooth, discovery, scheduling,
+Android, desktop, HTTP, time synchronization, disk management and FTP.
+The build verifies that every requested package root is installed. This is
+not a substitute for owner-specific application installers or transitive
+service acceptance on the recovered node.
 It does not contain source-node data, enrollment, or a partitioned boot image.
 The five-day artifact retention is not a recovery archive; preserve the
 reviewed artifact and authenticated digest outside the source node before
@@ -160,8 +166,12 @@ Before an offline recovery rehearsal:
    made after the backup separately. Resolve the approved private selectors,
    capacity and complete dependencies and verify the assembly before selecting
    a separate, positively identified destination medium.
-3. Review firmware and boot/root mappings, ownership, permissions, databases
-   and Git restore projections, including any separately pinned worktree
+3. Prepare the enrolled boot references in the immutable base before assembly;
+   use a coherent candidate kernel, initramfs and matching modules. Never overlay
+   an older source firmware tree or `/var/lib/dpkg/status` onto a newer reduced
+   base. Review configured device-tree overlays against that base. Review
+   ownership, permissions, databases and Git restore projections,
+   including any separately pinned worktree
    exception evidence. Confirm that every required resource is covered.
    A successful base build alone proves none of these conditions.
 4. Plan independent console/recovery access, pause incompatible deployments
