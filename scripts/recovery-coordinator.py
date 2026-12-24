@@ -4,7 +4,7 @@ Trusted installed owner code supplies authenticated review and live scopes,
 not JSON callbacks. No activation, media preparation, or promotion. A failed
 or uncertain transaction leaves its durable reservation for reconciliation.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -176,7 +176,17 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         raise Deferred("single-reader policy mismatch")
     if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
         raise Deferred("private recovery policy not enabled")
-    selected._policy_paths(policy,bindings)
+    exclusions = selected._policy_paths(policy,bindings)
+    client = policy["content"].get("postgres_client_only") is True
+    if client:
+        root_flags += ("postgres_client_only_verified",)
+    if exclusions:
+        root_flags += ("disposition_evidence_verified",)
+    direct = None
+    if selected.is_direct(bindings):
+        direct = selected.DirectGit(bindings, plan["mappings"],
+                                    selected.git_owner(bindings, review["selected_user"]), exclusions)
+        root_flags += ("git_source_reservation_held",)
     now=datetime.now(timezone.utc)
     local,opening,closing,_,_=selected.schedule.window(policy,now)
     opening,closing=opening.astimezone(timezone.utc),closing.astimezone(timezone.utc)
@@ -266,6 +276,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if digest(base)!=plan["base_sha256"]:
             raise Deferred("reviewed base content differs")
         card.boot_references(base_root,base_firmware,enrollment)
+        selected.verify_boot_closure(base_root, base_firmware, policy)
         # The authenticated budget must cover simultaneous capture, restored
         # staging, assembled base/overlays and owner temporary peak. Recheck
         # measured capacity after hashing the actual base and before the first
@@ -285,6 +296,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             supervisor.write_receipt(attempt,"restoration-binding.json",
                 restoration_binding(review,dispatch_sha256))
         pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
+        peaks = {}
+        start = os.statvfs(attempt)
+        phase = "capture"
+        def sample():
+            fs = os.statvfs(attempt)
+            row = peaks.setdefault(phase, {"bytes": 0, "inodes": 0})
+            row["bytes"] = max(row["bytes"], (start.f_bfree - fs.f_bfree) * fs.f_frsize)
+            row["inodes"] = max(row["inodes"], start.f_ffree - fs.f_ffree)
         active=[]
         @contextmanager
         def admit(stage_pins, staging_binding):
@@ -306,6 +325,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     def recheck(self):
                         unmounted()
                         _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                        sample()
                         measured=budget.observe(attempt,binding=staging_binding)
                         if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                             raise Deferred("selected staging budget not held")
@@ -332,14 +352,26 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 minimum_free_bytes=budget.required_bytes,admission=admit,
                 scopes={g:lambda d,a,g=g:group_scope(g,d,a) for g in groups},
                 verifiers=verifiers,owner_adapters=owner_adapters,selected_user=review["selected_user"],
-                progress=episode)
+                progress=episode, **({"direct":direct} if direct else {}))
         execution=result["execution_receipt_sha256"]
         unmounted()
+        sample()
+        phase = "assemble"
+        def assembly_guard():
+            sample()
+            return unmounted()
         episode.phase("assemble")
         assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
-                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted)
+                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=assembly_guard)
+        selected.verify_boot_closure(attempt/"assembly/root", attempt/"assembly/firmware", policy)
+        if exclusions or client:
+            tree = selected.audit.Tree(attempt/"assembly/root", attempt/"assembly/firmware")
+            if client and not selected.audit.postgres_client(tree)["client_only"]:
+                raise Deferred("assembled PostgreSQL role differs")
+            if any(tree.exists(str(path.relative_to("/"))) for path in exclusions):
+                raise Deferred("disposable path present in assembly")
         if assembled_verifier(attempt/"assembly",MappingProxyType(dict(assembled))) is not True:
             raise Deferred("assembled owner restoration not verified")
         unmounted()
@@ -360,10 +392,27 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         # Schema 2 repeats full live admission immediately before each
         # writable mount, including after the read-only filesystem checks.
         mount_options={"guard":stable_root} if guarded_mounts else {}
-        with media_scope(MappingProxyType(media_pins),deadline,**mount_options) as mounted:
+        sample()
+        phase = "candidate"
+        supervisor.write_receipt(attempt, "staging-before-write.json", peaks)
+        with ExitStack() as stack:
+            if direct:
+                owner_pins = {k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
+                owner = stack.enter_context(owner_scope(owner_pins, selected_user=review["selected_user"],
+                    owner_import_paths=owner_import_paths, deadline=restoration_deadline))
+                def verify_direct(root, firmware):
+                    return assembled_verifier(root, MappingProxyType(dict(assembled,
+                        status="direct-candidate", firmware=firmware)))
+                replacement_options = {"direct":direct, "verify_direct":verify_direct}
+            else:
+                replacement_options = {}
+            mounted = stack.enter_context(media_scope(MappingProxyType(media_pins),deadline,**mount_options))
             class WriterProof:
                 def recheck(self):
+                    sample()
                     stable_root()
+                    if direct:
+                        _proof(owner, owner_pins, ("remote_agentops_scope_held","operator_deploy_lock_held"))
                     _proof(mounted,media_pins,flags)
                     held = card.required_flags(single)
                     return {**media_pins,**dict.fromkeys(held + flags,True)}
@@ -377,19 +426,28 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     check()
             proof=WriterProof()
             proof.recheck()
-            written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
+            try:
+                written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
                     mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
                     partition_device_numbers=partitions,protected_device_numbers=protected,
                     prior_devno=prior,single_reader=single,proof=proof,timeout=int(supervisor.remaining(deadline)),
                     reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],
-                    progress=episode,**replacement)
-            proof.recheck()
+                    progress=episode,**replacement,**replacement_options)
+                proof.recheck()
+            except BaseException as error:
+                sample()
+                supervisor.write_receipt(attempt, "writer-failure.json", {
+                    "status":"unaccepted", "error":type(error).__name__, "errno":getattr(error,"errno",None),
+                    "staging_peaks":peaks, **writer_pins})
+                raise
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
                 or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())
                 or written.get("prior_generation_preserved") is not (not single)
                 or written.get("production_last_good") is not False):
             raise Deferred("candidate writer proof incomplete")
+        sample()
+        supervisor.write_receipt(attempt, "staging-peaks.json", peaks)
         candidate_dir=supervisor.private_directory(state/("candidate-"+request))
         candidate_raw=supervisor.contract.bundle.read_regular(candidate_dir,"receipt.json",selected.inv.LIMIT)
         if hashlib.sha256(candidate_raw).hexdigest()!=written["receipt_sha256"]:

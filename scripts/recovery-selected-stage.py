@@ -252,7 +252,7 @@ def _git_metadata(root, rows, deadline):
     return None, registrations, objects
 
 
-def _git_closure(nodes, inactive, deadline):
+def _git_closure(nodes, inactive, deadline, exclusions=()):
     """Match reciprocal links and reject unselected or cyclic object stores."""
     pointers, registrations, stores = {}, {}, {}
     pending = set(inactive)
@@ -265,7 +265,12 @@ def _git_closure(nodes, inactive, deadline):
         for name, target in links.items():
             admin = path / name
             pin = _digest([str(admin), str(target)])
-            if pin in pending:
+            if any(root in target.parents for root in exclusions):
+                # Retain shared administration and local refs, never copy trash.
+                if pin not in pending or target.parent in nodes:
+                    raise Deferred("excluded Git registration requires an exact review")
+                pending.remove(pin)
+            elif pin in pending:
                 if target.parent in nodes or not _missing_gitfile(target):
                     raise Deferred("inactive Git marker is present")
                 pending.remove(pin)
@@ -286,11 +291,11 @@ def _git_closure(nodes, inactive, deadline):
             del stores[path]
 
 
-def git_member(item, path, deadline, owner, *, target=None, delegated=(), review=None):
+def git_member(item, path, deadline, owner, *, target=None, delegated=(), review=None, exclusions=()):
     kind = item["kind"]
     if kind != "git-note":
         return supervisor.git_stream(path, deadline, target=target, delegated=delegated,
-            inspect_git=True, owner=owner, review=review, companion=None if kind == "git-worktree" else kind)
+            inspect_git=True, owner=owner, review=review, exclusions=exclusions, companion=None if kind == "git-worktree" else kind)
     supervisor.remaining(deadline)
     if path.resolve(strict=True) != path:
         raise Deferred("noncanonical companion file")
@@ -312,7 +317,7 @@ def git_member(item, path, deadline, owner, *, target=None, delegated=(), review
                source_inode=st.st_ino, source_device=st.st_dev)
     stream.add(row)
     if target is not None:
-        supervisor.private_directory(target.parent)
+        supervisor.git_parent(target.parent)
         with target.open("xb") as dst:
             dst.write(data)
         stream.metadata_for(target, row)
@@ -355,13 +360,285 @@ def git_roundtrip(bindings, captured, restored, deadline, check, *, owner=None):
     check()
 
 
+def is_direct(bindings):
+    return bindings.get("worktrees", {}).get("git_layout", {}).get("transfer") == "direct-v1"
+
+
+class DirectGit:
+    """Stage only seals. Materialize once inside the writer's isolated target."""
+    marker = ".gway-direct-v1"
+
+    def __init__(self, bindings, mappings, owner, exclusions):
+        git_destinations(bindings, mappings)
+        self.bindings = bindings
+        self.work = bindings["worktrees"]
+        self.items = self.work["selectors"]
+        self.owner = owner
+        self.exclusions = exclusions
+        self.seals = {}
+        self.paths = {str(Path(i["path"]).relative_to("/")) for i in self.items}
+        self.audit = audit
+
+    def delegated(self, item):
+        return selection_module.kindle_delegation(self.bindings, item["path"])
+
+    def source(self, item, deadline, target=None):
+        review = self.work["git_layout"].get("exceptions", {}).get(item["id"], {})
+        return git_member(item, Path(item["path"]), deadline, self.owner, target=target,
+                          delegated=self.delegated(item), review=review.get("source"),
+                          exclusions=self.exclusions)
+
+    @staticmethod
+    def seal(stream):
+        return dict(source=stream.full.hexdigest(), portable=stream.portable.hexdigest(),
+                    bytes=stream.bytes, entries=stream.count)
+
+    def stage(self, captured, restored, deadline, check):
+        nodes = {}
+        for item in self.items:
+            check()
+            path, label = Path(item["path"]), item["id"]
+            stream = self.source(item, deadline)
+            if item["kind"] == "git-worktree":
+                nodes[path] = _git_metadata(path, stream.metadata, deadline)
+            seal = self.seals[label] = self.seal(stream)
+            for parent in (captured, restored):
+                directory = parent / label
+                directory.mkdir(mode=0o700)
+                supervisor.write_receipt(directory, self.marker, seal)
+        _git_closure(nodes, self.work["git_layout"]["inactive"], deadline, self.exclusions)
+        check()
+
+    def capacity(self):
+        if len(self.seals) != len(self.items):
+            raise Deferred("missing direct Git seals")
+        return {k: sum(row[k] for row in self.seals.values()) for k in ("bytes", "entries")}
+
+    def recheck_sources(self, deadline, check):
+        for item in self.items:
+            check()
+            if self.seal(self.source(item, deadline)) != self.seals[item["id"]]:
+                raise Deferred("Git set changed during direct transfer")
+        check()
+
+    def transfer(self, root, binding, deadline, check, manifest):
+        """Write through an open mount handle even if its pathname disappears."""
+        check()
+        fd = os.open(root, supervisor.tree.DIR)
+        try:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) != binding or any(
+                    Path(i["path"]).lstat().st_dev == current.st_dev for i in self.items):
+                raise Deferred("direct Git target not independent")
+            anchored = Path("/proc/self/fd") / str(fd)
+            temp = anchored / ".gway-direct-incomplete"
+            check()
+            temp.mkdir(mode=0o700)
+            overlays = {}
+            for item in self.items:
+                check()
+                label = item["id"]
+                relative = Path(item["path"]).relative_to("/")
+                slot = anchored / relative
+                if (slot.resolve(strict=True) != root / relative or not slot.is_dir()
+                        or {p.name for p in slot.iterdir()} != {self.marker, *self.delegated(item)}
+                        or (slot / self.marker).is_symlink()
+                        or (slot / self.marker).read_bytes() != supervisor.canonical_json(self.seals[label])):
+                    raise Deferred("assembled Git seal differs")
+                parent = slot.parent.stat()
+                target = temp / label
+                copied = self.source(item, deadline, target)
+                if self.seal(copied) != self.seals[label]:
+                    raise Deferred("Git source changed since reservation")
+                check()
+                info = target.lstat()
+                for name in self.delegated(item):
+                    overlays[relative / name] = manifest(root / relative / name)
+                    supervisor.restore_tree.publish_noreplace(slot / name, target / name)
+                if self.delegated(item):
+                    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+                (slot / self.marker).unlink()
+                slot.rmdir()
+                supervisor.restore_tree.publish_noreplace(target, slot)
+                os.utime(slot.parent, ns=(parent.st_atime_ns, parent.st_mtime_ns))
+                supervisor.tree.sync_dir(slot.parent)
+            temp.rmdir()
+            os.utime(anchored, ns=(current.st_atime_ns, current.st_mtime_ns))
+            check()
+            return overlays
+        finally:
+            os.close(fd)
+
+    def verify(self, root, overlays, deadline, check, manifest):
+        nodes = {}
+        tree = self.audit.Tree(root, root)
+        for item in self.items:
+            check()
+            path, label = Path(item["path"]), item["id"]
+            target = root / path.relative_to("/")
+            review = self.work["git_layout"].get("exceptions", {}).get(label, {})
+            actual = git_member(item, target, deadline, self.owner,
+                                delegated=self.delegated(item), review=review.get("restored"))
+            if actual.portable.hexdigest() != self.seals[label]["portable"]:
+                raise Deferred("direct Git destination mismatch")
+            if item["kind"] == "git-worktree":
+                nodes[path] = _git_metadata(target, actual.metadata, deadline)
+        _git_closure(nodes, self.work["git_layout"]["inactive"], deadline, self.exclusions)
+        for path, (pointer, _, _) in nodes.items():
+            selector = {"path": str((pointer or path / ".git").relative_to("/"))}
+            if pointer:
+                selector.update(companion=str(pointer.parent.parent.relative_to("/")),
+                                worktree=str(path.relative_to("/")))
+            self.audit.git_head(tree, selector)
+        for relative, expected in overlays.items():
+            if manifest(root / relative) != expected:
+                raise Deferred("delegated restore mismatch")
+        self.recheck_sources(deadline, check)
+        return {"git_seals_sha256": _digest(self.seals), "git_heads_verified": len(nodes),
+                "direct_git": self.capacity()}
+
+
+# Exact dispositions only. Owner receipts cover inactivity, package closure,
+# error retention and regeneration as applicable. No filename heuristics.
+audit = load("recovery-audit")
+HOME_SUFFIXES = {".local/share/Trash": "desktop-trash", ".cache/uv": "uv-cache", ".cache/pip": "pip-cache"}
+
+
+def reviewed_exclusions(policy):
+    rows = policy["content"].get("dispositions", [])
+    result = {}
+    for row in rows:
+        inv.fields(row, ("path", "reason", "evidence_sha256"))
+        _sha(row["evidence_sha256"])
+        path = Path(row["path"])
+        reason = row["reason"]
+        if (not path.is_absolute() or str(path) != row["path"] or ".." in path.parts
+                or str(path).startswith("//") or not re.fullmatch(r"/[A-Za-z0-9._+@/-]+", str(path))
+                or path in result or reason not in audit.DISPOSABLE or len(path.parts) < 4
+                or ".git" in path.parts or path.name in {".local", ".codex", ".cache", "extensions", "receipts"}
+                or any(supervisor.overlaps(path, Path(p)) for p in (
+                    "/var/lib/postgresql", "/var/lib/gway-box", "/var/lib/dpkg", "/etc",
+                    "/usr/bin", "/usr/sbin", "/opt/gway-box", "/var/lib/gway-backup"))
+                or any(supervisor.overlaps(path, prior) for prior in result)):
+            raise Deferred("unsafe disposable scope")
+        if reason in HOME_SUFFIXES.values() and not any(
+                reason == kind and str(path).endswith("/" + suffix) for suffix, kind in HOME_SUFFIXES.items()):
+            raise Deferred("invalid home exclusion")
+        result[path] = reason
+    return result
+
+
+def exclusion_rows(policy):
+    return [dict(id=f"disposable-{i}", owner="gway-box", stage="offline", category="excluded",
+                 disposition="excluded", kind="exclusion",
+                 selector=dict(path=str(path.relative_to("/")), reason=reason))
+            for i, (path, reason) in enumerate(reviewed_exclusions(policy).items())]
+
+
+def verify_boot_closure(root, firmware, policy):
+    """The entire base (including module contents and firmware) is digest-pinned."""
+    closure = policy["content"].get("boot_closure")
+    obsolete = any(row["reason"] == "obsolete-kernel"
+                   for row in policy["content"].get("dispositions", []))
+    if closure is None:
+        if obsolete:
+            raise Deferred("obsolete kernel requires reviewed boot closure")
+        return
+    inv.fields(closure, ("release", "package", "version", "initramfs", "firmware"))
+    tree = audit.Tree(root, firmware)
+    packages = [(name, version) for name, _, version in audit.package_records(tree, "var/lib/dpkg/status")
+                if re.fullmatch(r"linux-image-[0-9].*", name)]
+    release = closure["release"]
+    if (closure["package"] != "linux-image-" + release
+            or packages != [(closure["package"], closure["version"])]
+            or tree.names("usr/lib/modules") != [release]
+            or tree.meta("usr/lib/modules/" + release)["type"] != "directory"
+            or not tree.names("usr/lib/modules/" + release, limit=4096)):
+        raise Deferred("kernel package or module set differs")
+    for name in ("kernel8.img", closure["initramfs"], closure["firmware"]):
+        if (not re.fullmatch(r"[A-Za-z0-9._+-]+", name)
+                or not tree.read("boot/firmware/" + name, audit.MAX_READ)):
+            raise Deferred("boot closure member missing")
+
+
+def reconcile_host(inventory, graph, selection, policy, projection, *, homes, evidence_sha256,
+                   client_only=False, retire_arthexis=False, dispositions=()):
+    """Compose a new private proposal. Never mutate or re-use historical approval."""
+    selection_module.validate(inventory, graph, selection)
+    inventory, graph, selection, policy, projection = map(
+        _freeze, (inventory, graph, selection, policy, projection))
+    content = policy["content"]
+    _sha(evidence_sha256)
+    if (type(client_only) is not bool or type(retire_arthexis) is not bool
+            or not isinstance(homes, (list,tuple)) or not homes):
+        raise Deferred("explicit host review required")
+    if content.get("dispositions") and not dispositions:
+        raise Deferred("reconcile all previous dispositions explicitly")
+    content["dispositions"] = _freeze(list(dispositions))
+    for home in sorted(set(homes)):
+        base = selection_module.absolute_selector(home)
+        for suffix, reason in HOME_SUFFIXES.items():
+            content["dispositions"].append(dict(path=str(base / suffix), reason=reason,
+                                                evidence_sha256=evidence_sha256))
+    exclusions = reviewed_exclusions(policy)
+    # Historical blanket rules cannot prove fault continuity or inactivity.
+    content["exclude"] = sorted({p for p in content["exclude"] if not
+        p.startswith(("/var/log/journal", "/var/tmp/"))} | set(map(str, exclusions)))
+    removed = set()
+    if client_only:
+        removed.add("postgres")
+    if retire_arthexis:
+        removed.update(("arthexis-local", "arthexis-app", "arthexis-state"))
+    if not removed <= {r["id"] for r in inventory["resources"]}:
+        raise Deferred("retirement does not match source inventory")
+    for container, key in ((selection,"bindings"), (inventory,"resources")):
+        container[key] = [r for r in container[key] if r["id"] not in removed]
+    for name in removed:
+        del projection["resources"][name]
+    for group in inventory["groups"]:
+        group["members"] = [name for name in group["members"] if name not in removed]
+        if client_only and group["id"] == "charging-recovery":
+            group["required_evidence"] = "Verify CSMS recovery and client-only PostgreSQL inventory"
+    inventory["groups"] = [g for g in inventory["groups"] if g["members"]]
+    active = {g["id"] for g in inventory["groups"]}
+    graph["groups"] = [g for g in graph["groups"] if g["id"] in active]
+    # Dependencies on a retired group must be reviewed, never auto-dropped.
+    selection.update(inventory_sha256=_digest(inventory), dependencies_sha256=_digest(graph))
+    for row in selection["bindings"]:
+        if row["id"] != "worktrees":
+            continue
+        row["selectors"] = [s for s in row["selectors"] if not any(
+            root == Path(s["path"]) or root in Path(s["path"]).parents for root in exclusions)]
+        if "git_layout" in row:
+            row["git_layout"]["transfer"] = "direct-v1"
+            # One small seal file and directory per label in each projection.
+            n = len(row["selectors"])
+            projection["resources"]["worktrees"] = dict(
+                capture_bytes=512*n, restore_bytes=512*n, capture_inodes=2*n+1,
+                restore_inodes=2*n+1, temporary_bytes=512, temporary_inodes=1)
+    selection_module.validate(inventory, graph, selection)
+    audit_rows = exclusion_rows(policy)
+    if client_only:
+        audit_rows.append(dict(id="client-only", owner="postgresql", stage="offline",
+            category="databases", disposition="required", kind="postgres-client",
+            selector={"path":"var/lib/dpkg/status"}))
+        content["postgres_client_only"] = True
+    if set(projection["resources"]) != {r["id"] for r in inventory["resources"]}:
+        raise Deferred("projection differs from reconciled resources")
+    return dict(inventory=inventory, dependencies=graph, selection=selection, policy=policy,
+                capacity_projection=projection, audit_rows=audit_rows, backup_admitted=False)
+
+
 def _policy_paths(policy, bindings):
-    # The native stage is a complete-resource capture, not a filtered copy.
-    # Refuse any possibly intersecting excluded subtree (including wildcard
-    # patterns) rather than silently importing an excluded descendant.
     includes = [selection_module.absolute_selector(x) for x in policy["content"]["include"]]
+    reviewed = reviewed_exclusions(policy)
+    if policy["content"].get("postgres_client_only") and any(
+            r["method"]=="postgres-logical" for r in bindings.values()):
+        raise Deferred("client-only host cannot select a PostgreSQL server")
     exclusions = []
     for pattern in policy["content"]["exclude"]:
+        if Path(pattern) in reviewed and pattern == str(Path(pattern)):
+            continue
         prefix = re.split(r"[?*\[]", pattern, maxsplit=1)[0]
         if prefix != pattern and not prefix.endswith("/"):
             prefix = prefix.rsplit("/", 1)[0]
@@ -375,6 +652,13 @@ def _policy_paths(policy, bindings):
                 raise Deferred("selected path not included by approved policy")
             if any(supervisor.overlaps(path, root) for root in exclusions):
                 raise Deferred("selected path intersects excluded policy scope")
+            for root in reviewed:
+                if path == root or root in path.parents:
+                    raise Deferred("excluded selector requires a fresh selection")
+                if path in root.parents and not (binding["method"] == "stable-tree" and _native(binding)
+                        or binding["id"] == "worktrees" and is_direct(bindings)):
+                    raise Deferred("owner must narrow selector before capture")
+    return tuple(reviewed)
 
 
 def _verify_stage_after_exit(destination, staged, identity, deadline):
@@ -424,7 +708,7 @@ def stage_attempt(inventory,dependencies,pins):
 def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory, dependencies,
                            selection, approval, approved_sha256, request_id, estimated_seconds,
                            minimum_free_bytes, admission, scopes, verifiers, owner_adapters, selected_user=None,
-                           progress=None):
+                           progress=None, direct=None):
     """Run all selected resources/groups with real captures and restore checks.
 
     This trusted Python API never constructs authority from a file or CLI
@@ -451,7 +735,11 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     if (policy["box_id"] != inventory["box_id"] or policy["profile"] != "operational-recovery"
             or not policy["enabled"]):
         raise Deferred("selected recovery policy disabled or incompatible")
-    _policy_paths(policy, binding)
+    exclusions = _policy_paths(policy, binding)
+    if (is_direct(binding) != (direct is not None) or direct is not None and (
+            not isinstance(direct, DirectGit) or direct.bindings != binding
+            or direct.owner != owner or direct.exclusions != exclusions)):
+        raise Deferred("direct transfer requires the bound candidate writer")
     now = datetime.now(timezone.utc)
     _, opening, closing, _, _ = schedule.window(policy, now)
     if not opening.astimezone(timezone.utc) <= now < closing.astimezone(timezone.utc):
@@ -540,13 +828,16 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                 captured.mkdir(mode=0o700)
                 restored.mkdir(mode=0o700)
                 if name == "worktrees" and "git_layout" in selected:
-                    git_roundtrip(binding, captured, restored, bound, recheck_sources, owner=owner)
+                    if direct is not None:
+                        direct.stage(captured, restored, bound, recheck_sources)
+                    else:
+                        git_roundtrip(binding, captured, restored, bound, recheck_sources, owner=owner)
                     supervisor.tree.sync_dir(captured)
                     supervisor.tree.sync_dir(restored)
                     return
                 for row in selected["selectors"]:
                     recheck_sources()
-                    options = {}
+                    options = {"exclusions": exclusions} if exclusions else {}
                     if name == "worktrees":
                         names = selection_module.kindle_delegation(binding, row["path"])
                         if names:

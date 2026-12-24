@@ -124,6 +124,7 @@ class GitStream:
         self.portable = hashlib.sha256()
         self.links = {}
         self.metadata = []
+        self.bytes = 0
         self.count = 0
         self.metadata_bytes = 0
 
@@ -145,6 +146,7 @@ class GitStream:
                                  os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
 
     def add(self, row):
+        self.bytes += row.get("bytes", 0)
         self.count += 1
         name, kind = row["path"], row["kind"]
         if self.target is not None or self.inspect_git:
@@ -251,18 +253,29 @@ class GitStream:
             self.markers.add(key)
 
 
-def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None, review=None):
+def git_parent(parent):
+    # Only the writer may use its descriptor-anchored private scratch path.
+    if (parent.name == ".gway-direct-incomplete" and parent.parent.name.isdecimal()
+            and parent.parent.parent == Path("/proc/self/fd")):
+        actual = private_directory(parent.resolve(strict=True))
+        if not actual.samefile(parent):
+            raise Deferred("direct destination binding changed")
+        return actual
+    return private_directory(parent)
+
+
+def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None, review=None, exclusions=()):
     remaining(deadline)
     if source.resolve(strict=True) != source:
         raise Deferred("noncanonical Git source")
     if target is not None:
-        private_directory(target.parent)
+        git_parent(target.parent)
         if overlaps(source, target):
             raise Deferred("Git staging overlaps source")
         target.mkdir(mode=0o700)
     stream = GitStream(target, inspect_git=inspect_git, owner=owner, companion=companion, review=review)
     tree.scan(source, payloads=None, deadline=deadline, max_entries=1_000_000,
-              max_bytes=tree.MAX_BYTES, delegated=delegated, sink=stream)
+              max_bytes=tree.MAX_BYTES, delegated=delegated, sink=stream, exclusions=exclusions)
     stream.verify_review()
     if companion:
         required = {"bundle"} if companion == "git-bundles" else {"HEAD", "objects"}
@@ -311,7 +324,7 @@ def artifact(path, deadline, *, grouped=False):
             "identity_sha256": digest(canonical_json(tree.stamp(before)))}
 
 
-def native_roundtrip(method, source, captured, restored, deadline, *, delegated=()):
+def native_roundtrip(method, source, captured, restored, deadline, *, delegated=(), exclusions=()):
     if method == "sqlite":
         receipt = sqlite_capture.snapshot(source, captured, timeout=min(remaining(deadline), 30))
         checked = sqlite_restore.restore(captured, restored, receipt["sha256"],
@@ -322,7 +335,7 @@ def native_roundtrip(method, source, captured, restored, deadline, *, delegated=
             raise Deferred("SQLite restore evidence unavailable")
     else:
         kind = "worktree" if method == "git-worktree" else "tree"
-        receipt = tree.capture(source, captured, kind=kind, delegated=delegated, timeout=min(remaining(deadline), 120))
+        receipt = tree.capture(source, captured, kind=kind, delegated=delegated, exclusions=exclusions, timeout=min(remaining(deadline), 120))
         if receipt.get("resource_stability_verified") is not True:
             raise Deferred("stable capture unavailable")
         captured_root = captured / "capture"

@@ -110,6 +110,33 @@
         "build_artifacts"
       ],
       "properties": {
+        "boot_closure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["release", "package", "version", "initramfs", "firmware"],
+          "properties": {
+            "release": {"type": "string", "minLength": 1},
+            "package": {"type": "string", "minLength": 1},
+            "version": {"type": "string", "minLength": 1},
+            "initramfs": {"type": "string", "minLength": 1},
+            "firmware": {"type": "string", "minLength": 1}
+          }
+        },
+        "postgres_client_only": {"const": true},
+        "dispositions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "reason", "evidence_sha256"],
+            "properties": {
+              "path": {"type": "string", "pattern": "^/"},
+              "reason": {"type": "string", "minLength": 1},
+              "evidence_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
+        },
         "include": {
           "type": "array",
           "items": {
