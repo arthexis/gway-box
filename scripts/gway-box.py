@@ -147,6 +147,8 @@ def main(argv=None):
             return 2
         print(json.dumps(result, sort_keys=True))
         return 3
+    if args[:2] == ["backup", "audit"]:
+        return load_script("recovery-audit.py").main(args[2:])
     if args[:2] == ["backup", "verify-contract"]:
         return load_script("verify-recovery-contract.py").main(args[2:])
     if args[:2] == ["backup", "staged-history"]:
@@ -224,7 +226,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup verify-contract | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup audit | backup verify-contract | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2

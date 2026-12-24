@@ -56,6 +56,10 @@ with `preserve_last_good` set to `true` and supply the independent prior archive
 
 See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed policy schema v1](docs/recovery/policy-v1.schema.json), and the [disabled gway-001 example](docs/recovery/gway-001.example.json). GWay Box owns box-level recovery coordination; GWay RPi Ops owns media preparation/inspection. Historical scripts under `docs/recovery/reference/` are inert review material and must not be installed or executed. The [local systemd timer plan](docs/recovery/local-timer.md) renders one-shot or daily scheduling opportunities without installing or enabling units. No live backup scheduling or media changes are enabled by these documents.
 
+## Recovery completeness audit
+
+Use [backup audit](docs/recovery/completeness-audit.md) to compare a pinned pre-backup baseline with an offline candidate or live restored system. Separate PERFECT, INCOMPLETE and UNVERIFIED from copy/boot success; inspect media read-only without journal replay.
+
 ## Offline-first boundary
 
 A prepared Box must be able to provision a fresh device or recover an existing
