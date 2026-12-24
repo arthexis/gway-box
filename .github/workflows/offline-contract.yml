@@ -13,7 +13,15 @@ jobs:
       - name: Run standard-library tests
         env:
           BOX_CODEX_FIXTURE_OUTPUT: ${{ runner.temp }}/box-codex-fixture-evidence
-        run: python3 -B -m unittest discover -s tests -v
+        run: python3 -B tests/integration/ci_timing.py suite --label unit --output "$RUNNER_TEMP/box-unit-timing.json"
+      - name: Retain unit timing evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: box-unit-timing
+          path: ${{ runner.temp }}/box-unit-timing.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Retain verified synthetic Codex-Git recovery evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -35,7 +43,15 @@ jobs:
         run: |
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- "$PYTHON" -B -c 'import socket; assert {name for _, name in socket.if_nameindex()} == {"lo"}'
-          sudo -n unshare --net -- "$PYTHON" -B -m unittest discover -s tests -v
+          sudo -n unshare --net -- env "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" "$PYTHON" -B tests/integration/ci_timing.py suite --label offline-integrity --output "$RUNNER_TEMP/box-offline-timing.json"
+      - name: Retain isolated test timing evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: box-offline-timing
+          path: ${{ runner.temp }}/box-offline-timing.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Verify dirty ext4 audit is non-mutating
         run: |
           PYTHON="$(command -v python3)"
@@ -292,6 +308,8 @@ jobs:
   codex-native-offline:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      BOX_TIMING_SOURCE_REVISION: 58a34cdec07973026e933ce8ee6d436df11d22b9
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -308,15 +326,32 @@ jobs:
           test "$(git rev-parse HEAD)" = 58a34cdec07973026e933ce8ee6d436df11d22b9
           rustup show
           python3 -B "$GITHUB_WORKSPACE/tests/integration/normalize_codex_release_lock.py" "$PWD"
-          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-fetch --output "$RUNNER_TEMP/box-codex-fetch.json" -- cargo fetch --locked --target x86_64-unknown-linux-gnu
           git diff --stat -- Cargo.lock
           mkdir -p thread-store/tests
           cp "$GITHUB_WORKSPACE/tests/integration/box_native_history.rs" thread-store/tests/box_native_history.rs
       - name: Generate private synthetic recovery subset
-        run: python3 -B tests/integration/native_codex_fixture.py "$RUNNER_TEMP/box-native-fixture"
+        run: python3 -B tests/integration/ci_timing.py phase --label codex-fixture --output "$RUNNER_TEMP/box-codex-fixture.json" -- python3 -B tests/integration/native_codex_fixture.py "$RUNNER_TEMP/box-native-fixture"
+      - name: Build native Codex history acceptance without network
+        working-directory: acquisition/codex-native/codex-rs
+        run: |
+          export BOX_NATIVE_FIXTURE="$RUNNER_TEMP/box-native-fixture"
+          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-build --output "$RUNNER_TEMP/box-codex-build.json" -- sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline -p codex-thread-store --test box_native_history --no-run
       - name: Native migration and projection acceptance without network
         working-directory: acquisition/codex-native/codex-rs
         run: |
           export BOX_NATIVE_FIXTURE="$RUNNER_TEMP/box-native-fixture"
-          sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline -p codex-thread-store --test box_native_history -- --nocapture
+          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-test --output "$RUNNER_TEMP/box-codex-test.json" -- sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline -p codex-thread-store --test box_native_history -- --nocapture
           (cd "$BOX_NATIVE_FIXTURE" && sha256sum -c subset.sha256)
+      - name: Retain Codex phase timing evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: box-codex-phase-timing
+          path: |
+            ${{ runner.temp }}/box-codex-fetch.json
+            ${{ runner.temp }}/box-codex-fixture.json
+            ${{ runner.temp }}/box-codex-build.json
+            ${{ runner.temp }}/box-codex-test.json
+          if-no-files-found: warn
+          retention-days: 30

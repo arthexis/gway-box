@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_id": "gway-001",
-  "inventory_sha256": "f9f75b0f80a4e3c87bcf1816b6212aa2f716052b85aa88709fd2a18106aec218",
+  "inventory_sha256": "ea48fad75a7cf26d3d104e4ba3ba2a1d6008a7f9254653ed696c5ddafe965f0f",
   "dependencies_sha256": "d9de3d86c0f1427b905210b6269792b2c79f462d432ab11646b1b472129f1159",
   "bindings": [
     {
@@ -128,6 +128,24 @@
       ],
       "unresolved": [
         "Confirm whether legacy/root ledger remains required, active or historical; no implied deletion or exclusion."
+      ]
+    },
+    {
+      "id": "remote-fault-history",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "basis": {
+        "kind": "historical-inventory"
+      },
+      "selectors": [
+        {
+          "id": "database",
+          "kind": "sqlite",
+          "path": "/var/lib/gway-fault-retention/faults.sqlite3"
+        }
+      ],
+      "unresolved": [
+        "Owner must verify the installed durable fault store and retention semantics; capture a standalone online SQLite snapshot, not live database bytes or journal history."
       ]
     },
     {

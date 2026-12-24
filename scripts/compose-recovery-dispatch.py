@@ -58,7 +58,7 @@ def source_inputs():
     inv, graph = (installed._parse(read("docs/recovery/gway-001." + kind + ".json"))
                   for kind in ("resources", "dependencies"))
     order = runtime.supervisor.contract.order_groups(inv, graph)
-    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 22)
+    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 23)
     names = ["root", "media", "group-adapters", *("group-" + key for key in order)]
     parts = {name: raw_hash(read("owners/components/" + name + ".py")) for name in names}
     provider = read("owners/recovery-provider.py")
@@ -177,8 +177,13 @@ def check_capacity(bundle, bindings, base, units):
         require(type(part["bytes"]) is int and part["bytes"] >= 0)
         projection = bundle["custody"]["target_projection"][volume]
         overlays = sum(row["volume"] == volume for row in bundle["plan"]["mappings"])
-        require(projection["entries"] >= part["entries"] + overlays)
-        require(projection["bytes"] >= part["bytes"])
+        extra_bytes=extra_entries=0
+        if volume=="root" and bundle["plan"]["schema_version"]==2:
+            row=bundle["plan"]["generation_evidence"]
+            extra_bytes=len(media.canonical(row["baseline"]))+len(media.canonical(row["runtime_manifest"]))+16384
+            extra_entries=5
+        require(projection["entries"] >= part["entries"] + overlays + extra_entries)
+        require(projection["bytes"] >= part["bytes"] + extra_bytes)
         require(projection["bytes"] + units[volume]*projection["entries"] +
                 review["target_reserve_bytes"] <= partition["size_bytes"])
     budget = runtime.system.ResourceBudget(**review["budget"])
@@ -218,10 +223,11 @@ def check_window(run, raw, now):
 
 
 def compose(review, data, now):
+    version=review.get("schema_version")
+    require(type(version) is int and version in (1,2) and review["box_id"] == BOX)
     fields(review, ("schema_version", "box_id", "source_sha256", "site_sha256", "inputs",
                     "paths", "owner_import_paths", "system_reviews", "custody", "enrollment",
-                    "base", "allocation_units", "mappings", "run"))
-    require(type(review["schema_version"]) is int and review["schema_version"] == 1 and review["box_id"] == BOX)
+                    "base", "allocation_units", "mappings", "run")+(("generation_evidence",) if version==2 else ()))
     fields(review["paths"], PATHS)
     fields(review["inputs"], INPUTS)
     fields(data, INPUTS)
@@ -251,6 +257,9 @@ def compose(review, data, now):
                   approval_sha256=digest(approval),
                   enrollment_sha256=media.digest(media.normalize_enrollment(bundle["enrollment"])))
     plan = bundle["plan"] = dict(**shared, base_sha256=digest(review["base"]), mappings=review["mappings"])
+    if version==2:
+        plan.update(schema_version=2,generation_evidence=review["generation_evidence"])
+        runtime.assembly.validate_plan(plan,enrollment=bundle["enrollment"],request_id=request)
     bundle["review"] = {**shared, **run, "request_id": request, "policy_sha256": raw_hash(raw),
                         "assembly_plan_sha256": digest(plan), "owner_runtime_sha256": installed._runtime_pin(bundle),
                         "owner_import_paths_sha256": digest(bundle["owner_import_paths"])}
@@ -274,7 +283,8 @@ def process(directory, pin, now, *, write=False):
     return {"status": "private-dispatch-draft" if write else "private-dispatch-checked",
             "dispatch_sha256": raw_hash(raw), "resource_count": len(bundle["inventory"]["resources"]),
             "group_count": len(bundle["inventory"]["groups"]), "owner_authenticated": False,
-            "capacity_observed": False, "admitted": False, "activation_authorized": False}
+            "capacity_observed": False, "admitted": False, "activation_authorized": False,
+            "generation_evidence_bound": bundle["plan"]["schema_version"]==2}
 
 
 def main(argv=None):

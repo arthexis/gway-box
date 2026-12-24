@@ -283,13 +283,15 @@ class GroupTests(unittest.TestCase):
                 stack.enter_context(self.guards[group][0](pins, self.deadline))
             yield
 
-    def verify_assembly(self):
+    def verify_assembly(self, tamper=None):
         target = self.base / "assembly"
         (target/"root").mkdir(parents=True)
         for group in self.order:
             for key in self.groups[group]:
                 source = self.base/"stage"/group/key/"restored"
                 (shutil.copytree if source.is_dir() else shutil.copyfile)(source, target/"root"/key)
+        if tamper is not None:
+            tamper(target/"root")
         for group in self.order:
             result = dict(request_id=self.request, plan_sha256=self.review["assembly_plan_sha256"])
             self.assertTrue(self.guards[group][1](target, result, self.deadline))
@@ -314,7 +316,7 @@ class GroupTests(unittest.TestCase):
     def test_nine_groups_real_selected_stage_and_assembly_checks(self):
         self.build()
         self.assertEqual(len(self.guards), 9)
-        self.assertEqual(len(self.bindings), 22)
+        self.assertEqual(len(self.bindings), 23)
         with self.hold():
             receipt = self.stage()
             self.assertEqual(receipt["status"], "selected-stage-verified")
@@ -468,6 +470,20 @@ class GroupTests(unittest.TestCase):
             self.stage()
             with self.assertRaises(ValueError):
                 self.verify_assembly()
+
+    def test_changed_codex_database_cannot_pass_assembly(self):
+        self.build()
+        with self.hold():
+            self.stage()
+            with self.assertRaises(ValueError):
+                self.verify_assembly(lambda root:(root/"codex-primary/item").write_bytes(b"changed"))
+
+    def test_fault_database_cannot_pass_assembly_with_sidecar(self):
+        self.build()
+        with self.hold():
+            self.stage()
+            with self.assertRaises(ValueError):
+                self.verify_assembly(lambda root:(root/"remote-fault-history/item-wal").write_bytes(b"sidecar"))
 
     def test_missing_site_or_changed_profile_rejected_before_compilation(self):
         for key in ("site", "group-adapters", "group-charging-recovery"):

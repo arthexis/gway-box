@@ -60,7 +60,7 @@ class PrivateSelectionTests(unittest.TestCase):
         original = copy.deepcopy(self.baseline)
         result, receipt = self.build(self.handoff)
         self.assertEqual(self.baseline, original)
-        self.assertEqual(len(result["bindings"]), 22)
+        self.assertEqual(len(result["bindings"]), 23)
         old = next(row for row in original["bindings"] if row["id"] == "kindle-state")
         new = next(row for row in result["bindings"] if row["id"] == "kindle-state")
         self.assertEqual(new["owner"], old["owner"])

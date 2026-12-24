@@ -134,8 +134,8 @@ class SQLiteSetTests(unittest.TestCase):
         self.stage.mkdir(mode=0o700)
         self.sources=[]
         self.binding={"method":"sqlite-discovery","basis":{"kind":"owner-source"},"selectors":[]}
-        for name in ("first","second"):
-            db=self.root/(name+".sqlite")
+        for name,extension in (("codex-dev",".db"),("faults",".sqlite3")):
+            db=self.root/(name+extension)
             with closing(sqlite3.connect(db)) as connection, connection:
                 connection.execute("CREATE TABLE example(value TEXT)")
                 connection.execute("INSERT INTO example VALUES (?)",(name,))
@@ -180,7 +180,7 @@ class SQLiteSetTests(unittest.TestCase):
         with patch.object(installed.selected.supervisor,"native_roundtrip",side_effect=capture) as call:
             with self.assertRaises(ValueError): self.capture()
             self.assertEqual(call.call_count,1)
-        self.assertFalse((self.stage/"restored/second").exists())
+        self.assertFalse((self.stage/"restored/faults").exists())
 
 
 if __name__=="__main__":

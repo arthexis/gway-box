@@ -70,18 +70,23 @@ class Rules:
 
 
 def sqlite_payloads(runtime, bindings, deadline, *, restored=None, outputs=None):
-    """Compare only offline native snapshots, never open a live SQLite store."""
+    """Compare all standalone offline snapshots, including owner-selected Codex sets."""
     import os
     import stat
     require((restored is None) != (outputs is None))
     result = {}
     for key, binding in bindings.items():
-        if binding["method"] != "sqlite" or not runtime.selected._native(binding):
+        if not (binding["method"]=="sqlite" and runtime.selected._native(binding) or
+                binding["method"]=="sqlite-discovery" and all(row["kind"]=="sqlite" for row in binding["selectors"])):
             continue
         labels = {row["id"] for row in binding["selectors"]}
         require(labels and len(labels) == len(binding["selectors"]))
         parts = {".": restored[key]} if restored is not None else outputs[key]
         require(set(parts) == labels or set(parts) == {"."})
+        if set(parts)=={"."}:
+            directory=Path(parts["."])
+            require(directory.is_dir() and not directory.is_symlink() and
+                    {entry.name for entry in directory.iterdir()}==labels)
         for label in sorted(labels):
             runtime.supervisor.remaining(deadline)
             require(Path(label).name == label and label not in ("", ".", ".."))
@@ -579,6 +584,13 @@ def build_authorities(bundle, *, runtime, profiles, site):
     checked = {}
     for name, build in profiles.items():
         key, members, requires, validate = build()
+        # Box's independently reviewed native SQLite supplement belongs to
+        # the same held Remote group. Preserve the upstream owner module's
+        # exact pin and projection API; only the explicit native binding is
+        # added, with its own approval and native snapshot verification.
+        if name=="remote-continuation" and "remote-fault-history" in groups[name]:
+            require("remote-fault-history" not in members)
+            members={**members,"remote-fault-history":("gway-remote","sqlite")}
         require(key == name and tuple(members) == groups[name] and requires == graph[name])
         require(all(resources[k] == spec for k, spec in members.items()))
         owner = build.owner_module

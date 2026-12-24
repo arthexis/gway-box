@@ -105,7 +105,7 @@ class ComposeTests(unittest.TestCase):
             self.assertFalse(output.exists())
             result = c.process(self.directory, pin, self.now, write=True)
         self.assertEqual(check["dispatch_sha256"], result["dispatch_sha256"])
-        self.assertEqual((result["group_count"], result["resource_count"]), (9, 22))
+        self.assertEqual((result["group_count"], result["resource_count"]), (9, 23))
         self.assertFalse(result["admitted"] or result["activation_authorized"] or result["owner_authenticated"])
         raw = output.read_bytes()
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
@@ -120,6 +120,65 @@ class ComposeTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             c.process(self.directory, pin, self.now, write=True)
         self.assertEqual(output.read_bytes(), raw)
+
+    def test_reviewed_scheduled_generation_is_pinned_and_budgeted(self):
+        request=c.check_window(self.review["run"],self.data["policy"],self.now)
+        spec=dict(schema_version=1,source_node=c.BOX,generation=request,scope="partial",
+            resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",kind="path",
+                        selector={"path":"opt/gway-box/scripts/snapshot-sqlite.py"},disposition="required")])
+        selection=json.loads(self.data["selection"])
+        sqlite={b["id"]:b for b in selection["bindings"] if b["method"] in ("sqlite","sqlite-discovery")}
+        for key,b in sqlite.items():
+            for selected in b["selectors"]:
+                path=Path(selected["path"]).relative_to("/").as_posix()
+                spec["resources"].append(dict(id=key+"-"+selected["id"],owner=b["owner"],category="databases",
+                    stage="offline",kind="sqlite",selector={"path":path},disposition="required"))
+        for mapping in self.review["mappings"]:
+            if mapping["resource"] in sqlite:
+                row=sqlite[mapping["resource"]]["selectors"][0]
+                mapping.update(source=row["id"],destination=Path(row["path"]).relative_to("/").as_posix())
+        baseline={**spec,"source_identity":dict(machine_sha256=A,root_uuid="old-root",boot_uuid="old-boot",
+                         root_partuuid="old-root-part",boot_partuuid="old-boot-part"),
+                  "spec_sha256":c.media.digest(spec),"resources":[{**row,"expected":None} for row in spec["resources"]]}
+        manifest={name:c.raw_hash((c.ROOT/name).read_bytes()) for name in c.package.RECOVERY_RUNTIME_FILES}
+        self.review.update(schema_version=2,generation_evidence=dict(baseline=baseline,baseline_sha256=c.media.digest(baseline),
+                           runtime_manifest=manifest,runtime_manifest_sha256=c.media.digest(manifest),
+                           parent_marker=None,parent_marker_sha256=None))
+        budget=self.review["run"]["budget"]["capacity_projection"]
+        budget["metadata_bytes"]=65536
+        bundle=c.compose(self.review,self.data,self.now)
+        self.assertEqual(bundle["plan"]["schema_version"],2)
+        self.assertEqual(bundle["plan"]["generation_evidence"]["baseline"]["generation"],request)
+        self.assertEqual(bundle["review"]["assembly_plan_sha256"],c.digest(bundle["plan"]))
+        self.assertFalse(c.installed._timer_plan(bundle,self.data["policy"],A,self.now)["activation_authorized"])
+        fault=next(row for row in self.review["mappings"] if row["resource"]=="remote-fault-history")
+        original=fault["destination"]
+        fault["destination"]="var/lib/wrong-fault-store.sqlite3"
+        with self.assertRaisesRegex(ValueError,"SQLite generation restore paths differ"):
+            c.compose(self.review,self.data,self.now)
+        fault["destination"]=original
+        sqlite_row=baseline["resources"].pop()
+        def reseal():
+            ss={k:baseline[k] for k in ("schema_version","source_node","generation","scope")}
+            ss["resources"]=[{k:v for k,v in row.items() if k!="expected"} for row in baseline["resources"]]
+            baseline["spec_sha256"]=c.media.digest(ss)
+            self.review["generation_evidence"]["baseline_sha256"]=c.media.digest(baseline)
+        reseal()
+        with self.assertRaisesRegex(ValueError,"SQLite generation baseline missing reviewed database"):
+            c.compose(self.review,self.data,self.now)
+        baseline["resources"].append(sqlite_row);reseal()
+        baseline["resources"].append(dict(id="codex-dev-missing",owner="gway-agent-ops",category="databases",
+            stage="offline",kind="sqlite",selector={"path":"home/arthe/.codex/codex-dev.db"},disposition="required",expected=None))
+        reseal()
+        with self.assertRaisesRegex(ValueError,"was not selected for snapshot"):
+            c.compose(self.review,self.data,self.now)
+        baseline["resources"].pop();reseal()
+        budget["metadata_bytes"]=4096
+        with self.assertRaises(ValueError): c.compose(self.review,self.data,self.now)
+        budget["metadata_bytes"]=65536
+        self.review["generation_evidence"]["baseline"]["source_identity"]["machine_sha256"]=B
+        self.review["generation_evidence"]["baseline_sha256"]=c.media.digest(baseline)
+        with self.assertRaises(ValueError): c.compose(self.review,self.data,self.now)
 
     def test_manual_needs_explicit_request_and_remaining_window(self):
         self.review["run"]["mode"] = "manual"

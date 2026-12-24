@@ -83,7 +83,9 @@ class SystemSnapshotTests(unittest.TestCase):
         import sqlite3
         import shutil
         bindings = {"mail-index": {"method":"sqlite","selectors":[{"kind":"sqlite","id":"db"}]}}
-        db = self.root/"db"
+        restored = self.root/"sqlite-restored"
+        restored.mkdir()
+        db = restored/"db"
         conn = sqlite3.connect(db)
         try:
             conn.execute("CREATE TABLE messages (id INTEGER)")
@@ -91,7 +93,12 @@ class SystemSnapshotTests(unittest.TestCase):
         finally:
             conn.close()
         expected = adapters.sqlite_payloads(runtime, bindings, self.deadline,
-                                             restored={"mail-index":self.root})
+                                             restored={"mail-index":restored})
+        unexpected=restored/"unreviewed.sqlite3"
+        unexpected.touch()
+        with self.assertRaises(ValueError):
+            adapters.sqlite_payloads(runtime, bindings, self.deadline, restored={"mail-index":restored})
+        unexpected.unlink()
         target = self.root/"receipts.sqlite3"
         shutil.copyfile(db, target)
         def observed():
