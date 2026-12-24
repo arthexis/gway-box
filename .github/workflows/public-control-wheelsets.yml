@@ -38,7 +38,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring
-          sudo mmdebstrap --mode=root --variant=minbase             --include=python3,python3-venv,python3-dev,ca-certificates,build-essential,pkg-config,libffi-dev,libssl-dev,libgpiod-dev,autoconf,automake,libtool             --aptopt='APT::Install-Recommends "false"'             bookworm "$RUNNER_TEMP/wheel-root"             'deb https://deb.debian.org/debian bookworm main'             'deb https://deb.debian.org/debian-security bookworm-security main'
+          install -m 0644 /usr/share/keyrings/debian-archive-keyring.gpg "$RUNNER_TEMP/box-debian-archive.gpg"
+          test -s "$RUNNER_TEMP/box-debian-archive.gpg"
+          sudo mmdebstrap --mode=root --variant=minbase \
+            --keyring="$RUNNER_TEMP/box-debian-archive.gpg" \
+            --include=python3,python3-venv,python3-dev,ca-certificates,build-essential,pkg-config,libffi-dev,libssl-dev,libgpiod-dev,autoconf,automake,libtool \
+            --aptopt='APT::Install-Recommends "false"' \
+            bookworm "$RUNNER_TEMP/wheel-root" \
+            'deb https://deb.debian.org/debian bookworm main' \
+            'deb https://deb.debian.org/debian-security bookworm-security main'
           sudo mkdir -p "$RUNNER_TEMP/wheel-root/work/sources" "$RUNNER_TEMP/wheel-root/work/out" "$RUNNER_TEMP/wheel-root/work/staging"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/wheel-root/work"
       - name: Collect exact public sources and locked package inputs
