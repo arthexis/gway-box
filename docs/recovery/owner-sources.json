@@ -13,7 +13,7 @@
   },
   "charging-recovery": {
     "blob": "05bc043c258989eac34ad8859cac2f8746def62a",
-    "commit": "a2501553a39ed8397545ba18da4ffa1a3b0394f0",
+    "commit": "f2adfc2796522078faed182f77b809ff04808d62",
     "repo": "ocpp-csms",
     "sha256": "9db33f1b55e8cce7af8b6f56d294c0d08e57c1d6578f451aa15b45fbba535b58"
   },

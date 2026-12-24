@@ -148,7 +148,8 @@ class IntegrationTests(unittest.TestCase):
     @contextlib.contextmanager
     def owner_scope(self,pins,**kwargs):
         self.events.append("owner-enter")
-        yield Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
+        self.owner_proof = Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
+        yield self.owner_proof
         self.events.append("owner-exit")
 
     def group_scope(self,name,directory,attempt,held):
@@ -304,7 +305,10 @@ class IntegrationTests(unittest.TestCase):
     def test_direct_git_and_generation_provenance_in_one_attempt(self):
         self.direct_git_fixture(generation=True)
 
-    def direct_git_fixture(self, *, generation):
+    def test_direct_lease_loss_after_assembly_cannot_reach_media(self):
+        self.direct_git_fixture(generation=False, lose_reservation=True)
+
+    def direct_git_fixture(self, *, generation, lose_reservation=False):
         import json
         import tempfile
         import test_git_layout
@@ -335,23 +339,31 @@ class IntegrationTests(unittest.TestCase):
             key = name + "_sha256"
             self.plan[key] = self.review[key] = c.digest(getattr(f,name))
         self.review["assembly_plan_sha256"] = c.digest(self.plan)
-        self.root_flags["git_source_reservation_held"] = True
         if generation:
             self.enable_generation()
         def replay(path,result):
             if result["status"] == "direct-candidate":
-                self.assertEqual(self.events.count("owner-enter"),2)
-                self.assertEqual(self.events.count("owner-exit"),1)
+                self.assertEqual(self.events.count("owner-enter"),1)
+                self.assertEqual(self.events.count("owner-exit"),0)
                 return (path/relative/"dirty").read_text()=="local"
-            return self.assembled(path,result)
+            result = self.assembled(path,result)
+            if lose_reservation:
+                self.owner_proof.values["operator_deploy_lock_held"] = False
+            return result
         self.kw["assembled_verifier"] = replay
         with tempfile.TemporaryDirectory(dir="/dev/shm") as dst:
             w.dst_root = Path(dst).resolve()
             info = w.dst_root.stat()
             with patch.object(c.card,"_target_mount", side_effect=lambda p,n,k,r:
                     (info.st_dev,info.st_ino) if k=="ext4" else (info.st_dev+9999,21)):
+                if lose_reservation:
+                    with self.assertRaises(c.Deferred):
+                        self.run_fixture()
+                    self.assertNotIn("media-enter", self.events)
+                    return
                 outcome = self.run_fixture()
                 self.assertEqual(outcome["status"],"candidate-offline-verified")
+            self.assertEqual(self.events.count("owner-exit"), 1)
             self.assertTrue((w.dst_root/"var/lib/recovery/state.db").is_file())
             if generation:
                 evidence = outcome["generation_evidence"]

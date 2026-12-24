@@ -322,7 +322,8 @@ class GuardTests(unittest.TestCase):
         pins = {key:self.review[key] for key in ("owner_runtime_sha256","enrollment_sha256",
                                                  "prior_generation_sha256")}
         pins["review_sha256"] = runtime.digest(self.review)
-        with patch.object(root,"_identity"), patch.object(root,"_power"):
+        with patch.object(root,"_identity"), patch.object(root,"_power"), \
+             patch.object(root,"_reviewed_policy",return_value={}):
             with self.assertRaises(ValueError):
                 with api["root_scope"](pins) as held:
                     self.assertTrue(held.recheck()["customer_impact_clear"])
@@ -462,7 +463,8 @@ class GuardTests(unittest.TestCase):
                 return component(path.stem[6:])
             builder = original(raw, path)
             if path.stem == "root":
-                builder.__globals__.update(_identity=lambda *a:None, _power=lambda *a:None)
+                builder.__globals__.update(_identity=lambda *a:None, _power=lambda *a:None,
+                                           _reviewed_policy=lambda *a:{})
             if path.stem == "media":
                 builder.__globals__["Custody"].hold = hold
             return builder

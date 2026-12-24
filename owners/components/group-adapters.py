@@ -323,6 +323,25 @@ class Group:
     def recheck(self):
         return self.check()
 
+    def verify_dispositions(self, rows, deadline):
+        # This proof is independently measured by the pinned system site
+        # authority. A digest in the policy alone is not evidence of a
+        # safe disposition and the adapter must not manufacture the flags.
+        require(self.name == "system-rebuild" and self.admission is not None and rows)
+        deadline = min(deadline, self.deadline)
+        self.check()
+        verify = getattr(self.admission, "verify_dispositions", None)
+        require(callable(verify))
+        expected = {"request_id": self.review["request_id"],
+                    "policy_sha256": self.review["policy_sha256"],
+                    "dispositions_sha256": self.runtime.digest(rows),
+                    "evidence": [{**row, "owner_verified": True} for row in rows]}
+        observed = verify(copy.deepcopy(rows), deadline)
+        require(type(observed) is dict and observed == expected and
+                all(row["owner_verified"] is True for row in observed["evidence"]))
+        self.check()
+        return True
+
     @contextmanager
     def scope(self, directory, attempt, held):
         require(not self.scoped and self.active is None and self.name not in self.sealed)

@@ -58,3 +58,26 @@ These checks supplement the existing normalized projections, independent
 admission proofs and assembly checks. A missing site, lease, input or
 approval blocks live use. Disposable tests do not establish operational
 acceptance. Keep private site code and dispatch separate from this release.
+
+### Client-only and direct-candidate admission
+
+The root guard re-reads the exact reviewed private policy and checks the live
+PostgreSQL package/filesystem role. Retained regular `conf.d` fragments are
+not an installed server or cluster; unknown or complete cluster configuration,
+live data and server binaries remain ineligible. CSMS independently commits
+its consumer inventory and verifies the isolated export/replay. For reviewed
+dispositions, the held system-site admission exposes
+`verify_dispositions(rows, deadline)`: the receipt binds the request ID,
+policy digest and disposition-list digest, and lists every exact row with
+`owner_verified: true` after independently checking its evidence and live
+scope. Missing, stale, or incomplete evidence defers; a policy hash by itself
+never certifies exclusion.
+
+For direct Git, the coordinator holds the actual Remote/AgentOps and operator
+deployment lease continuously from before the first source seal until after
+candidate verification, rather than requiring a root Boolean or releasing
+between staging and transfer. The root checks the original assembly and then
+only the exact writable custody pair, supplies the verified candidate root to
+the site projection, and rejects mismatched or repeated verification. The
+private site must independently measure the real target, including the Git
+portable seals and all other owner invariants.

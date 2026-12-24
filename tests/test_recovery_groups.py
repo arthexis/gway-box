@@ -159,6 +159,14 @@ class GroupTests(unittest.TestCase):
                     return dict(**pins, installed_identity_verified=True,
                                 owner_coverage_verified=True, customer_impact_clear=outer.live)
 
+                def verify_dispositions(self, rows, deadline):
+                    outer.assertEqual(group, "system-rebuild")
+                    return dict(request_id=pins["request_id"],
+                                policy_sha256=outer.review["policy_sha256"],
+                                dispositions_sha256=digest(rows),
+                                evidence=[{**row, "owner_verified":
+                                           getattr(outer, "disposition_live", True)} for row in rows])
+
                 def assembled_measurement(self, paths, result, deadline):
                     outer.assertEqual(set(paths), set(outer.groups[group]))
                     volume = (outer.target_root if result.get("status") == "direct-candidate"
@@ -499,6 +507,14 @@ class GroupTests(unittest.TestCase):
         self.add_system_sqlite()
         self.canonical_direct_candidate(tamper=False)
 
+    def test_client_only_disposition_owner_denial_blocks_candidate(self):
+        self.set_client_only_charging()
+        self.add_system_sqlite()
+        self.disposition_live = False
+        with self.assertRaises(ValueError):
+            self.canonical_direct_candidate(tamper=False)
+        self.assertFalse((self.base/"stage").exists())
+
     def test_canonical_root_rejects_changed_native_sqlite_on_direct_candidate(self):
         self.canonical_direct_candidate(tamper=True)
 
@@ -561,8 +577,17 @@ class GroupTests(unittest.TestCase):
                       assembly_sha256=digest(observed), boot_reference_verified=True,
                       production_last_good=False)
         verify = auth["assembled_verifier"]
+        client = "postgres" not in self.bindings
+        content = {"postgres_client_only": True, "dispositions": [
+            dict(path="/home/example/.cache/uv", reason="uv-cache", evidence_sha256=A)]} if client else {}
         with patch.object(principal, "_identity"), patch.object(principal, "_power"), \
-             patch.object(runtime.card, "assembly", return_value=observed), auth["root_scope"](pins):
+             patch.object(principal, "_reviewed_policy", return_value=content), \
+             patch.object(principal, "_client_only", return_value=True), \
+             patch.object(runtime.card, "assembly", return_value=observed), auth["root_scope"](pins) as held:
+            if client:
+                flags = held.recheck()
+                self.assertTrue(flags["postgres_client_only_verified"])
+                self.assertTrue(flags["disposition_evidence_verified"])
             direct_git = selected.DirectGit(self.bindings, self.bundle["plan"]["mappings"], None, ())
             self.stage(direct=direct_git)
             assembled = self.base / "assembly"
