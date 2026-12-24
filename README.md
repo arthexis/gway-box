@@ -60,6 +60,8 @@ See [P0 recovery design and inventory](docs/recovery/p0-design.md), [proposed po
 
 Use [backup audit](docs/recovery/completeness-audit.md) to compare a pinned pre-backup baseline with an offline candidate or live restored system. Separate PERFECT, INCOMPLETE and UNVERIFIED from copy/boot success; inspect media read-only without journal replay.
 
+See [generation provenance and self-contained staging](docs/recovery/generation-provenance.md) for media origin, baseline preservation and the runtime closure check.
+
 ## Offline-first boundary
 
 A prepared Box must be able to provision a fresh device or recover an existing
