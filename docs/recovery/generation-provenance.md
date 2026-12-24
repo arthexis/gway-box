@@ -88,12 +88,39 @@ backup, or boot claim. Retain the marker digest with the independent
 generation completion evidence. Subsequent assembly must include these
 bytes in its final candidate manifest, not append them after hashing.
 
+## Scheduled coordinator integration
+
+The offline private dispatch composer accepts review schema 2, with one
+additional `generation_evidence` object. The object contains the reviewed
+baseline JSON object and SHA256 of compact sorted canonical JSON, exact
+runtime manifest and canonical digest, and `parent_marker` (the exact UTF-8
+marker text) and `parent_marker_sha256` (both null if unavailable). The
+baseline's generation must equal the reviewed request ID, derived from the
+scheduled opportunity or explicit manual run, and bind the source node and
+root/boot identity. The runtime digest must equal the independent owner
+custody digest. Budget both the staged metadata and the assembled root
+projection. Legacy review/assembly schema 1 continues to operate without a
+new provenance claim; for the next verified generation, prepare a new schema
+2 review rather than reusing the elapsed one-shot dispatch.
+
+Before reservation and during custody checks, the coordinator compares the
+source baseline identities against uniquely mounted root and firmware on the
+same physical disk and the current machine ID. The actual source marker must
+match the reviewed exact digest if present; a missing, unreviewed or copied
+parent fails closed. The target is derived only from its existing enrolled
+partition IDs. The staged baseline and marker are written only after reviewed
+selected outputs are validated, before computing the assembled-tree hash.
+The assembly and completion receipts carry the resulting marker digest; the
+writer's normal exact manifest checks cover those bytes. These records are
+not proof of a physical boot. No scheduler is activated by composing a draft.
+
 ## Remaining #98 integration
 
-- Wire preparation and the baseline/owner evidence into the scheduled
-  coordinator before the final assembled-tree hash. Require the actual
-  snapshot set to match the resolved owner inventory (including the separate
-  durable fault store and the previously missed Codex DB).
+- Validate the actual snapshot set against the resolved owner inventory
+  (including the durable fault store and previously missed Codex DB), which
+  requires the private operating-site review and live readiness evidence.
+  The coordinator's existing SQLite snapshot/restore primitive remains the
+  owner-scoped mechanism; no raw-copy or silent omissions are authorized.
 - Ensure the installed timer plan is regenerated for the explicit next
   maintenance window and verified future occurrence; an elapsed one-shot
   timer is not readiness. The legacy supplement in backup history is not

@@ -23,6 +23,7 @@ def load(name):
 
 
 card = load("recovery-card-writer")
+generation = load("recovery-generation")
 selected = load("recovery-selected-stage")
 supervisor = selected.supervisor
 inv = supervisor.contract.inventory
@@ -245,6 +246,84 @@ def _copy_file(source,target,firmware,deadline):
     supervisor.tree.sync_dir(target.parent)
 
 
+PLAN_FIELDS=("schema_version","box_id","inventory_sha256","dependencies_sha256",
+             "selection_sha256","approval_sha256","base_sha256","enrollment_sha256","mappings")
+
+
+def validate_plan(plan, *, enrollment, request_id):
+    """Legacy v1 remains readable; v2 binds a generation to the reviewed run."""
+    version=plan.get("schema_version")
+    if type(version) is not int or version not in (1,2):
+        raise Deferred("unsupported assembly plan")
+    inv.fields(plan,PLAN_FIELDS+(("generation_evidence",) if version==2 else ()))
+    if version==1:
+        return None
+    row=plan["generation_evidence"]
+    a=generation.audit
+    a.exact(row,("baseline","baseline_sha256","parent_marker","parent_marker_sha256",
+                 "runtime_manifest","runtime_manifest_sha256"))
+    baseline=a.validate_baseline(row["baseline"])
+    raw=a.canonical(baseline)
+    generation.require(hashlib.sha256(raw).hexdigest()==row["baseline_sha256"] and
+                       baseline["generation"]==request_id and baseline["source_node"]==plan["box_id"])
+    source=baseline["source_identity"]
+    boot,root=card.media.normalize_enrollment(enrollment)["partitions"]
+    candidate={"machine_sha256":source["machine_sha256"],
+               "root_uuid":root["uuid"],"root_partuuid":root["partuuid"],
+               "boot_uuid":boot["uuid"],"boot_partuuid":boot["partuuid"]}
+    parent=None
+    if row["parent_marker"] is not None:
+        generation.require(type(row["parent_marker"]) is str)
+        parent_raw=row["parent_marker"].encode("utf8")
+        generation.require(len(parent_raw)<=generation.MAX_MARKER and
+                           hashlib.sha256(parent_raw).hexdigest()==row["parent_marker_sha256"])
+        parent=generation.validate_marker(json.loads(parent_raw,object_pairs_hook=a.pairs))
+        generation.require(parent["source_node"]==baseline["source_node"] and
+                           generation.same_media(parent["candidate_identity"],source))
+    else:
+        generation.require(row["parent_marker_sha256"] is None)
+    review=dict(schema_version=1,source_node=baseline["source_node"],generation=request_id,
+                parent_generation=parent["generation"] if parent else None,
+                source_identity=source,candidate_identity=candidate,baseline_sha256=row["baseline_sha256"],
+                parent_marker_sha256=row["parent_marker_sha256"],runtime_manifest=row["runtime_manifest"],
+                runtime_manifest_sha256=row["runtime_manifest_sha256"],
+                staging_root="/private-stage/root",staging_firmware="/private-stage/firmware")
+    generation.validate_review(review)
+    return review,raw,baseline,parent
+
+
+def verify_generation_source(plan, enrollment, request_id, observation, *, tree=None):
+    evidence=validate_plan(plan,enrollment=enrollment,request_id=request_id)
+    if evidence is None:
+        return
+    review,_,_,parent=evidence
+    tree=tree or generation.audit.Tree(Path("/"),Path("/boot/firmware"))
+    rows=card.media.flatten(observation)
+    roots=[(row,disk) for row,disk,_ in rows if "/" in row["mountpoints"]]
+    boots=[(row,disk) for row,disk,_ in rows if "/boot/firmware" in row["mountpoints"]]
+    if len(roots)!=1 or len(boots)!=1 or roots[0][1]!=boots[0][1] or roots[0][0]["fstype"]!="ext4" or boots[0][0]["fstype"]!="vfat":
+        raise Deferred("source root and boot topology differs")
+    root,boot=roots[0][0],boots[0][0]
+    observed=dict(machine_sha256=hashlib.sha256(tree.read("etc/machine-id",256).strip()).hexdigest(),
+                  root_uuid=root["uuid"],root_partuuid=root["partuuid"],
+                  boot_uuid=boot["uuid"],boot_partuuid=boot["partuuid"])
+    generation.audit.validate_identity(observed)
+    for part in (root,boot):
+        for key in ("uuid","partuuid"):
+            if sum((row[key] or "").lower()==part[key].lower() for row,_,_ in rows)!=1:
+                raise Deferred("source partition identity duplicated")
+    if not generation.same_media(observed,review["source_identity"]):
+        raise Deferred("generation baseline does not belong to mounted source")
+    if tree.exists(generation.MARKER):
+        meta=tree.meta(generation.MARKER)
+        raw=tree.read(generation.MARKER,generation.MAX_MARKER)
+        if (parent is None or meta["type"]!="file" or meta["mode"]!=0o600 or meta["uid"]!=os.geteuid()
+                or hashlib.sha256(raw).hexdigest()!=review["parent_marker_sha256"]):
+            raise Deferred("source generation marker differs")
+    elif parent is not None:
+        raise Deferred("reviewed source generation marker unavailable")
+
+
 def assemble(destination, *, stage, execution_sha256, pins, inventory, dependencies, plan,
              plan_sha256, base_root, base_firmware, enrollment, deadline, guard,
              copy_tree=_copy_tree):
@@ -252,10 +331,8 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     if digest(plan)!=sha(plan_sha256):
         raise Deferred("assembly plan not authenticated")
     plan=json.loads(supervisor.canonical_json(plan),object_pairs_hook=inv.unique_pairs)
-    inv.fields(plan,("schema_version","box_id","inventory_sha256","dependencies_sha256",
-                     "selection_sha256","approval_sha256","base_sha256","enrollment_sha256","mappings"))
-    if (type(plan["schema_version"]) is not int or plan["schema_version"]!=1
-            or plan["box_id"]!=inventory["box_id"] or plan["inventory_sha256"]!=digest(inventory)
+    validate_plan(plan,enrollment=enrollment,request_id=pins["request_id"])
+    if (plan["box_id"]!=inventory["box_id"] or plan["inventory_sha256"]!=digest(inventory)
             or plan["dependencies_sha256"]!=digest(dependencies)
             or plan["selection_sha256"]!=pins["selection_sha256"] or plan["approval_sha256"]!=pins["approval_sha256"]
             or plan["enrollment_sha256"]!=card.media.digest(card.media.normalize_enrollment(enrollment))):
@@ -350,9 +427,18 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     if {"root":card.manifest(base_root,firmware=False,deadline=deadline),
         "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}!=base:
         raise Deferred("base changed during assembly")
+    prepared=None
+    if plan["schema_version"]==2:
+        check()
+        reviewed,raw,baseline,parent=validate_plan(plan,enrollment=enrollment,request_id=pins["request_id"])
+        reviewed.update(staging_root=str(roots["root"]),staging_firmware=str(roots["firmware"]))
+        prepared=generation.prepare_verified(roots["root"],roots["firmware"],reviewed,plan_sha256,raw,baseline,parent)
+        check()
     actual=card.assembly(roots["root"],roots["firmware"],enrollment,deadline)
     check()
     outcome={"schema_version":1,**pins,"execution_sha256":execution_sha256,"plan_sha256":plan_sha256,
              "assembly_sha256":digest(actual),"status":"assembled-selected-candidate",
              "boot_reference_verified":True,"boot_tested":False,"production_last_good":False}
+    if prepared is not None:
+        outcome["generation_evidence"]=prepared
     return {**outcome,"receipt_sha256":supervisor.write_receipt(destination,"receipt.json",outcome)}

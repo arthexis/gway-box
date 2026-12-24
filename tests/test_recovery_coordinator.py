@@ -192,6 +192,67 @@ class IntegrationTests(unittest.TestCase):
     def run_fixture(self):
         return c._execute(**self.kw,review_sha256=c.digest(self.review))
 
+    def enable_generation(self):
+        a=c.assembly.generation.audit
+        root=self.w.root
+        machine=b"fixture-machine"
+        (root/"etc/machine-id").write_bytes(machine+b"\n")
+        source=dict(machine_sha256=hashlib.sha256(machine).hexdigest(),root_uuid="old-root",
+                    boot_uuid="old-boot",root_partuuid="old-root-part",boot_partuuid="old-boot-part")
+        manifest={}
+        for name in c.assembly.generation.MIN_RUNTIME:
+            path=root/"opt/gway-box"/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(name.encode())
+            manifest[name]=hashlib.sha256(name.encode()).hexdigest()
+        spec=dict(schema_version=1,source_node="gway-001",generation=self.review["request_id"],scope="partial",
+                  resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",
+                       kind="path",selector={"path":"opt/gway-box/scripts/snapshot-sqlite.py"},disposition="required")])
+        baseline={**spec,"source_identity":source,"spec_sha256":a.digest(spec),
+                  "resources":[{**spec["resources"][0],"expected":None}]}
+        self.plan.update(schema_version=2,generation_evidence=dict(baseline=baseline,baseline_sha256=a.digest(baseline),
+                         parent_marker=None,parent_marker_sha256=None,runtime_manifest=manifest,
+                         runtime_manifest_sha256=a.digest(manifest)))
+        self.refresh_generation_base()
+        children=self.observation["blockdevices"][0]["children"]
+        children[0].update(fstype="ext4",uuid=source["root_uuid"],partuuid=source["root_partuuid"])
+        children.append(dict(children[0],path="/dev/mmcblk0p1",**{"maj:min":"179:1"},fstype="vfat",
+                    uuid=source["boot_uuid"],partuuid=source["boot_partuuid"],mountpoints=["/boot/firmware"]))
+        check=c.assembly.verify_generation_source
+        tree=a.Tree(root,self.w.firmware)
+        patcher=patch.object(c.assembly,"verify_generation_source",side_effect=lambda *args:check(*args,tree=tree))
+        patcher.start();self.addCleanup(patcher.stop)
+
+    def refresh_generation_base(self):
+        self.plan["base_sha256"]=c.digest({"root":c.card.manifest(self.w.root,firmware=False,deadline=time.monotonic()+30),
+            "firmware":c.card.manifest(self.w.firmware,firmware=True,deadline=time.monotonic()+30)})
+        self.review["assembly_plan_sha256"]=c.digest(self.plan)
+
+    def test_generation_evidence_is_sealed_and_copied(self):
+        self.enable_generation()
+        outcome=self.run_fixture()
+        generation=c.assembly.generation
+        result=outcome["generation_evidence"]
+        self.assertEqual(result["status"],"generation-evidence-prepared")
+        raw=(self.w.dst_root/generation.MARKER).read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),result["marker_sha256"])
+        self.assertEqual(hashlib.sha256((self.w.dst_root/generation.BASELINE).read_bytes()).hexdigest(),result["baseline_sha256"])
+        self.assertFalse(outcome["boot_tested"])
+
+    def test_generation_wrong_source_never_captures_or_writes(self):
+        self.enable_generation()
+        self.observation["blockdevices"][0]["children"][0]["uuid"]="different-source"
+        with self.assertRaises(ValueError):self.run_fixture()
+        self.assertNotIn("owner-enter",self.events)
+        self.assertNotIn("write",self.events)
+
+    def test_generation_missing_helper_never_reaches_media(self):
+        self.enable_generation()
+        (self.w.root/"opt/gway-box/scripts/snapshot-sqlite.py").unlink()
+        self.refresh_generation_base()
+        with self.assertRaises((ValueError,OSError)):self.run_fixture()
+        self.assertNotIn("media-enter",self.events)
+
     @unittest.skipUnless(Path("/usr/bin/rsync").is_file(), "requires rsync")
     def test_single_reader_incremental_offline_receipt(self):
         self.prior = None

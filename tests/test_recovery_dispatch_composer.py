@@ -121,6 +121,32 @@ class ComposeTests(unittest.TestCase):
             c.process(self.directory, pin, self.now, write=True)
         self.assertEqual(output.read_bytes(), raw)
 
+    def test_reviewed_scheduled_generation_is_pinned_and_budgeted(self):
+        request=c.check_window(self.review["run"],self.data["policy"],self.now)
+        spec=dict(schema_version=1,source_node=c.BOX,generation=request,scope="partial",
+            resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",kind="path",
+                        selector={"path":"opt/gway-box/scripts/snapshot-sqlite.py"},disposition="required")])
+        baseline={**spec,"source_identity":dict(machine_sha256=A,root_uuid="old-root",boot_uuid="old-boot",
+                         root_partuuid="old-root-part",boot_partuuid="old-boot-part"),
+                  "spec_sha256":c.media.digest(spec),"resources":[{**spec["resources"][0],"expected":None}]}
+        manifest={name:c.raw_hash((c.ROOT/name).read_bytes()) for name in c.package.RECOVERY_RUNTIME_FILES}
+        self.review.update(schema_version=2,generation_evidence=dict(baseline=baseline,baseline_sha256=c.media.digest(baseline),
+                           runtime_manifest=manifest,runtime_manifest_sha256=c.media.digest(manifest),
+                           parent_marker=None,parent_marker_sha256=None))
+        budget=self.review["run"]["budget"]["capacity_projection"]
+        budget["metadata_bytes"]=65536
+        bundle=c.compose(self.review,self.data,self.now)
+        self.assertEqual(bundle["plan"]["schema_version"],2)
+        self.assertEqual(bundle["plan"]["generation_evidence"]["baseline"]["generation"],request)
+        self.assertEqual(bundle["review"]["assembly_plan_sha256"],c.digest(bundle["plan"]))
+        self.assertFalse(c.installed._timer_plan(bundle,self.data["policy"],A,self.now)["activation_authorized"])
+        budget["metadata_bytes"]=4096
+        with self.assertRaises(ValueError): c.compose(self.review,self.data,self.now)
+        budget["metadata_bytes"]=65536
+        self.review["generation_evidence"]["baseline"]["source_identity"]["machine_sha256"]=B
+        self.review["generation_evidence"]["baseline_sha256"]=c.media.digest(baseline)
+        with self.assertRaises(ValueError): c.compose(self.review,self.data,self.now)
+
     def test_manual_needs_explicit_request_and_remaining_window(self):
         self.review["run"]["mode"] = "manual"
         with self.assertRaises(ValueError):

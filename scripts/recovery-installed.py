@@ -209,6 +209,18 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             or review.get("selection_sha256")!=digest(selection) or review.get("assembly_plan_sha256")!=digest(bundle["plan"])
             or review.get("enrollment_sha256")!=coordinator.card.media.digest(coordinator.card.media.normalize_enrollment(bundle["enrollment"]))):
         raise Deferred("private review content differs")
+    evidence=coordinator.assembly.validate_plan(bundle["plan"],enrollment=bundle["enrollment"],request_id=review["request_id"])
+    if evidence is not None:
+        if bundle["schema_version"]!=2:
+            raise Deferred("generation evidence requires installed owner custody")
+        generation,raw,baseline,parent=evidence
+        if (generation["runtime_manifest_sha256"]!=bundle["custody"]["runtime_manifest_sha256"] or
+                generation["source_identity"]["machine_sha256"]!=bundle["custody"]["machine_id_sha256"]):
+            raise Deferred("generation evidence and owner custody differ")
+        projection=review["budget"]["capacity_projection"]
+        minimum=len(raw)+len(coordinator.assembly.generation.audit.canonical(generation["runtime_manifest"]))+16384
+        if projection["metadata_bytes"]<minimum or projection["metadata_inodes"]<6:
+            raise Deferred("generation evidence staging budget unavailable")
     policy=selected.schedule.policy_module.parse(policy_raw)
     selected.schedule.policy_module.validate(policy)
     if single != (policy["storage"]["generation_strategy"] == "single-reader"):

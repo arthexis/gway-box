@@ -200,11 +200,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 or (adapter.owner,adapter.method,adapter.binding_sha256)!=(row["owner"],row["method"],digest(row))):
             raise Deferred("owner adapter review differs")
     # Reject invalid or mismatched assembly plans before any owner effects.
-    selected.inv.fields(plan,("schema_version","box_id","inventory_sha256","dependencies_sha256",
-             "selection_sha256","approval_sha256","base_sha256","enrollment_sha256","mappings"))
-    if (type(plan["schema_version"]) is not int or plan["schema_version"]!=1
-            or any(plan[k]!=exact[k] for k in ("box_id","inventory_sha256","dependencies_sha256",
-                        "selection_sha256","approval_sha256","enrollment_sha256"))):
+    assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
+    if any(plan[k]!=exact[k] for k in ("box_id","inventory_sha256","dependencies_sha256",
+                        "selection_sha256","approval_sha256","enrollment_sha256")):
         raise Deferred("assembly review differs")
     selected._sha(plan["base_sha256"])
     # The independently pinned base, state and workspace may not overlap.
@@ -238,7 +236,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 raise Deferred("staging budget not held")
             return value
         root_evidence=check()
-        device=card.media.match(enrollment,observe(deadline))
+        observation=observe(deadline)
+        device=card.media.match(enrollment,observation)
+        assembly.verify_generation_source(plan,enrollment,request,observation)
         protected=tuple(sorted({v[k] for v in device["protected_devices"].values()
                                 for k in ("disk_number","mounted_number")}))
         partitions=tuple(device["partition_device_numbers"])
@@ -258,7 +258,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             return True
         def unmounted():
             stable_root()
-            card.media.recheck(device,enrollment,observe(deadline))
+            observation=observe(deadline)
+            card.media.recheck(device,enrollment,observation)
+            assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
         unmounted()
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
@@ -340,6 +342,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
                 base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted)
+        if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
+            raise Deferred("sealed generation evidence unavailable")
         if assembled_verifier(attempt/"assembly",MappingProxyType(dict(assembled))) is not True:
             raise Deferred("assembled owner restoration not verified")
         unmounted()
@@ -406,6 +410,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                  "boot_tested":False,"production_last_good":False}
         if single:
             outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
+        if plan["schema_version"]==2:
+            outcome["generation_evidence"]=assembled["generation_evidence"]
         supervisor.write_receipt(attempt,"verification.json",outcome)
     # Not terminal until all held owner boundaries exited normally.
     supervisor.remaining(deadline)

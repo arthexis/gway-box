@@ -162,19 +162,32 @@ def prepare(root,firmware,review,review_pin,baseline_path,*,parent_marker=None,n
     previous generation; only create the reserved private evidence directory.
     """
     validate_review(review)
+    raw,b=read_baseline(baseline_path,review["baseline_sha256"])
+    parent=None
+    if review["parent_generation"] is not None:
+        require(parent_marker is not None)
+        parent=validate_marker(audit.read_pinned(parent_marker,review["parent_marker_sha256"]))
+    else:require(parent_marker is None)
+    return prepare_verified(root,firmware,review,review_pin,raw,b,parent,now=now)
+
+
+def prepare_verified(root,firmware,review,review_pin,raw,b,parent,*,now=None):
+    """Use already authenticated baseline/parent evidence from the reviewed run."""
+    validate_review(review)
     root,firmware=private_stage(root),private_stage(firmware)
     require(str(root)==review["staging_root"] and str(firmware)==review["staging_firmware"])
     require(root!=firmware and root not in firmware.parents and firmware not in root.parents)
     tree=audit.Tree(root,firmware)
-    raw,b=read_baseline(baseline_path,review["baseline_sha256"])
+    require(hashlib.sha256(raw).hexdigest()==review["baseline_sha256"] and
+            audit.validate_baseline(json.loads(raw,object_pairs_hook=audit.pairs))==b)
     require(b["generation"]==review["generation"] and b["source_node"]==review["source_node"] and
             same_media(b["source_identity"],review["source_identity"]))
     if review["parent_generation"] is not None:
-        require(parent_marker is not None)
-        parent=validate_marker(audit.read_pinned(parent_marker,review["parent_marker_sha256"]))
+        require(parent is not None)
+        validate_marker(parent)
         require(parent["generation"]==review["parent_generation"] and
                 same_media(parent["candidate_identity"],review["source_identity"]))
-    else:require(parent_marker is None)
+    else:require(parent is None)
     require(audit.boot_references(tree,review["candidate_identity"]) is True)
     require(hashlib.sha256(tree.read("etc/machine-id",256).strip()).hexdigest()==review["candidate_identity"]["machine_sha256"])
     checked_runtime(tree,review["runtime_manifest"])
