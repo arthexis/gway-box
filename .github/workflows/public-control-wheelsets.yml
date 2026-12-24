@@ -1,0 +1,79 @@
+name: Public control wheelsets (Bookworm ARM64)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/public-control-wheelsets.yml'
+      - 'scripts/build-public-control-wheelsets.py'
+      - 'manifests/public-control-wheelsets.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bookworm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/ocpp-csms
+          ref: b1408f8c5d464c45bd21a5960ed295bfaba46823
+          path: acquisition/ocpp-csms
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/ocpp-reports
+          ref: 5af39607d1530ef23a4be53cb1103fd0e27cb288
+          path: acquisition/ocpp-reports
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-rfid
+          ref: 5a4502d7f620d35e921787b0a765c4023b17e81a
+          path: acquisition/gway-rfid
+          persist-credentials: false
+      - name: Build disposable native Bookworm environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring
+          sudo mmdebstrap --mode=root --variant=minbase             --include=python3,python3-venv,python3-dev,ca-certificates,build-essential,pkg-config,libffi-dev,libssl-dev,libgpiod-dev,autoconf,automake,libtool             --aptopt='APT::Install-Recommends "false"'             bookworm "$RUNNER_TEMP/wheel-root"             'deb https://deb.debian.org/debian bookworm main'             'deb https://deb.debian.org/debian-security bookworm-security main'
+          sudo mkdir -p "$RUNNER_TEMP/wheel-root/work/sources" "$RUNNER_TEMP/wheel-root/work/out" "$RUNNER_TEMP/wheel-root/work/staging"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/wheel-root/work"
+      - name: Collect exact public sources and locked package inputs
+        run: |
+          cp manifests/public-control-wheelsets.json scripts/build-public-control-wheelsets.py "$RUNNER_TEMP/wheel-root/work/"
+          python3 - <<'PY'
+          import hashlib,json,os,subprocess,tarfile
+          from pathlib import Path
+          work=Path(os.environ["RUNNER_TEMP"])/"wheel-root/work"
+          lock=json.loads((work/"public-control-wheelsets.json").read_text())
+          for name,entry in lock["components"].items():
+              src=Path("acquisition")/name
+              assert subprocess.check_output(["git","-C",str(src),"rev-parse","HEAD"],text=True).strip()==entry["revision"]
+              archive=work/"sources"/(name+".tar")
+              with archive.open("xb") as dst:
+                  subprocess.run(["git","-C",str(src),"archive","--format=tar",entry["revision"]],stdout=dst,check=True)
+              target=work/"sources"/name
+              target.mkdir(mode=0o700)
+              subprocess.run(["tar","-xf",str(archive),"-C",str(target),"--no-same-owner","--no-same-permissions"],check=True)
+              with archive.open("rb") as f:
+                  digest=hashlib.file_digest(f,"sha256").hexdigest()
+              (work/"sources"/(name+".source.json")).write_text(json.dumps({"revision":entry["revision"],"archive_sha256":digest}))
+          PY
+      - name: Acquire and pin native Python 3.11 wheels
+        run: |
+          root="$RUNNER_TEMP/wheel-root"
+          sudo chroot --userspec="$(id -u):$(id -g)" "$root" /usr/bin/env HOME=/work PATH=/usr/bin:/bin             /bin/sh -ec 'cd /work; python3 -m venv acquisition-venv; acquisition-venv/bin/python build-public-control-wheelsets.py acquire --lock /work/public-control-wheelsets.json --sources /work/sources --output /work/out'
+      - name: Independently install wheelsets without network or device access
+        run: |
+          root="$RUNNER_TEMP/wheel-root"
+          sudo unshare --net -- chroot --userspec="$(id -u):$(id -g)" "$root" /usr/bin/env HOME=/work PATH=/usr/bin:/bin             /bin/sh -ec 'cd /work; /usr/bin/python3 build-public-control-wheelsets.py verify --lock /work/public-control-wheelsets.json --output /work/out --staging /work/staging'
+          cp "$root/work/public-control-wheelsets.json" "$root/work/out/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-control-wheelsets-bookworm-arm64-candidate
+          path: ${{ runner.temp }}/wheel-root/work/out/
+          retention-days: 5
+          if-no-files-found: error
