@@ -1,0 +1,83 @@
+"""One-way publication with a fake local receiver and monotonic clock."""
+import json
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+from test_recovery_coordinator import c
+
+notices = c.notices
+
+
+class NoticeTests(unittest.TestCase):
+    def test_coalescing_refresh_terminal_and_eof(self):
+        for terminal, event in (("verified", "completed"), ("failed", "failed"),
+                                ("interrupted", "failed"), (None, None)):
+            with self.subTest(terminal=terminal):
+                calls = []
+                now = [100]
+                def wait(r, w, x, timeout):
+                    now[0] += timeout
+                    return (r if now[0] in (130, 220) and timeout else [], [], [])
+                records = (json.dumps([terminal, None, None]) + "\n").encode() if terminal else b""
+                with patch.object(notices.select, "select", side_effect=wait), patch.object(
+                        os, "read", side_effect=[b'["copy",null,null]\n["check",1,9]\n', records]):
+                    notices.serve(0, "gway-001", "a"*32, 30, 100,
+                                  lambda *args: calls.append(args), lambda: now[0])
+                cues = [args[2] for args in calls if args[0] == "sound"]
+                self.assertEqual(cues, ["backup-started"] + (["backup-"+event] if event else []))
+                docs = [json.loads(args[2]) for args in calls if args[0] == "lcd"]
+                self.assertEqual([d["subject"]["phase"] for d in docs],
+                                 ["prepare", "check", "check", "check"] + ([terminal] if event else []))
+                self.assertEqual({d["episode_id"] for d in docs}, {"a"*32})
+                self.assertEqual(docs[0]["expires_in"], 90)
+                self.assertEqual(docs[-1]["expires_in"], 30 if event else 90)
+
+    def test_duplicate_boundaries_and_pipe_pressure(self):
+        user = Mock(pw_uid=1001, pw_gid=1001, pw_dir="/home/fixture")
+        review = dict(selected_user="fixture", request_id="r"*32, box_id="gway-001")
+        with patch.dict(os.environ, GWAY_BOX_LCD="1"), patch.object(
+                notices.pwd, "getpwnam", return_value=user), patch.object(
+                notices.subprocess, "Popen") as spawn, patch.object(os, "set_blocking"), patch.object(
+                os, "write", side_effect=BlockingIOError) as write:
+            episode = notices.Episode()
+            episode.start(review)
+            episode.start(review)
+            episode.phase("check", 5)
+            episode.advance(4)
+            episode.advance(-1)
+            self.assertEqual(episode.done, 4)
+            episode.advance(2)
+            self.assertIsNone(episode.total)
+            episode.finish("failed")
+            episode.finish("verified")
+            episode.phase("copy")
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.kwargs["user"], 1001)
+            self.assertEqual(spawn.call_args.kwargs["env"]["GWAY_LCD_SOUND_FORCE_LOCAL"], "1")
+            self.assertEqual(json.loads(write.call_args.args[1])[0], "failed")
+
+    def test_no_provider(self):
+        with patch.object(notices.subprocess, "Popen", side_effect=FileNotFoundError):
+            notices.publish("gway-001", "a"*32, 30, 0, ("prepare", None, None), start=True)
+
+    @unittest.skipIf(os.getuid() == 0, "worker deliberately rejects root")
+    def test_worker_uses_local_commands_and_terminates(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as home:
+            commands = Path(home) / ".local/bin"
+            commands.mkdir(parents=True)
+            for name in ("lcd", "sound"):
+                entry = commands / name
+                entry.write_text('#!/bin/sh\nprintf "%s\\n" "$2" >> "$HOME/trace"\n')
+                entry.chmod(0o700)
+            subprocess.run([notices.sys.executable, "-I", "-B", notices.__file__,
+                            "gway-001", "a"*32, "30", str(notices.time.monotonic())],
+                           input=b'["verified",null,null]\n',
+                           env={"HOME": home, "PATH": "/usr/bin:/bin"}, timeout=5, check=True)
+            first, start, last, end = (Path(home)/"trace").read_text().splitlines()
+            self.assertEqual([start, end], ["backup-started", "backup-completed"])
+            self.assertEqual([json.loads(first)["state"], json.loads(last)["state"]],
+                             ["active", "completed"])

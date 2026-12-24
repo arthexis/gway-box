@@ -85,7 +85,7 @@ def _xattrs(path):
     return result
 
 
-def _file_hash(path, before, deadline):
+def _file_hash(path, before, deadline, progress=None):
     h, count = hashlib.sha256(), 0
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -100,14 +100,16 @@ def _file_hash(path, before, deadline):
             if count > before.st_size:
                 raise Deferred("tree file changed")
             h.update(block)
+            if progress:
+                progress.advance(len(block))
         if count != before.st_size or _stamp(os.fstat(stream.fileno())) != _stamp(before):
             raise Deferred("tree file changed")
     return h.hexdigest()
 
 
-def manifest(path, *, firmware, deadline, allow_empty_lost_found=False):
+def manifest(path, *, firmware, deadline, allow_empty_lost_found=False, progress=None):
     return _manifest(path, firmware=firmware, deadline=deadline,
-                     allow_empty_lost_found=allow_empty_lost_found, delegated=())
+                     allow_empty_lost_found=allow_empty_lost_found, delegated=(), progress=progress)
 
 
 def worktree_manifest(path, *, deadline):
@@ -117,7 +119,7 @@ def worktree_manifest(path, *, deadline):
                      allow_empty_lost_found=False, delegated=("state", "devices"))
 
 
-def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated):
+def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None):
     """Hash actual payloads incrementally, including root metadata and links.
 
     FAT has no Unix xattrs/ACLs/ownership. Compare exact paths/types/contents,
@@ -170,7 +172,7 @@ def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated):
             size += before.st_size
             if size > MAX_BYTES:
                 raise Deferred("candidate byte bound exceeded")
-            row.update(kind="file", bytes=before.st_size, sha256=_file_hash(node, before, deadline))
+            row.update(kind="file", bytes=before.st_size, sha256=_file_hash(node, before, deadline, progress))
             if before.st_nlink > 1:
                 if firmware:
                     raise Deferred("FAT hardlinks unsupported")
@@ -407,7 +409,7 @@ def required_flags(single):
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False):
+                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, progress=None):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
@@ -521,6 +523,8 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
             check()
         require_empty_capacity()
         check()
+    if progress:
+        progress.phase("copy")
     for source, target, is_firmware in ((root, target_root, False), (firmware, target_firmware, True)):
         check()
         if not single_reader:
@@ -533,9 +537,14 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         sync(target)
         check()
     # Verify actual destination bytes and metadata, not command exit status.
-    observed = {"root": manifest(target_root, firmware=False, deadline=deadline, allow_empty_lost_found=True),
-                "firmware": manifest(target_firmware, firmware=True, deadline=deadline),
+    if progress:
+        progress.phase("check", expected["root"]["bytes"] + expected["firmware"]["bytes"])
+    observed = {"root": manifest(target_root, firmware=False, deadline=deadline,
+                                 allow_empty_lost_found=True, progress=progress),
+                "firmware": manifest(target_firmware, firmware=True, deadline=deadline, progress=progress),
                 "enrollment_sha256": pins["enrollment_sha256"]}
+    if progress:
+        progress.phase("recheck")
     if observed != expected or assembly(root, firmware, enrollment, deadline) != expected:
         raise Deferred("candidate copy or assembled source verification failed")
     boot_references(target_root, target_firmware, enrollment)

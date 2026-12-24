@@ -25,6 +25,7 @@ def load(name):
     return module
 
 
+notices = load("recovery-notices")
 selected = load("recovery-selected-stage")
 assembly = load("recovery-assembly")
 card = assembly.card
@@ -103,7 +104,19 @@ def restoration_binding(review, dispatch_sha256):
             "review_sha256":digest(review),"owner_runtime_sha256":review["owner_runtime_sha256"]}
 
 
-def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection,
+def _execute(**kwargs):
+    episode = notices.Episode()
+    try:
+        result = _transaction(episode=episode, **kwargs)
+    except BaseException as exc:
+        episode.finish("failed" if isinstance(exc, Exception) else "interrupted")
+        raise
+    episode.finish("verified" if result["status"] == "candidate-offline-verified"
+                   and result["offline_fs_check_verified"] is True else "failed")
+    return result
+
+
+def _transaction(*, episode, state, workspace, policy_raw, inventory, dependencies, selection,
              approval, plan, enrollment, base_root, base_firmware, review, review_sha256,
              root_scope, media_scope, assembled_verifier, group_scope_factory,
              verifiers, owner_adapters, owner_import_paths, package_scope, owner_scope,
@@ -302,6 +315,7 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                 active.append(held)
                 try:
                     held.recheck()
+                    episode.start(review)
                     yield held
                     held.recheck()
                 finally:
@@ -317,9 +331,11 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                 request_id=request,estimated_seconds=min(capture,int(supervisor.remaining(deadline))),
                 minimum_free_bytes=budget.required_bytes,admission=admit,
                 scopes={g:lambda d,a,g=g:group_scope(g,d,a) for g in groups},
-                verifiers=verifiers,owner_adapters=owner_adapters,selected_user=review["selected_user"])
+                verifiers=verifiers,owner_adapters=owner_adapters,selected_user=review["selected_user"],
+                progress=episode)
         execution=result["execution_receipt_sha256"]
         unmounted()
+        episode.phase("assemble")
         assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
@@ -365,7 +381,8 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
                     mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
                     partition_device_numbers=partitions,protected_device_numbers=protected,
                     prior_devno=prior,single_reader=single,proof=proof,timeout=int(supervisor.remaining(deadline)),
-                    reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],**replacement)
+                    reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],
+                    progress=episode,**replacement)
             proof.recheck()
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
@@ -377,6 +394,7 @@ def _execute(*, state, workspace, policy_raw, inventory, dependencies, selection
         candidate_raw=supervisor.contract.bundle.read_regular(candidate_dir,"receipt.json",selected.inv.LIMIT)
         if hashlib.sha256(candidate_raw).hexdigest()!=written["receipt_sha256"]:
             raise Deferred("candidate receipt changed")
+        episode.phase("offline")
         if offline(device,enrollment,deadline,unmounted,observe) is not True:
             raise Deferred("candidate offline verification unavailable")
         unmounted()

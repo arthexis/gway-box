@@ -1,10 +1,24 @@
 # Local backup progress and lifecycle cues
 
-Design for [Box #95](https://github.com/arthexis/gway-box/issues/95).
-No runtime changes. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
-is the receiver dependency. The current strict validator rejects backup notices.
+Implementation for [Box #95](https://github.com/arthexis/gway-box/issues/95).
+Disabled by default. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
+requires [LCD/Sound #138](https://github.com/arthexis/gway-lcd-sound/pull/138).
 Keep publication disabled until the local receiver, mappings, user identity and
 volatile storage are validated together.
+
+## Operator configuration
+
+After the receiver is installed and the updated runtime manifest and owner
+component pins are reviewed, set `GWAY_BOX_LCD=1` in the trusted installed
+runner environment. Optional `GWAY_BOX_LCD_SECONDS` accepts integers from
+10 through 90. An invalid interval disables output. Unset the opt-in to
+disable future episodes. No timer or device is activated by installation.
+
+The reviewed non-root selected user needs the installed `~/.local/bin/lcd`
+and `~/.local/bin/sound` routes and a live user runtime under /run/user.
+The worker forces local delivery with the normal event mappings. It has
+no supplementary groups or recovery descriptors. Check session audio access
+and mute/cooldown settings in the separate physical acceptance window.
 
 ## Episode boundaries
 
@@ -17,7 +31,7 @@ first 32 hex characters). Use the reviewed box ID for both nodes.
 | --- | --- |
 | Preview, claim, preflight, failed reservation, replay, reconciliation | No episode or cue |
 | recovery-coordinator.py, first successful held.recheck() in admit before yielding to staging | Start prepare once, after the durable maintenance reservation and live owner admission |
-| recovery-supervisor.py, staging members | capture, temporarily database around actual database adapters, then restore capture even on exception |
+| recovery-selected-stage.py, staging members | capture, temporarily database around actual database adapters, then restore capture even on exception |
 | Coordinator invokes assemble | assemble |
 | recovery-card-writer.py, actual root and firmware copy loop | copy, including sync |
 | Destination manifest pass | check with measured bytes as described below |
@@ -41,7 +55,7 @@ counters. Keep the existing subprocess, pinned descriptors and timeout intact.
 For **check**, sum expected root and firmware manifest bytes already held by
 the writer. Count the bytes read by the existing destination _file_hash loop
 across both partitions, using the same per-file counting rules as the manifest.
-Exclude the subsequent source recheck and reset to indeterminate for that
+Show recheck without counters. Exclude the subsequent source recheck and reset to indeterminate for that
 subphase. Never add scans. Discard invalid samples, retain a monotonic high
 water mark within the measured pass, and drop the denominator on overrun.
 For positive matching totals show min(99, floor(100 × done / total)).
@@ -50,7 +64,7 @@ changes. Any future copy percentage needs equivalent measured transfer units.
 
 ## Local publication
 
-Proposed input to the installed lcd notice command during a destination check.
+Example input to the installed lcd notice command during a destination check.
 The fixture uses synthetic counters.
 
 ```json
@@ -76,8 +90,8 @@ The fixture uses synthetic counters.
 ```
 
 Keep subject type and name fixed. The receiver owns paging and arbitration.
-Example pages are `001 CHECK 23%` / `18/78 GB 00:25` and
-`001 COPY ...` / `BACKUP 00:25`. Send null counters when unknown.
+Example pages are `CHECK 23%` / `18G/78G 00:25` and
+`COPY ...` / `BACKUP 00:25`. Send null counters when unknown.
 Allow only enumerated phase-derived reason codes and numeric samples.
 Never pass resource names, paths, logs, exception messages or credentials.
 
@@ -88,9 +102,11 @@ Never pass resource names, paths, logs, exception messages or credentials.
 | completed | important | backup-completed | ok |
 | failed or interrupted | error | backup-failed | warning |
 
-Use a single serialized, bounded publisher with one start slot, one replaceable
-latest snapshot and one terminal slot. Latch transitions before attempting
-delivery. Terminal drops queued refreshes and rejects later samples. Do not
+An unprivileged worker starts once and reads small atomic records from a
+nonblocking pipe. It coalesces samples before publication. The first terminal
+transition discards pending updates and exits. Pipe saturation can drop
+telemetry. The supervisor allows up to 2.5 seconds after all recovery scopes
+exit for final delivery before returning the unchanged result. Do not
 retry uncertain cues or reconstruct them from receipts. The reservation
 prevents replay across dispatches. A hard kill may lose a cue.
 
@@ -107,20 +123,11 @@ the root supervisor. Skip publication if that boundary cannot be established.
 Isolate publisher startup and delivery failures. No waiting in owner scopes,
 new persistent diagnostics, journal samples or changes to backup receipts.
 
-## Implementation and acceptance order
+## Acceptance
 
-1. Land receiver validation, rendering and existing earcon mappings in #137.
-   Test a critical overlay and undervoltage preempting both active and failed
-   episodes, then expiry restoring normal rotation.
-2. Add a fake clock and recording provider in Box. Assert identical manual and
-   scheduled traces, silent deferral, one start and one terminal attempt,
-   duplicate suppression, cancellation, late samples and expiry after kill.
-   Test decreasing counts, empty volumes, overruns and failure writing
-   completion.json after a successful offline check.
-3. Wire the observer into installed execution behind local opt-in. Compare
-   outcomes and receipt fields with disabled, missing, muted, hanging and
-   throwing providers. Check that repeated refreshes add no durable writes.
-4. In a separately authorized maintenance window with no active recovery,
-   observe one real backup, compare phases to receipts and confirm rotation
-   returns. Do not interrupt a backup to test failure. Disable the producer
-   first for rollback and let its lease expire.
+Run the coordinator and notices tests with disposable fixtures. Verify the
+companion renderer, TTL, priority and event mappings before enabling output.
+In a separately authorized maintenance window with no active recovery,
+observe one real backup, compare phases to receipts and confirm rotation
+returns. Do not interrupt a backup to test failure. Disable the producer
+first for rollback and let its lease expire.

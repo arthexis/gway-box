@@ -315,6 +315,57 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.w.effects,[])
         self.assertNotIn("offline",self.events)
 
+    def trace_progress(self):
+        samples = []
+        def record(episode):
+            samples.append((episode.phase_name, episode.done, episode.total))
+        hook = patch.object(c.notices.Episode, "_send", record)
+        hook.start()
+        self.addCleanup(hook.stop)
+        return samples
+
+    def test_notice_measurement_and_replay(self):
+        samples = self.trace_progress()
+        self.run_fixture()
+        phases = [s[0] for s in samples]
+        self.assertIn("database", phases)
+        self.assertEqual(phases[-3:], ["recheck", "offline", "verified"])
+        self.assertIn(("copy", None, None), samples)
+        checked = [(done,total) for phase,done,total in samples if phase == "check"]
+        self.assertEqual(checked, sorted(checked))
+        self.assertGreater(checked[-1][0], 0)
+        self.assertEqual(checked[-1][0], checked[-1][1])
+        samples.clear()
+        with self.assertRaises(ValueError):
+            self.run_fixture()
+        self.assertEqual(samples, [])
+
+    def test_missing_publisher_does_not_change_outcome(self):
+        with patch.dict(os.environ, GWAY_BOX_LCD="1"), patch.object(
+                c.notices.pwd, "getpwnam", side_effect=KeyError):
+            self.assertEqual(self.run_fixture()["status"], "candidate-offline-verified")
+
+    def test_interrupted_offline_is_terminal(self):
+        samples = self.trace_progress()
+        def cancel(*args):
+            raise KeyboardInterrupt
+        self.kw["offline"] = cancel
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_fixture()
+        self.assertEqual(samples[-1][0], "interrupted")
+
+    def test_failed_completion_never_announces_verification(self):
+        samples = self.trace_progress()
+        write = c.supervisor.write_receipt
+        def fail(parent, name, evidence):
+            if name == "completion.json":
+                raise OSError("receipt unavailable")
+            return write(parent, name, evidence)
+        with patch.object(c.supervisor, "write_receipt", fail), self.assertRaises(OSError):
+            self.run_fixture()
+        self.assertEqual(samples[-1][0], "failed")
+        self.assertNotIn("verified", [row[0] for row in samples])
+
     def test_offline_failure_cannot_finish(self):
         self.offline_ok=False
         with self.assertRaises(ValueError): self.run_fixture()

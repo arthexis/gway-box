@@ -423,7 +423,8 @@ def stage_attempt(inventory,dependencies,pins):
 
 def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory, dependencies,
                            selection, approval, approved_sha256, request_id, estimated_seconds,
-                           minimum_free_bytes, admission, scopes, verifiers, owner_adapters, selected_user=None):
+                           minimum_free_bytes, admission, scopes, verifiers, owner_adapters, selected_user=None,
+                           progress=None):
     """Run all selected resources/groups with real captures and restore checks.
 
     This trusted Python API never constructs authority from a file or CLI
@@ -514,7 +515,20 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                              for row in selected["selectors"]}
                       for name, selected in binding.items()}
 
+        if progress:
+            progress.phase("capture")
+
         def capture(name, captured, restored, bound, proof):
+            database = binding[name]["method"] in ("sqlite", "sqlite-discovery", "postgres-logical")
+            if progress and database:
+                progress.phase("database")
+            try:
+                capture_member(name, captured, restored, bound, proof)
+            finally:
+                if progress and database:
+                    progress.phase("capture")
+
+        def capture_member(name, captured, restored, bound, proof):
             selected = binding[name]
             def recheck_sources():
                 check()
