@@ -267,7 +267,7 @@ class Group:
         self.members, self.requires, self.validate, self.owner = profile
         self.sealed = sealed
         self.admission = self.active = self.pending = None
-        self.started = self.scoped = self.assembled = False
+        self.started = self.scoped = self.assembled = self.direct_verified = False
         self.system = name in bundle["system_reviews"]
         fields = {"hold_admission", "capture_scope"} | ({"reconcile"} if self.system else set())
         require(type(site) is dict and set(site) == fields and all(callable(x) for x in site.values()))
@@ -522,9 +522,23 @@ class Group:
         return True
 
     def verify_assembled(self, directory, result, deadline):
-        require(not self.assembled and self.active is None and set(self.sealed) == GROUPS)
-        require(Path(directory) == self.base / "assembly" and result["request_id"] == self.review["request_id"])
+        require(self.active is None and set(self.sealed) == GROUPS)
+        require(result["request_id"] == self.review["request_id"])
         require(result["plan_sha256"] == self.review["assembly_plan_sha256"])
+        direct = result.get("status") == "direct-candidate"
+        if direct:
+            # Root has already authenticated these exact mounted volumes and
+            # the original assembly receipt under the same held custody.
+            require(self.assembled and not self.direct_verified)
+            require(self.bundle["selection"]["bindings"] and any(
+                b["id"] == "worktrees" and b.get("git_layout", {}).get("transfer") == "direct-v1"
+                for b in self.bundle["selection"]["bindings"]))
+            volumes = {"root": Path(directory), "firmware": Path(result["firmware"])}
+            require(volumes["root"] != volumes["firmware"] and all(
+                path.is_absolute() and path.resolve(strict=True) == path for path in volumes.values()))
+        else:
+            require(not self.assembled and Path(directory) == self.base / "assembly")
+            volumes = {name: Path(directory) / name for name in ("root", "firmware")}
         deadline = min(deadline, self.deadline)
         self.check()
         # Resolve actual assembly destinations by resource and restored part.
@@ -538,7 +552,7 @@ class Group:
             member, part = row["resource"], row["source"]
             require(member in self.members and row["volume"] in ("root", "firmware"))
             require(row["volume"] == "root" or member == "boot-root")
-            path = Path(directory) / row["volume"] / self.runtime.assembly._relative(row["destination"])
+            path = volumes[row["volume"]] / self.runtime.assembly._relative(row["destination"])
             require(path.resolve(strict=True) == path and (path.is_file() or path.is_dir()))
             parts = outputs.setdefault(member, {})
             require(part not in parts)
@@ -554,7 +568,10 @@ class Group:
         self.runtime.supervisor.remaining(deadline)
         require(self.sqlite == sqlite_payloads(self.runtime, self.bindings, deadline, outputs=outputs))
         self.check()
-        self.assembled = True
+        if direct:
+            self.direct_verified = True
+        else:
+            self.assembled = True
         return True
 
     def restore_binding(self, pins):

@@ -271,6 +271,34 @@ class GuardTests(unittest.TestCase):
             with value.writable(value.binding, self.deadline, lambda:True):
                 self.fail()
 
+    def test_direct_candidate_bound_to_exact_writable_mounted_pair(self):
+        import tempfile
+        value = media.Custody(runtime, self.bundle, self.deadline, lambda: True)
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as other:
+            root_path = self.fixture.w.root.resolve()
+            firmware = Path(other).resolve()
+            value.paths = {"root": root_path, "firmware": firmware}
+            value.parts = tuple(media._number(path.stat().st_dev)
+                                for path in (firmware, root_path))
+            self.assertNotEqual(*value.parts)
+            value.allowed = {number: (path, kind, "rw", idx)
+                             for idx, (number, path, kind) in enumerate(zip(
+                                 value.parts, (firmware, root_path), ("vfat", "ext4")))}
+            result = dict(request_id="d"*32, policy_sha256="a"*64,
+                          selection_sha256="b"*64, execution_sha256="c"*64,
+                          assembly_sha256="e"*64)
+            value.binding = dict(result)
+            value.used = True
+            with patch.object(value, "recheck", return_value={}):
+                self.assertTrue(value.verify_candidate_paths(root_path, firmware, result))
+                for args in ((firmware, firmware, result),
+                             (root_path, firmware, dict(result, execution_sha256="f"*64))):
+                    with self.assertRaises(ValueError):
+                        value.verify_candidate_paths(*args)
+                value.allowed[value.parts[0]] = (firmware, "vfat", "ro", 0)
+                with self.assertRaises(ValueError):
+                    value.verify_candidate_paths(root_path, firmware, result)
+
     def test_held_guard_cannot_be_replayed_or_lost_during_capture(self):
         flags = {"installed_identity_verified": True, "owner_coverage_verified": True,
                  "customer_impact_clear": True}

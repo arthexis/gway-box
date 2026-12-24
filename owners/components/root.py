@@ -1,5 +1,6 @@
 """Root-side admission and assembled restore checks for the installed provider."""
 from contextlib import ExitStack, contextmanager
+import copy
 import hashlib
 import json
 import os
@@ -109,6 +110,8 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                                              "prior_generation_sha256")}
     expected["review_sha256"] = runtime.digest(review)
     active = []
+    assembled_receipt = None
+    direct_verified = False
 
     @contextmanager
     def root_scope(pins):
@@ -169,17 +172,34 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
         runtime.supervisor.remaining(deadline)
 
     def assembled_verifier(directory, result):
+        nonlocal assembled_receipt, direct_verified
         require(len(active) == 1)
         held, media, deadline = active[0]
         held.recheck()
         expected_path = Path(bundle["workspace"]) / ("attempt-" + review["request_id"]) / "assembly"
-        require(Path(directory) == expected_path == expected_path.resolve(strict=True))
-        require(result["status"] == "assembled-selected-candidate" and
+        direct = result["status"] == "direct-candidate"
+        require(result["status"] in ("assembled-selected-candidate", "direct-candidate") and
                 result["plan_sha256"] == review["assembly_plan_sha256"] and
                 result["boot_reference_verified"] is True and result["production_last_good"] is False)
         for key in ("request_id", "policy_sha256", "selection_sha256", "approval_sha256"):
             require(result[key] == review[key])
         runtime.selected._sha(result["execution_sha256"])
+        if direct:
+            require(assembled_receipt is not None and not direct_verified and
+                    any(b["id"] == "worktrees" and b.get("git_layout", {}).get("transfer") == "direct-v1"
+                        for b in bundle["selection"]["bindings"]))
+            require(set(result) == set(assembled_receipt) | {"firmware"} and
+                    all(result[key] == value for key, value in assembled_receipt.items()
+                        if key != "status"))
+            require(media.verify_candidate_paths(directory, result["firmware"], result) is True)
+            for name in groups:
+                held.recheck()
+                require(guards[name][1](Path(directory), result, deadline) is True)
+            require(media.verify_candidate_paths(directory, result["firmware"], result) is True)
+            direct_verified = True
+            return True
+        require(assembled_receipt is None and Path(directory) == expected_path ==
+                expected_path.resolve(strict=True))
         for name in groups:
             held.recheck()
             require(guards[name][1](expected_path, result, deadline) is True)
@@ -189,6 +209,7 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
         require(runtime.digest(observed) == result["assembly_sha256"])
         held.recheck()
         media.bind_assembly(result, observed)
+        assembled_receipt = copy.deepcopy(dict(result))
         return True
 
     return {"root_scope": root_scope, "assembled_verifier": assembled_verifier}

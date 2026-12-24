@@ -161,8 +161,18 @@ class GroupTests(unittest.TestCase):
 
                 def assembled_measurement(self, paths, result, deadline):
                     outer.assertEqual(set(paths), set(outer.groups[group]))
+                    volume = (outer.target_root if result.get("status") == "direct-candidate"
+                              else outer.base / "assembly/root")
                     for key in paths:
-                        outer.assertEqual(paths[key], {".": outer.base / "assembly/root" / getattr(outer, "prefix", "") / key})
+                        if key == "worktrees" and getattr(outer, "direct_mode", False):
+                            relative = (outer.source/key).relative_to("/")
+                            outer.assertEqual(paths[key], {"item": volume / relative})
+                            if result.get("status") == "direct-candidate":
+                                outer.assertEqual((paths[key]["item"]/"content").read_text(), key)
+                            else:
+                                outer.assertTrue((paths[key]["item"]/".gway-direct-v1").is_file())
+                        else:
+                            outer.assertEqual(paths[key], {".": volume / getattr(outer, "prefix", "") / key})
                     return outer.assembled_rows[group]
             yield Guard()
 
@@ -234,6 +244,8 @@ class GroupTests(unittest.TestCase):
                             uri = (path/"item").as_uri() + "?mode=ro&immutable=1"
                             with closing(sqlite3.connect(uri, uri=True)) as db:
                                 outer.assertEqual(db.execute("SELECT name FROM records").fetchall(), [(key,)])
+                        elif key == "worktrees" and getattr(outer, "direct_mode", False):
+                            outer.assertTrue((path/"item"/".gway-direct-v1").is_file())
                         elif kind == "file":
                             outer.assertEqual(path.read_text(), key)
                         else:
@@ -296,7 +308,7 @@ class GroupTests(unittest.TestCase):
             result = dict(request_id=self.request, plan_sha256=self.review["assembly_plan_sha256"])
             self.assertTrue(self.guards[group][1](target, result, self.deadline))
 
-    def stage(self):
+    def stage(self, direct=None):
         @contextmanager
         def admission(pins, binding):
             class Held:
@@ -311,7 +323,7 @@ class GroupTests(unittest.TestCase):
             selection=self.bundle["selection"], approval=self.bundle["approval"],
             approved_sha256=self.review["approval_sha256"], request_id=self.request, estimated_seconds=120,
             minimum_free_bytes=1, admission=admission, scopes=scopes, verifiers=self.auth["verifiers"],
-            owner_adapters=self.auth["owner_adapters"])
+            owner_adapters=self.auth["owner_adapters"], direct=direct)
 
     def test_nine_groups_real_selected_stage_and_assembly_checks(self):
         self.build()
@@ -436,6 +448,113 @@ class GroupTests(unittest.TestCase):
         binding["selectors"][0]["kind"] = "file"
         with self.assertRaises(ValueError):
             self.build()
+
+    def test_canonical_root_and_groups_check_direct_candidate(self):
+        self.canonical_direct_candidate(tamper=False)
+
+    def test_canonical_root_rejects_changed_native_sqlite_on_direct_candidate(self):
+        self.canonical_direct_candidate(tamper=True)
+
+    def canonical_direct_candidate(self, *, tamper):
+        # Disposable target: the real owner callbacks run; only OS/media
+        # authority and the root image measurement are synthetic here.
+        import subprocess
+        self.direct_mode = True
+        repo = self.source/"worktrees"
+        shutil.rmtree(repo/".git")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit",
+                        "--allow-empty", "-qm", "fixture"], check=True)
+        work = next(x for x in self.bundle["selection"]["bindings"] if x["id"] == "worktrees")
+        mapping = next(row for row in self.bundle["plan"]["mappings"] if row["resource"] == "worktrees")
+        mapping.update(source="item", destination=str(repo.relative_to("/")))
+        self.review["assembly_plan_sha256"] = digest(self.bundle["plan"])
+        work["git_layout"] = dict(inactive=[], transfer="direct-v1")
+        approval = self.bundle["approval"]
+        next(x for x in approval["resources"] if x["id"] == "worktrees")["binding_sha256"] = digest(work)
+        approval["selection_sha256"] = self.review["selection_sha256"] = digest(self.bundle["selection"])
+        self.review["approval_sha256"] = digest(approval)
+        self.bindings = selected._review(self.bundle["inventory"], self.bundle["dependencies"],
+                                        self.bundle["selection"], approval, digest(approval))
+        self.review.update(enrollment_sha256=A, prior_generation_sha256=B, estimated_seconds=120)
+        self.bundle["custody"]["max_temperature_millicelsius"] = 80000
+        self.bundle["enrollment"] = {}
+        self.build()
+        target_tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(target_tmp.cleanup)
+        self.target_root = Path(target_tmp.name).resolve()/"target-root"
+        target_firmware = self.workspace / "target-firmware"
+        outer = self
+        class Media:
+            binding = None
+            def recheck(self):
+                return dict(prior_device_number="1:1", target_device_number="1:2",
+                            partition_device_numbers=["1:3", "1:4"], protected_device_numbers=["1:1"])
+            def bind_assembly(self, result, observed):
+                self.binding = dict(result)
+            def verify_candidate_paths(self, root, firmware, result):
+                if root != outer.target_root or firmware != target_firmware or self.binding is None:
+                    raise ValueError("wrong target")
+                return True
+        @contextmanager
+        def custody(deadline, guard):
+            yield Media()
+        auth = principal.build_authorities(self.bundle, runtime=runtime,
+                                           hold_custody=custody, guards=self.guards)
+        pins = {key: self.review[key] for key in ("owner_runtime_sha256", "enrollment_sha256",
+                                                 "prior_generation_sha256")}
+        pins["review_sha256"] = digest(self.review)
+        observed = {"fixture": True}
+        result = dict(status="assembled-selected-candidate", request_id=self.request,
+                      plan_sha256=self.review["assembly_plan_sha256"],
+                      policy_sha256=self.review["policy_sha256"],
+                      selection_sha256=self.review["selection_sha256"],
+                      approval_sha256=self.review["approval_sha256"], execution_sha256=A,
+                      assembly_sha256=digest(observed), boot_reference_verified=True,
+                      production_last_good=False)
+        verify = auth["assembled_verifier"]
+        with patch.object(principal, "_identity"), patch.object(principal, "_power"), \
+             patch.object(runtime.card, "assembly", return_value=observed), auth["root_scope"](pins):
+            direct_git = selected.DirectGit(self.bindings, self.bundle["plan"]["mappings"], None, ())
+            self.stage(direct=direct_git)
+            assembled = self.base / "assembly"
+            (assembled/"root").mkdir(parents=True)
+            (assembled/"firmware").mkdir()
+            for group in self.order:
+                for key in self.groups[group]:
+                    source = self.base/"stage"/group/key/"restored"
+                    if key == "worktrees":
+                        destination = assembled/"root"/repo.relative_to("/")
+                        destination.parent.mkdir(parents=True)
+                        shutil.copytree(source/"item", destination)
+                    else:
+                        (shutil.copytree if source.is_dir() else shutil.copyfile)(source, assembled/"root"/key)
+            shutil.copytree(assembled/"root", self.target_root)
+            shutil.copytree(assembled/"firmware", target_firmware)
+            direct = dict(result, status="direct-candidate", firmware=target_firmware)
+            with self.assertRaises(ValueError):
+                verify(self.target_root, direct)
+            self.assertTrue(verify(assembled, result))
+            deadline = self.deadline
+            info = self.target_root.stat()
+            def check(): return True
+            def manifest(path): return runtime.card.manifest(path, firmware=False, deadline=deadline)
+            overlays = direct_git.transfer(self.target_root, (info.st_dev, info.st_ino),
+                                           deadline, check, manifest)
+            direct_git.verify(self.target_root, overlays, deadline, check, manifest)
+            with self.assertRaises(ValueError):
+                verify(assembled/"root", direct)
+            with self.assertRaises(ValueError):
+                verify(self.target_root, dict(direct, execution_sha256=B))
+            if tamper:
+                (self.target_root/"remote-fault-history/item").write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    verify(self.target_root, direct)
+            else:
+                self.assertTrue(verify(self.target_root, direct))
+                with self.assertRaises(ValueError):
+                    verify(self.target_root, direct)
 
     def test_every_group_has_a_replay_rejection(self):
         cases = [
