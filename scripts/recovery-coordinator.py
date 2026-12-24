@@ -426,13 +426,20 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     check()
             proof=WriterProof()
             proof.recheck()
-            written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
+            try:
+                written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
                     mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
                     partition_device_numbers=partitions,protected_device_numbers=protected,
                     prior_devno=prior,single_reader=single,proof=proof,timeout=int(supervisor.remaining(deadline)),
                     reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],
                     progress=episode,**replacement,**replacement_options)
-            proof.recheck()
+                proof.recheck()
+            except BaseException as error:
+                sample()
+                supervisor.write_receipt(attempt, "writer-failure.json", {
+                    "status":"unaccepted", "error":type(error).__name__, "errno":getattr(error,"errno",None),
+                    "staging_peaks":peaks, **writer_pins})
+                raise
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
                 or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())

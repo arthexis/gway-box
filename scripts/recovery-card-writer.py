@@ -503,6 +503,16 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         _capacity(target_root, root_capacity, reserve_bytes, reserve_inodes, firmware=False)
 
     intent = {}
+    if direct is not None:
+        # Include the complete measured Git payload even for an in-place
+        # rotation. Reclaimable blocks are checked again after base transfer.
+        check()
+        fs = os.statvfs(target_root)
+        if (fs.f_frsize <= 0 or root_capacity["entries"] + reserve_inodes > fs.f_files
+                or root_capacity["bytes"] + root_capacity["entries"] * fs.f_frsize
+                + reserve_bytes > fs.f_blocks * fs.f_frsize):
+            raise Deferred("direct Git exceeds target capacity")
+        direct.recheck_sources(deadline, check)
     if reuse:
         prepare = getattr(proof, "prepare_replacement", None)
         if not single_reader and not callable(prepare):

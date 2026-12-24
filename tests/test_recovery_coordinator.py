@@ -237,6 +237,58 @@ class IntegrationTests(unittest.TestCase):
             self.run_fixture()
         self.assertFalse(self.events)
 
+    def test_direct_git_and_consistent_database_in_one_attempt(self):
+        import json
+        import tempfile
+        import test_git_layout
+
+        f, w = self.f, self.w
+        repo = f.source / "project"
+        git = test_git_layout.GitLayoutTests()
+        git.base = f.root
+        git.git(f.source, "init", "-q", "project")
+        git.git(repo, "commit", "--allow-empty", "-qm", "private")
+        (repo / "dirty").write_text("local")
+        relative = repo.relative_to("/")
+        (w.root / relative.parent).mkdir(parents=True)
+        resource = dict(id="worktrees", owner="repository-owners", method="git-worktree")
+        f.inventory["resources"].append(dict(resource, scope="fixture"))
+        f.inventory["groups"][1]["members"].append("worktrees")
+        f.selection["bindings"].append(dict(resource, basis=f.selection["bindings"][0]["basis"],
+            selectors=[dict(id="project",path=str(repo),kind="git-worktree")],
+            git_layout=dict(inactive=[], transfer="direct-v1"), unresolved=["fixture"]))
+        f.selection["inventory_sha256"] = c.digest(f.inventory)
+        f.approval["resources"].append(dict(id="worktrees",owner_evidence_sha256="a"*64))
+        f.refresh_review()
+        self.plan["mappings"].append(dict(group="developer-continuation",resource="worktrees",
+            source="project",volume="root",destination=str(relative)))
+        self.base["root"] = c.card.manifest(w.root, firmware=False, deadline=time.monotonic()+10)
+        self.plan["base_sha256"] = c.digest(self.base)
+        for name in ("inventory","selection","approval"):
+            key = name + "_sha256"
+            self.plan[key] = self.review[key] = c.digest(getattr(f,name))
+        self.review["assembly_plan_sha256"] = c.digest(self.plan)
+        self.root_flags["git_source_reservation_held"] = True
+        def replay(path,result):
+            if result["status"] == "direct-candidate":
+                self.assertEqual(self.events.count("owner-enter"),2)
+                self.assertEqual(self.events.count("owner-exit"),1)
+                return (path/relative/"dirty").read_text()=="local"
+            return self.assembled(path,result)
+        self.kw["assembled_verifier"] = replay
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as dst:
+            w.dst_root = Path(dst).resolve()
+            info = w.dst_root.stat()
+            with patch.object(c.card,"_target_mount", side_effect=lambda p,n,k,r:
+                    (info.st_dev,info.st_ino) if k=="ext4" else (info.st_dev+9999,21)):
+                self.assertEqual(self.run_fixture()["status"],"candidate-offline-verified")
+            self.assertTrue((w.dst_root/"var/lib/recovery/state.db").is_file())
+            self.assertFalse((w.dst_root/relative/".gway-direct-v1").exists())
+        attempt = self.workspace / ("attempt-" + self.review["request_id"])
+        self.assertEqual(set(json.loads((attempt/"staging-peaks.json").read_bytes())),
+                         {"capture","assemble","candidate"})
+        self.assertFalse((attempt/"assembly/root"/relative/"dirty").exists())
+
     def test_end_to_end_real_capture_assembly_payload_and_journal(self):
         outcome=self.run_fixture()
         self.assertEqual(outcome["status"],"candidate-offline-verified")

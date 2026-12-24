@@ -121,17 +121,60 @@ class DirectTests(unittest.TestCase):
 
     def test_no_space(self):
         self.prepare()
-        with patch.object(self.direct,"source",side_effect=OSError(errno.ENOSPC,"full")):
+        with patch.object(self.direct,"transfer",side_effect=OSError(errno.ENOSPC,"full")):
             with self.assertRaises(OSError):
                 self.write()
         self.assertRejected()
 
     def test_interrupted(self):
         self.prepare()
-        with patch.object(self.direct,"source",side_effect=KeyboardInterrupt):
+        with patch.object(self.direct,"transfer",side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.write()
         self.assertRejected()
+
+    def test_offline_audit_of_actual_linked_destination(self):
+        audit = stage["audit"]
+        admin = Path((self.link/".git").read_text().strip().split(": ",1)[1])
+        selector = dict(path=str(admin.relative_to("/")), companion=str((self.main/".git").relative_to("/")),
+                        worktree=str(self.link.relative_to("/")))
+        spec = dict(schema_version=1,source_node="fixture",generation="c"*32,scope="partial",
+            resources=[dict(id="side",owner="repository-owners",kind="git-head",selector=selector,
+                            category="worktrees",stage="offline",disposition="required")])
+        identity = dict(machine_sha256="a"*64,root_uuid="source",root_partuuid="root",
+                        boot_uuid="boot",boot_partuuid="fw")
+        # Map the source namespace to the disposable tree. Never open a host
+        # parent outside the fixture (O_NOATIME requires ownership).
+        base = self.base
+        class SourceTree(audit.Tree):
+            def parent(self, selector):
+                relative = (Path("/")/selector).relative_to(base)
+                return super().parent(str(relative))
+        baseline = audit.capture(spec,SourceTree(base,self.firmware),identity=identity,deadline=self.deadline)
+        self.prepare()
+        self.write()
+        def observe():
+            return audit.audit(baseline,audit.Tree(self.dst_root,self.dst_fw),stage="offline",
+                               identity=dict(identity,root_uuid="candidate"))
+        result = observe()
+        self.assertEqual(result["resources"][0]["state"],"verified")
+        self.assertEqual(result["verdict"],"UNVERIFIED")
+        (self.dst_root/admin.relative_to("/")/"HEAD").unlink()
+        self.assertEqual(observe()["verdict"],"INCOMPLETE")
+
+    def test_capacity_rejects_before_copy(self):
+        self.prepare()
+        with patch.object(card.writer,"_capacity",side_effect=ValueError("capacity")):
+            with self.assertRaisesRegex(ValueError,"capacity"):
+                self.write()
+        self.assertEqual(self.effects,[])
+
+    def test_preflight_rejects_stale_source_before_copy(self):
+        self.prepare()
+        (self.link/"untracked").touch()
+        with self.assertRaisesRegex(ValueError,"changed"):
+            self.write()
+        self.assertEqual(self.effects,[])
 
     def test_wrong_medium(self):
         self.prepare()

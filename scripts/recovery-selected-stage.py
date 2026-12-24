@@ -414,6 +414,13 @@ class DirectGit:
             raise Deferred("missing direct Git seals")
         return {k: sum(row[k] for row in self.seals.values()) for k in ("bytes", "entries")}
 
+    def recheck_sources(self, deadline, check):
+        for item in self.items:
+            check()
+            if self.seal(self.source(item, deadline)) != self.seals[item["id"]]:
+                raise Deferred("Git set changed during direct transfer")
+        check()
+
     def transfer(self, root, binding, deadline, check, manifest):
         """Write through an open mount handle even if its pathname disappears."""
         check()
@@ -486,11 +493,7 @@ class DirectGit:
         for relative, expected in overlays.items():
             if manifest(root / relative) != expected:
                 raise Deferred("delegated restore mismatch")
-        for item in self.items:
-            check()
-            if self.seal(self.source(item, deadline)) != self.seals[item["id"]]:
-                raise Deferred("Git set changed during direct transfer")
-        check()
+        self.recheck_sources(deadline, check)
         return {"git_seals_sha256": _digest(self.seals), "git_heads_verified": len(nodes),
                 "direct_git": self.capacity()}
 
@@ -568,7 +571,9 @@ def reconcile_host(inventory, graph, selection, policy, projection, *, homes, ev
     _sha(evidence_sha256)
     if type(client_only) is not bool or type(retire_arthexis) is not bool or not homes:
         raise Deferred("explicit host review required")
-    content["dispositions"] = list(dispositions)
+    if content.get("dispositions") and not dispositions:
+        raise Deferred("reconcile all previous dispositions explicitly")
+    content["dispositions"] = _freeze(list(dispositions))
     for home in sorted(set(homes)):
         base = selection_module.absolute_selector(home)
         for suffix, reason in HOME_SUFFIXES.items():
@@ -617,6 +622,8 @@ def reconcile_host(inventory, graph, selection, policy, projection, *, homes, ev
             category="databases", disposition="required", kind="postgres-client",
             selector={"path":"var/lib/dpkg/status"}))
         content["postgres_client_only"] = True
+    if set(projection["resources"]) != {r["id"] for r in inventory["resources"]}:
+        raise Deferred("projection differs from reconciled resources")
     return dict(inventory=inventory, dependencies=graph, selection=selection, policy=policy,
                 capacity_projection=projection, audit_rows=audit_rows, backup_admitted=False)
 
@@ -728,7 +735,9 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
             or not policy["enabled"]):
         raise Deferred("selected recovery policy disabled or incompatible")
     exclusions = _policy_paths(policy, binding)
-    if is_direct(binding) != (direct is not None):
+    if (is_direct(binding) != (direct is not None) or direct is not None and (
+            not isinstance(direct, DirectGit) or direct.bindings != binding
+            or direct.owner != owner or direct.exclusions != exclusions)):
         raise Deferred("direct transfer requires the bound candidate writer")
     now = datetime.now(timezone.utc)
     _, opening, closing, _, _ = schedule.window(policy, now)
