@@ -1,0 +1,171 @@
+"""Real Git, disposable directories on separate filesystems, synthetic media custody."""
+import errno
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import test_git_layout as layout
+import test_recovery_card_writer as card
+
+stage = layout.stage
+
+
+class DirectTests(unittest.TestCase):
+    git = layout.GitLayoutTests.git
+    copy = card.WriterTests.copy
+    sync = card.WriterTests.sync
+    refresh = card.WriterTests.refresh
+    run_write = card.WriterTests.run_write
+
+    def setUp(self):
+        card.WriterTests.setUp(self)
+        self.mount_patch.stop()
+        layout.GitLayoutTests.setUp(self)
+        tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(tmp.cleanup)
+        self.dst_root = Path(tmp.name).resolve()
+        st = self.dst_root.stat()
+        self.binding = st.st_dev, st.st_ino
+        self.assertNotEqual(st.st_dev, self.base.stat().st_dev)
+        mounts = patch.object(card.writer, "_target_mount", side_effect=lambda p,n,k,r:
+            self.binding if k == "ext4" else (st.st_dev+1000, 33))
+        mounts.start()
+        self.addCleanup(mounts.stop)
+        self.deadline = time.monotonic()+25
+        self.work["git_layout"]["transfer"] = "direct-v1"
+        self.rows = [dict(resource="worktrees", volume="root", source=i["id"],
+                          destination=i["path"][1:]) for i in self.work["selectors"]]
+        self.direct = stage["DirectGit"](self.bindings, self.rows, None, ())
+        self.journal = self.state / ("candidate-"+self.pins["request_id"])
+        self.commit = self.git(self.main, "rev-parse", "HEAD").strip()
+        (self.link / "tracked").write_text("local only")
+        self.git(self.link, "commit", "-qam", "not pushed")
+        (self.link / "tracked").write_text("dirty")
+        (self.link / "extra").write_bytes(b"x"*1048576)
+        (self.link / "extra").chmod(0o751)
+        os.setxattr(self.link/"extra", "user.test", b"metadata")
+        os.link(self.link/"extra",self.link/"alias")
+        (self.link/"sym").symlink_to("extra")
+
+    def prepare(self):
+        self.direct.stage(self.saved,self.restore,self.deadline,lambda:None)
+        for row in self.rows:
+            shutil.copytree(self.restore/row["source"],self.root/row["destination"])
+        self.refresh()
+        self.witness.update(self.pins)
+
+    def write(self, verify=lambda root,fw: True):
+        return self.run_write(direct=self.direct,verify_direct=verify)
+
+    def test_direct_recovery_and_staging(self):
+        def usage(*paths):
+            stats = {(s.st_dev,s.st_ino):s for path in paths
+                     for p in [path,*path.rglob("*")] for s in [p.lstat()]}
+            return sum(s.st_blocks*512 for s in stats.values()),len(stats)
+        old = [self.base/name for name in ("capture","restored","assembly")]
+        for p in old[:2]:
+            p.mkdir(mode=0o700)
+        stage["git_roundtrip"](self.bindings,*old[:2],self.deadline,lambda:None)
+        shutil.copytree(old[1],old[2],symlinks=True,copy_function=copy_preserving_links())
+        self.prepare()
+        new = [self.saved,self.restore,self.root/self.base.relative_to("/")]
+        self.measurement = usage(*old),usage(*new)
+        self.assertLess(self.measurement[1][0],self.measurement[0][0]//10)
+        self.assertLess(self.measurement[1][1],self.measurement[0][1])
+        result = self.write()
+        self.assertEqual(result["git_heads_verified"],2)
+        self.assertFalse(result["boot_tested"])
+        # Relocate only the disposable recovered set to its original absolute
+        # paths, with the source completely absent, before executing Git.
+        for path in (self.main,self.link):
+            shutil.rmtree(path)
+            shutil.copytree(self.dst_root/path.relative_to("/"),path,symlinks=True,copy_function=copy_preserving_links())
+        for path in (self.main,self.link):
+            self.git(path,"fsck","--full")
+        self.assertEqual(self.git(self.main,"rev-parse","HEAD").strip(),self.commit)
+        self.assertEqual(self.git(self.link,"show","HEAD:tracked"),"local only")
+        self.assertEqual((self.link/"tracked").read_text(),"dirty")
+        self.assertTrue((self.link/"alias").samefile(self.link/"extra"))
+        self.assertEqual(os.readlink(self.link/"sym"),"extra")
+        self.assertEqual(os.getxattr(self.link/"extra","user.test"),b"metadata")
+        self.assertEqual((self.link/"extra").stat().st_mode & 0o777,0o751)
+
+    def test_changed_earlier_source(self):
+        self.prepare()
+        original = self.direct.source
+        def changed(item,deadline,target=None):
+            if target and item["id"]=="linked":
+                (self.main/"tracked").write_text("racing")
+            return original(item,deadline,target)
+        self.direct.source = changed
+        with self.assertRaisesRegex(ValueError,"changed"):
+            self.write()
+        self.assertRejected()
+
+    def assertRejected(self):
+        self.assertFalse((self.journal/"receipt.json").exists())
+        self.assertTrue((self.journal/"direct-failure.json").exists())
+
+    def test_missing_destination(self):
+        self.prepare()
+        def damage(root,fw):
+            (root/self.link.relative_to("/")/"extra").unlink()
+            return True
+        with self.assertRaises(ValueError):
+            self.write(damage)
+        self.assertRejected()
+
+    def test_no_space(self):
+        self.prepare()
+        with patch.object(self.direct,"source",side_effect=OSError(errno.ENOSPC,"full")):
+            with self.assertRaises(OSError):
+                self.write()
+        self.assertRejected()
+
+    def test_interrupted(self):
+        self.prepare()
+        with patch.object(self.direct,"source",side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.write()
+        self.assertRejected()
+
+    def test_wrong_medium(self):
+        self.prepare()
+        self.witness["partition_device_numbers"]=("8:1","8:3")
+        with self.assertRaises(ValueError):
+            self.write()
+        self.assertEqual(self.effects,[])
+        self.assertEqual(list(self.dst_root.iterdir()),[])
+
+    def test_wrong_destination(self):
+        self.rows[0]["destination"]="other"
+        with self.assertRaises(ValueError):
+            stage["DirectGit"](self.bindings,self.rows,None,())
+
+    def test_trash_alternate_rejected(self):
+        trash = self.base/".local/share/Trash/files"
+        trash.mkdir(parents=True)
+        self.git(self.base,"clone","-q","--no-local",str(self.main),str(trash/"only"))
+        self.git(trash/"only","commit","-q","--allow-empty","-m","unpublished")
+        head = self.git(trash/"only","rev-parse","HEAD")
+        (self.main/".git/HEAD").write_text(head)
+        (self.main/".git/objects/info/alternates").write_text(str(trash/"only/.git/objects")+"\n")
+        self.direct.exclusions = (trash.parent,)
+        with self.assertRaisesRegex(ValueError,"external"):
+            self.prepare()
+        self.assertFalse(self.effects)
+
+
+def copy_preserving_links():
+    seen = {}
+    def copy(src,dst):
+        key = os.stat(src).st_ino
+        if key in seen:
+            return os.link(seen[key],dst)
+        seen[key] = dst
+        return shutil.copy2(src,dst)
+    return copy

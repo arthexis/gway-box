@@ -32,7 +32,11 @@ MAX_READ = 64 * 1024 * 1024
 MAX_RESOURCES = 4096
 STATES = ("verified", "present-unverified", "expected-exclusion", "changed-after-restore", "missing-failure", "unknown")
 STAGES = ("offline", "live", "next-backup")
-KINDS = {"path", "file-hash", "packages", "git-head", "sqlite", "unit", "timer", "owner-evidence", "exclusion"}
+DISPOSABLE = {"desktop-trash", "uv-cache", "pip-cache", "retired-archive", "obsolete-toolchain",
+    "sdk-cache", "inactive-codex", "inactive-voice", "runner-installer", "runner-update",
+    "inactive-vscode", "incomplete-download", "obsolete-kernel", "runner-diagnostic",
+    "systemd-temporary", "inactive-temporary", "apt-cache", "guestfs-cache", "journal-history"}
+KINDS = {"postgres-client", "path", "file-hash", "packages", "git-head", "sqlite", "unit", "timer", "owner-evidence", "exclusion"}
 EVIDENCE_TYPES = {"snapshot", "postgres-logical", "owner-restore", "fault-continuity", "remote-registration", "release", "physical-boot", "safe-removal", "offline-integrity"}
 CATEGORIES = {"boot", "packages", "units", "worktrees", "releases", "databases", "owner-state", "identity", "backup-tools", "excluded", "health", "schedule"}
 REQUIRED_CATEGORIES = {
@@ -161,13 +165,16 @@ def validate_spec(spec):
         elif row["kind"]=="exclusion":
             exact(s, ("path","reason"))
             p=relative(s["path"])
-            if s["reason"] not in ("ephemeral","generated","pg-cache") or row["disposition"]!="excluded":
+            if s["reason"] not in DISPOSABLE | {"ephemeral","generated","pg-cache"} or row["disposition"]!="excluded":
                 raise ValueError("invalid exclusion")
             if s["reason"]=="pg-cache" and not PG_CACHE.fullmatch(p):
                 raise ValueError("not a PostgreSQL relation cache")
             # Do not label arbitrary PostgreSQL durability files as ephemeral.
             if p.startswith("var/lib/postgresql/") and s["reason"]!="pg-cache":
                 raise ValueError("PostgreSQL durable state cannot be excluded here")
+        elif row["kind"]=="postgres-client":
+            if s != {"path":"var/lib/dpkg/status"} or row["stage"] != "offline" or row["category"] != "databases":
+                raise ValueError("explicit offline client inventory required")
         elif row["kind"]=="git-head":
             if set(s)=={"path"}:
                 relative(s["path"])
@@ -188,7 +195,12 @@ def validate_spec(spec):
         if not {"packages","git-head","sqlite","owner-evidence","unit","timer","exclusion"} <= {r["kind"] for r in rows}:
             raise ValueError("complete scope lacks mandatory probes")
         proofs={r["selector"]["proof"] for r in rows if r["kind"]=="owner-evidence"}
-        if not {"snapshot","postgres-logical","owner-restore","fault-continuity","remote-registration","physical-boot","offline-integrity","release","safe-removal"}<=proofs:
+        if any(r["kind"]=="postgres-client" for r in rows):
+            if "postgres-logical" in proofs or any(r["selector"].get("reason")=="pg-cache" for r in rows):
+                raise ValueError("conflicting PostgreSQL roles")
+        elif "postgres-logical" not in proofs:
+            raise ValueError("complete scope lacks PostgreSQL disposition")
+        if not {"snapshot","owner-restore","fault-continuity","remote-registration","physical-boot","offline-integrity","release","safe-removal"}<=proofs:
             raise ValueError("complete scope lacks required owner proof roles")
     return spec
 
@@ -256,7 +268,7 @@ class Tree:
                 return names
             finally: os.close(child)
 
-def packages(tree,p):
+def package_records(tree,p):
     records=[]
     for paragraph in tree.read(p,32*1024*1024).decode("utf-8").split("\n\n"):
         fields=dict(line.split(": ",1) for line in paragraph.splitlines() if ": " in line and not line.startswith((" ","\t")))
@@ -264,7 +276,25 @@ def packages(tree,p):
             records.append(tuple(fields[k] for k in ("Package","Architecture","Version")))
     if not records or len(records)!=len(set(records)):
         raise Unknown("package inventory unavailable")
+    return records
+
+def packages(tree,p):
+    records = package_records(tree,p)
     return {"count":len(records),"inventory_sha256":digest(sorted(records))}
+
+def postgres_client(tree):
+    names = {r[0] for r in package_records(tree,"var/lib/dpkg/status")}
+    client = any(re.fullmatch(r"postgresql-client-[0-9]+", n) for n in names)
+    server = any(re.fullmatch(r"postgresql(?:-[0-9]+)?", n) for n in names)
+    for path in ("var/lib/postgresql", "etc/postgresql", "usr/lib/postgresql"):
+        if not tree.exists(path):
+            continue
+        for name in tree.names(path):
+            if path == "usr/lib/postgresql":
+                server |= tree.exists(path+"/"+name+"/bin/postgres")
+            else:
+                server = True
+    return {"client_only": client and not server}
 
 def git_pointer(base,value):
     if not value or any(ord(c)<32 for c in value): raise Unknown("invalid Git pointer")
@@ -359,6 +389,7 @@ def observe(tree,row,deadline,live=False,probe=unit_probe):
     if k=="path": return tree.meta(p)
     if k=="file-hash": return {"meta":tree.meta(p),"sha256":hashlib.sha256(tree.read(p,MAX_INPUT)).hexdigest()}
     if k=="packages": return packages(tree,p)
+    if k=="postgres-client": return postgres_client(tree)
     if k=="git-head": return git_head(tree,s)
     if k=="sqlite": return sqlite_check(tree,p,deadline)
     if k in ("unit","timer"):
@@ -446,7 +477,16 @@ def inspect_row(tree,row,proof,deadline,live,probe):
     try: found=observe(tree,row,deadline,live,probe)
     except FileNotFoundError: return outcome(row,"missing-failure","not-present")
     except (OSError,ValueError,KeyError,subprocess.SubprocessError): return outcome(row,"unknown","unsafe-or-unavailable")
-    if k=="exclusion": return outcome(row,"expected-exclusion","expected-exclusion",found)
+    if k=="postgres-client" and (found != {"client_only": True} or found != expected):
+        return outcome(row,"missing-failure","value-mismatch",found)
+    if k=="exclusion":
+        if not live and found["exclusion"] in DISPOSABLE:
+            try:
+                if tree.exists(row["selector"]["path"]):
+                    return outcome(row,"missing-failure","value-mismatch",found)
+            except (OSError, ValueError):
+                return outcome(row,"unknown","unsafe-or-unavailable")
+        return outcome(row,"expected-exclusion","expected-exclusion",found)
     if k=="sqlite":
         if found["integrity"]!="ok": return outcome(row,"missing-failure","integrity-failed",found)
         if (not proof or proof["status"]!="verified" or proof["proof"]!="snapshot"
