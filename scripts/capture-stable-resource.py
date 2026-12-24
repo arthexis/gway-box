@@ -60,10 +60,14 @@ def attributes(target, *, symlink=False):
     return result
 
 
-def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=(), sink=None):
+def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=(), sink=None, exclusions=()):
     """Traverse descriptor-relative, never follow links or cross mount devices."""
     if sink is not None and payloads is not None:
         raise ValueError("conflicting capture sinks")
+    def omitted(path):
+        return any(path == root or root in path.parents for root in exclusions)
+    if omitted(source):
+        raise ValueError("excluded resource selected")
     root=os.open(source,DIR)
     rows=[]
     total=metadata=0
@@ -104,6 +108,8 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=(), si
         for name in names:
             check()
             child=name if path=="." else path+"/"+name
+            if exclusions and omitted(source / child):
+                continue
             st=os.stat(name,dir_fd=fd,follow_symlinks=False)
             if st.st_dev!=device:
                 raise ValueError("cross-device resource rejected")
@@ -160,6 +166,12 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=(), si
             elif stat.S_ISLNK(st.st_mode):
                 # Only link text and no-follow xattrs; never open its target.
                 target=os.readlink(name,dir_fd=fd)
+                if exclusions:
+                    link = (source / child).parent / target
+                    # Compare the link text in the source namespace. Never
+                    # dereference an untrusted link into another mount.
+                    if omitted(Path(os.path.normpath("/" + str(link).lstrip("/")))):
+                        raise ValueError("retained link depends on excluded resource")
                 attrs=attributes(f"/proc/self/fd/{fd}/{name}",symlink=True)
                 add(child,st,"symlink",attrs,target=target)
             else:
@@ -231,7 +243,7 @@ def verify_payloads(rows,payloads,deadline):
 
 
 def capture(source,destination, *, kind="tree",attempts=3,timeout=120,
-            max_entries=MAX_ENTRIES,max_bytes=MAX_BYTES,delegated=()):
+            max_entries=MAX_ENTRIES,max_bytes=MAX_BYTES,delegated=(),exclusions=()):
     source,destination=Path(source),Path(destination)
     if delegated and (kind != "worktree" or source.name != "kindle-postbox"
                       or delegated != ("state", "devices")):
@@ -259,7 +271,7 @@ def capture(source,destination, *, kind="tree",attempts=3,timeout=120,
                 stage=Path(tmp)
                 payloads=stage/"payloads"
                 payloads.mkdir(mode=0o700)
-                args=dict(deadline=deadline,delegated=delegated,max_entries=max_entries,max_bytes=max_bytes)
+                args=dict(deadline=deadline,delegated=delegated,exclusions=exclusions,max_entries=max_entries,max_bytes=max_bytes)
                 rows=scan(source,payloads=payloads,**args)
                 if kind=="worktree":
                     validate_worktree(rows)

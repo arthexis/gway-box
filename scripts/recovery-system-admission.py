@@ -393,10 +393,17 @@ class ResourceBudget:
             raise Deferred("complete reviewed staging projection unavailable")
         payload=_positive_int(p["metadata_bytes"])
         entries=_positive_int(p["metadata_inodes"])
-        for row in p["resources"].values():
+        for name, row in p["resources"].items():
             if type(row) is not dict or set(row)!={"capture_bytes","capture_inodes","restore_bytes",
                                                   "restore_inodes","temporary_bytes","temporary_inodes"}:
                 raise Deferred("resource capacity projection incomplete")
+            if (name == "worktrees" and
+                    bindings[name].get("git_layout", {}).get("transfer") == "direct-v1"):
+                n = len(bindings[name]["selectors"])
+                if (any(_positive_int(row[k+"_bytes"]) < 512*n or
+                        _positive_int(row[k+"_inodes"]) < 2*n+1 for k in ("capture","restore"))
+                        or row["temporary_bytes"] < 512 or row["temporary_inodes"] < 1):
+                    raise Deferred("staging projection omits direct Git seals")
             payload+=_positive_int(row["capture_bytes"])+2*_positive_int(row["restore_bytes"])
             entries+=_positive_int(row["capture_inodes"])+2*_positive_int(row["restore_inodes"])
             for key in ("temporary_bytes","temporary_inodes"):
