@@ -532,7 +532,8 @@ class Group:
         if direct:
             # Root has already authenticated these exact mounted volumes and
             # the original assembly receipt under the same held custody.
-            require(self.assembled and not self.direct_verified)
+            require(self.assembled and not self.direct_verified and
+                    Path(result["direct_root"]) == Path(directory))
             require(self.bundle["selection"]["bindings"] and any(
                 b["id"] == "worktrees" and b.get("git_layout", {}).get("transfer") == "direct-v1"
                 for b in self.bundle["selection"]["bindings"]))

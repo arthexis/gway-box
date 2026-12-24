@@ -192,9 +192,12 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                     all(result[key] == value for key, value in assembled_receipt.items()
                         if key != "status"))
             require(media.verify_candidate_paths(directory, result["firmware"], result) is True)
+            # Supply the exact custodian-verified root to the private owner
+            # measurement contract. Never accept it from the writer caller.
+            owner_result = MappingProxyType({**result, "direct_root": Path(directory)})
             for name in groups:
                 held.recheck()
-                require(guards[name][1](Path(directory), result, deadline) is True)
+                require(guards[name][1](Path(directory), owner_result, deadline) is True)
             require(media.verify_candidate_paths(directory, result["firmware"], result) is True)
             direct_verified = True
             return True

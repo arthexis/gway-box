@@ -163,6 +163,8 @@ class GroupTests(unittest.TestCase):
                     outer.assertEqual(set(paths), set(outer.groups[group]))
                     volume = (outer.target_root if result.get("status") == "direct-candidate"
                               else outer.base / "assembly/root")
+                    if result.get("status") == "direct-candidate":
+                        outer.assertEqual(result["direct_root"], volume)
                     for key in paths:
                         if key == "worktrees" and getattr(outer, "direct_mode", False):
                             relative = (outer.source/key).relative_to("/")
