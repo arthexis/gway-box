@@ -168,7 +168,9 @@ def scan(source, *, payloads, deadline, max_entries, max_bytes, delegated=(), si
                 target=os.readlink(name,dir_fd=fd)
                 if exclusions:
                     link = (source / child).parent / target
-                    if omitted(Path(os.path.normpath(link))) or omitted(link.resolve(strict=False)):
+                    # Compare the link text in the source namespace. Never
+                    # dereference an untrusted link into another mount.
+                    if omitted(Path(os.path.normpath("/" + str(link).lstrip("/")))):
                         raise ValueError("retained link depends on excluded resource")
                 attrs=attributes(f"/proc/self/fd/{fd}/{name}",symlink=True)
                 add(child,st,"symlink",attrs,target=target)

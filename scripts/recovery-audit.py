@@ -43,6 +43,7 @@ REQUIRED_CATEGORIES = {
     "offline": {"boot", "packages", "units", "worktrees", "releases", "databases", "owner-state", "identity", "excluded"},
     "live": {"health"}, "next-backup": {"backup-tools", "schedule"}}
 REMEDIATION = {
+    "excluded-dependency": "Materialize the retained dependency independently of the excluded path.",
     "not-present": "Restore the selected resource or correct the reviewed inventory.",
     "metadata-mismatch": "Compare the recorded metadata and the restored resource.",
     "value-mismatch": "Restore the recorded version or document an independently verified post-boot change.",
@@ -252,6 +253,20 @@ class Tree:
                     raise Unknown("selector changed")
                 return raw
             finally: os.close(data)
+    def link_dependency(self, p, exclusions):
+        # Interpret absolute links relative to the candidate, never the host.
+        with self.parent(p) as (fd,name,dev):
+            before = os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if before.st_dev != dev:
+                raise Unknown("unexpected nested mount")
+            if not stat.S_ISLNK(before.st_mode):
+                return False
+            target = os.readlink(name,dir_fd=fd)
+            if stamp(before) != stamp(os.stat(name,dir_fd=fd,follow_symlinks=False)):
+                raise Unknown("link changed")
+        path = posixpath.normpath(posixpath.join("/",posixpath.dirname(p),target)).lstrip("/")
+        return any(path == root or path.startswith(root + "/") for root in exclusions)
+
     def exists(self,p):
         try: self.meta(p); return True
         except FileNotFoundError: return False
@@ -530,6 +545,8 @@ def audit(baseline,tree,*,stage,identity,proof=None,seconds=30,probe=unit_probe,
     identity_verified=bool(proof and proof["candidate_identity"]==identity and identity["machine_sha256"]==baseline["source_identity"]["machine_sha256"])
     deadline=time.monotonic()+seconds
     rows=[]; readiness=[]
+    excluded = {r["selector"]["path"] for r in baseline["resources"]
+                if r["kind"]=="exclusion" and r["selector"]["reason"] in DISPOSABLE}
     for r in baseline["resources"]:
         if r["stage"]=="live" and stage=="offline" or r["stage"]=="next-backup" and stage=="offline":
             continue
@@ -540,7 +557,15 @@ def audit(baseline,tree,*,stage,identity,proof=None,seconds=30,probe=unit_probe,
         if r["kind"]=="owner-evidence" and r["selector"]["proof"]=="physical-boot":
             if stage!="live" or boot_id_sha256 is None or not entry or entry["observed_sha256"]!=boot_id_sha256:
                 entry=None
-        target.append(inspect_row(tree,r,entry,deadline,stage=="live",probe))
+        result = inspect_row(tree,r,entry,deadline,stage=="live",probe)
+        if (excluded and r["kind"]=="path" and result["state"]=="verified"
+                and (result["observed"] or {}).get("type")=="symlink"):
+            try:
+                if tree.link_dependency(r["selector"]["path"], excluded):
+                    result = outcome(r,"missing-failure","excluded-dependency")
+            except (OSError, ValueError):
+                result = outcome(r,"unknown","unsafe-or-unavailable")
+        target.append(result)
         if progress: progress(len(rows)+len(readiness),len(baseline["resources"]))
     # Stage and identity are distinct from file checks. A mismatch is confirmed
     # only with independent evidence; missing evidence is not proof of loss.

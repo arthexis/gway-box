@@ -86,6 +86,16 @@ class HostTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(self.root,self.boot,policy)
 
+    def test_offline_audit_rejects_retained_link_into_cache(self):
+        self.spec["resources"].extend([
+            audit.path("retained","owner-state","home/test/dependency"),
+            audit.row("uv","excluded","exclusion",dict(path="home/test/.cache/uv",
+                reason="uv-cache"),disposition="excluded")])
+        (self.root/"home/test/dependency").symlink_to("/home/test/.cache/uv/only-copy")
+        result = self.run_audit(stage="offline")
+        self.assertEqual(result["verdict"],"INCOMPLETE")
+        self.assertIn("excluded-dependency",{r["reason"] for r in result["resources"]})
+
     def test_no_blanket_or_unproved_discard(self):
         for path,pin in (("/var/tmp","a"*64),("/home/user/.codex","a"*64),
                          ("/var/lib/postgresql/15","a"*64),("/var/log/journal","")):

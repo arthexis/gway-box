@@ -569,7 +569,8 @@ def reconcile_host(inventory, graph, selection, policy, projection, *, homes, ev
         _freeze, (inventory, graph, selection, policy, projection))
     content = policy["content"]
     _sha(evidence_sha256)
-    if type(client_only) is not bool or type(retire_arthexis) is not bool or not homes:
+    if (type(client_only) is not bool or type(retire_arthexis) is not bool
+            or not isinstance(homes, (list,tuple)) or not homes):
         raise Deferred("explicit host review required")
     if content.get("dispositions") and not dispositions:
         raise Deferred("reconcile all previous dispositions explicitly")
