@@ -323,6 +323,25 @@ class Group:
     def recheck(self):
         return self.check()
 
+    def verify_dispositions(self, rows, deadline):
+        # This proof is independently measured by the pinned system site
+        # authority. A digest in the policy alone is not evidence of a
+        # safe disposition and the adapter must not manufacture the flags.
+        require(self.name == "system-rebuild" and self.admission is not None and rows)
+        deadline = min(deadline, self.deadline)
+        self.check()
+        verify = getattr(self.admission, "verify_dispositions", None)
+        require(callable(verify))
+        expected = {"request_id": self.review["request_id"],
+                    "policy_sha256": self.review["policy_sha256"],
+                    "dispositions_sha256": self.runtime.digest(rows),
+                    "evidence": [{**row, "owner_verified": True} for row in rows]}
+        observed = verify(copy.deepcopy(rows), deadline)
+        require(type(observed) is dict and observed == expected and
+                all(row["owner_verified"] is True for row in observed["evidence"]))
+        self.check()
+        return True
+
     @contextmanager
     def scope(self, directory, attempt, held):
         require(not self.scoped and self.active is None and self.name not in self.sealed)
@@ -446,7 +465,10 @@ class Group:
                 for identity, head, pages in data["exports"]:
                     require(len(witnesses) < len(source["source_heads"]))
                     witnesses.append(api.export_witness(pages, source_id=identity, recovered_head=head))
-                api.verify_roundtrip(self.rules, source, recovered, witnesses)
+                if "postgres" in self.members:
+                    api.verify_roundtrip(self.rules, source, recovered, witnesses)
+                else:
+                    api.verify_client_only_roundtrip(self.rules, source, recovered, witnesses)
             elif name == "reports-replay":
                 self.rules.fields(data, ())
                 measured = api.verify_warehouse(database("reports-warehouse"),
@@ -529,7 +551,8 @@ class Group:
         if direct:
             # Root has already authenticated these exact mounted volumes and
             # the original assembly receipt under the same held custody.
-            require(self.assembled and not self.direct_verified)
+            require(self.assembled and not self.direct_verified and
+                    Path(result["direct_root"]) == Path(directory))
             require(self.bundle["selection"]["bindings"] and any(
                 b["id"] == "worktrees" and b.get("git_layout", {}).get("transfer") == "direct-v1"
                 for b in self.bundle["selection"]["bindings"]))
@@ -609,7 +632,16 @@ def build_authorities(bundle, *, runtime, profiles, site):
     require(groups.keys() == graph.keys() == GROUPS)
     checked = {}
     for name, build in profiles.items():
-        key, members, requires, validate = build()
+        owner = build.owner_module
+        if name == "charging-recovery" and groups[name] == ("csms",):
+            # Explicit owner-supplied alternative, not removal of a logical
+            # database from the legacy profile. Actual absence and consumer
+            # scope are established in source, restore and target projections.
+            require(callable(getattr(owner, "build_client_only_authorities", None)) and
+                    callable(getattr(owner, "verify_client_only_roundtrip", None)))
+            key, members, requires, validate = owner.build_client_only_authorities()
+        else:
+            key, members, requires, validate = build()
         # Box's independently reviewed native SQLite supplement belongs to
         # the same held Remote group. Preserve the upstream owner module's
         # exact pin and projection API; only the explicit native binding is
@@ -630,7 +662,6 @@ def build_authorities(bundle, *, runtime, profiles, site):
                             binding["method"] == "sqlite")
         require(key == name and tuple(members) == groups[name] and requires == graph[name])
         require(all(resources[k] == spec for k, spec in members.items()))
-        owner = build.owner_module
         for hook in HOOKS[name]:
             require(callable(getattr(owner, hook, None)))
         checked[name] = members, requires, validate, owner

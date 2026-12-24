@@ -159,10 +159,20 @@ class GroupTests(unittest.TestCase):
                     return dict(**pins, installed_identity_verified=True,
                                 owner_coverage_verified=True, customer_impact_clear=outer.live)
 
+                def verify_dispositions(self, rows, deadline):
+                    outer.assertEqual(group, "system-rebuild")
+                    return dict(request_id=pins["request_id"],
+                                policy_sha256=outer.review["policy_sha256"],
+                                dispositions_sha256=digest(rows),
+                                evidence=[{**row, "owner_verified":
+                                           getattr(outer, "disposition_live", True)} for row in rows])
+
                 def assembled_measurement(self, paths, result, deadline):
                     outer.assertEqual(set(paths), set(outer.groups[group]))
                     volume = (outer.target_root if result.get("status") == "direct-candidate"
                               else outer.base / "assembly/root")
+                    if result.get("status") == "direct-candidate":
+                        outer.assertEqual(result["direct_root"], volume)
                     for key in paths:
                         if key == "worktrees" and getattr(outer, "direct_mode", False):
                             relative = (outer.source/key).relative_to("/")
@@ -449,8 +459,61 @@ class GroupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
 
+    def set_client_only_charging(self):
+        inv, selection, approval = (self.bundle[k] for k in
+                                    ("inventory", "selection", "approval"))
+        group = next(row for row in inv["groups"] if row["id"] == "charging-recovery")
+        group["members"].remove("postgres")
+        inv["resources"] = [row for row in inv["resources"] if row["id"] != "postgres"]
+        selection["bindings"] = [row for row in selection["bindings"] if row["id"] != "postgres"]
+        approval["resources"] = [row for row in approval["resources"] if row["id"] != "postgres"]
+        self.bundle["plan"]["mappings"] = [row for row in self.bundle["plan"]["mappings"]
+                                              if row["resource"] != "postgres"]
+        selection["inventory_sha256"] = digest(inv)
+        approval["selection_sha256"] = self.review["selection_sha256"] = digest(selection)
+        self.review["approval_sha256"] = digest(approval)
+        self.review["assembly_plan_sha256"] = digest(self.bundle["plan"])
+        self.bindings = selected._review(inv, self.bundle["dependencies"], selection,
+                                         approval, digest(approval))
+        for data in (self.source_rows, self.restore_rows, self.assembled_rows):
+            data["charging-recovery"] = dict(
+                csms_schema=A, source_heads={SOURCE: 7}, consumer_inventory=B,
+                postgresql=dict(role="client-only", local_server_absent=True,
+                                local_data_absent=True, local_consumers_absent=True))
+
+    def test_client_only_charging_native_group_roundtrip(self):
+        self.set_client_only_charging()
+        self.add_system_sqlite()
+        self.build()
+        with self.hold():
+            self.assertEqual(self.stage()["status"], "selected-stage-verified")
+            self.verify_assembly()
+        self.assertNotIn("postgres", self.calls)
+        self.assertIn("csms", self.calls)
+
+    def test_client_only_charging_rejects_unverified_local_data(self):
+        self.set_client_only_charging()
+        self.source_rows["charging-recovery"]["postgresql"]["local_data_absent"] = False
+        self.build()
+        with self.hold(), self.assertRaises(ValueError):
+            self.stage()
+        self.assertFalse((self.base/"stage/charging-recovery/receipt.json").exists())
+
     def test_canonical_root_and_groups_check_direct_candidate(self):
         self.canonical_direct_candidate(tamper=False)
+
+    def test_client_only_system_sqlite_and_direct_candidate_in_one_attempt(self):
+        self.set_client_only_charging()
+        self.add_system_sqlite()
+        self.canonical_direct_candidate(tamper=False)
+
+    def test_client_only_disposition_owner_denial_blocks_candidate(self):
+        self.set_client_only_charging()
+        self.add_system_sqlite()
+        self.disposition_live = False
+        with self.assertRaises(ValueError):
+            self.canonical_direct_candidate(tamper=False)
+        self.assertFalse((self.base/"stage").exists())
 
     def test_canonical_root_rejects_changed_native_sqlite_on_direct_candidate(self):
         self.canonical_direct_candidate(tamper=True)
@@ -514,8 +577,17 @@ class GroupTests(unittest.TestCase):
                       assembly_sha256=digest(observed), boot_reference_verified=True,
                       production_last_good=False)
         verify = auth["assembled_verifier"]
+        client = "postgres" not in self.bindings
+        content = {"postgres_client_only": True, "dispositions": [
+            dict(path="/home/example/.cache/uv", reason="uv-cache", evidence_sha256=A)]} if client else {}
         with patch.object(principal, "_identity"), patch.object(principal, "_power"), \
-             patch.object(runtime.card, "assembly", return_value=observed), auth["root_scope"](pins):
+             patch.object(principal, "_reviewed_policy", return_value=content), \
+             patch.object(principal, "_client_only", return_value=True), \
+             patch.object(runtime.card, "assembly", return_value=observed), auth["root_scope"](pins) as held:
+            if client:
+                flags = held.recheck()
+                self.assertTrue(flags["postgres_client_only_verified"])
+                self.assertTrue(flags["disposition_evidence_verified"])
             direct_git = selected.DirectGit(self.bindings, self.bundle["plan"]["mappings"], None, ())
             self.stage(direct=direct_git)
             assembled = self.base / "assembly"

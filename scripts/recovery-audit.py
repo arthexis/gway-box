@@ -297,11 +297,35 @@ def packages(tree,p):
     records = package_records(tree,p)
     return {"count":len(records),"inventory_sha256":digest(sorted(records))}
 
+def _postgres_config_only(tree):
+    """Only version/cluster/conf.d regular fragments, never a cluster config."""
+    base = "etc/postgresql"
+    if not tree.exists(base):
+        return True
+    for version in tree.names(base):
+        ver = base + "/" + version
+        if not re.fullmatch(r"[0-9]+", version) or tree.meta(ver)["type"] != "directory":
+            return False
+        for name in tree.names(ver):
+            cluster = ver + "/" + name
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or tree.meta(cluster)["type"] != "directory":
+                return False
+            for entry in tree.names(cluster):
+                path = cluster + "/" + entry
+                if entry != "conf.d" or tree.meta(path)["type"] != "directory":
+                    return False
+                for fragment in tree.names(path):
+                    if (not re.fullmatch(r"[A-Za-z0-9_.-]+\.conf", fragment)
+                            or tree.meta(path + "/" + fragment)["type"] != "file"):
+                        return False
+    return True
+
+
 def postgres_client(tree):
     names = {r[0] for r in package_records(tree,"var/lib/dpkg/status")}
     client = any(re.fullmatch(r"postgresql-client-[0-9]+", n) for n in names)
     server = any(re.fullmatch(r"postgresql(?:-[0-9]+)?", n) for n in names)
-    for path in ("var/lib/postgresql", "etc/postgresql", "usr/lib/postgresql"):
+    for path in ("var/lib/postgresql", "usr/lib/postgresql"):
         if not tree.exists(path):
             continue
         for name in tree.names(path):
@@ -309,7 +333,9 @@ def postgres_client(tree):
                 server |= tree.exists(path+"/"+name+"/bin/postgres")
             else:
                 server = True
-    return {"client_only": client and not server}
+    # A retained, inert conf.d fragment is not a server, a cluster or data.
+    # Reject any complete cluster configuration, link or unexpected entry.
+    return {"client_only": client and not server and _postgres_config_only(tree)}
 
 def git_pointer(base,value):
     if not value or any(ord(c)<32 for c in value): raise Unknown("invalid Git pointer")

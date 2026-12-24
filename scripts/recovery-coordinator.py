@@ -4,7 +4,7 @@ Trusted installed owner code supplies authenticated review and live scopes,
 not JSON callbacks. No activation, media preparation, or promotion. A failed
 or uncertain transaction leaves its durable reservation for reconciliation.
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -186,7 +186,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     if selected.is_direct(bindings):
         direct = selected.DirectGit(bindings, plan["mappings"],
                                     selected.git_owner(bindings, review["selected_user"]), exclusions)
-        root_flags += ("git_source_reservation_held",)
     now=datetime.now(timezone.utc)
     local,opening,closing,_,_=selected.schedule.window(policy,now)
     opening,closing=opening.astimezone(timezone.utc),closing.astimezone(timezone.utc)
@@ -234,13 +233,18 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     # All follow-up checks use frozen exact values, not caller-owned dictionaries.
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
-    with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root:
+    with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
+        direct_owner = None
+        direct_pins = None
+
         def check():
             supervisor.remaining(deadline)
             if not opening<=datetime.now(timezone.utc)<closing:
                 raise Deferred("reviewed run window ended")
             _proof(packages,{},("root_package_lock_held",))
             value=_proof(root,root_pins,root_flags)
+            if direct_owner is not None:
+                _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
             measured=budget.observe(workspace,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
@@ -307,13 +311,24 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             row["bytes"] = max(row["bytes"], (start.f_bfree - fs.f_bfree) * fs.f_frsize)
             row["inodes"] = max(row["inodes"], start.f_ffree - fs.f_ffree)
         active=[]
+        if direct:
+            # The direct source lease must cover its first seal through the
+            # actual target verification. It is not an independent Boolean
+            # claimed by the root or two reservations separated by assembly.
+            direct_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
+            direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
+                selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
+                deadline=restoration_deadline))
+            _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
         @contextmanager
         def admit(stage_pins, staging_binding):
             if dict(stage_pins)!=pins:
                 raise Deferred("selected stage pins differ")
             owner_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
-            with owner_scope(owner_pins,selected_user=review["selected_user"],
-                             owner_import_paths=owner_import_paths,deadline=restoration_deadline) as owner:
+            scope = nullcontext(direct_owner) if direct else owner_scope(
+                owner_pins,selected_user=review["selected_user"],
+                owner_import_paths=owner_import_paths,deadline=restoration_deadline)
+            with scope as owner:
                 class Held:
                     def restoration_recheck(self):
                         # Only exact cooperative ownership; no target,
@@ -402,8 +417,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         with ExitStack() as stack:
             if direct:
                 owner_pins = {k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
-                owner = stack.enter_context(owner_scope(owner_pins, selected_user=review["selected_user"],
-                    owner_import_paths=owner_import_paths, deadline=restoration_deadline))
+                if direct_owner is None or owner_pins != direct_pins:
+                    raise Deferred("direct Git source reservation unavailable")
+                owner = direct_owner
+                _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
                 def verify_direct(root, firmware):
                     return assembled_verifier(root, MappingProxyType(dict(assembled,
                         status="direct-candidate", firmware=firmware)))

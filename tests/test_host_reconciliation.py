@@ -28,6 +28,15 @@ class HostTests(unittest.TestCase):
         self.write("var/lib/dpkg/status",b"Package: postgresql-client-15\nStatus: install ok installed\nArchitecture: arm64\nVersion: 15\n")
         baseline = self.baseline()
         self.assertEqual(self.run_audit(baseline,stage="offline")["verdict"],"PERFECT")
+        self.write("etc/postgresql/15/main/conf.d/retained.conf",b"# inert configuration")
+        self.assertEqual(self.run_audit(baseline,stage="offline")["verdict"],"PERFECT")
+        active=self.write("etc/postgresql/15/main/postgresql.conf",b"port=5432")
+        self.assertEqual(self.run_audit(baseline,stage="offline")["verdict"],"INCOMPLETE")
+        active.unlink()
+        linked=self.root/"etc/postgresql/15/main/conf.d/linked.conf"
+        linked.symlink_to("retained.conf")
+        self.assertEqual(self.run_audit(baseline,stage="offline")["verdict"],"INCOMPLETE")
+        linked.unlink()
         self.write("var/lib/postgresql/15/main/PG_VERSION",b"15")
         self.assertEqual(self.run_audit(baseline,stage="offline")["verdict"],"INCOMPLETE")
 

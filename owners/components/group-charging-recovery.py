@@ -7,7 +7,10 @@ def validate(r, row, deps):
         r.sha(row[key])
     r.hashes(row["databases"])
     r.require(row["databases"])
-    heads = row["source_heads"]
+    validate_heads(r, row["source_heads"])
+
+
+def validate_heads(r, heads):
     r.require(type(heads) is dict and 0 < len(heads) <= 100000)
     for source, number in heads.items():
         r.sha(source)
@@ -20,6 +23,26 @@ def build_authorities():
         "postgres": ("postgresql", "postgres-logical"),
     }
     return "charging-recovery", members, ('system-rebuild',), validate
+
+
+def validate_client_only(r, row, deps):
+    """Explicit reviewed profile for a host with no local PostgreSQL server."""
+    r.fields(row, ("csms_schema", "source_heads", "postgresql", "consumer_inventory"))
+    r.sha(row["csms_schema"])
+    r.sha(row["consumer_inventory"])
+    r.fields(row["postgresql"], ("role", "local_server_absent", "local_data_absent",
+                                "local_consumers_absent"))
+    r.require(row["postgresql"] == dict(role="client-only", local_server_absent=True,
+                                      local_data_absent=True, local_consumers_absent=True))
+    for key in ("local_server_absent", "local_data_absent", "local_consumers_absent"):
+        r.require(row["postgresql"][key] is True)
+    validate_heads(r, row["source_heads"])
+
+
+def build_client_only_authorities():
+    # Explicit selection; never silently drop a PostgreSQL logical resource.
+    return "charging-recovery", {"csms": ("ocpp-csms", "owner-contract")}, (
+        "system-rebuild",), validate_client_only
 
 
 def export_witness(pages, *, source_id, recovered_head):
@@ -69,6 +92,16 @@ def verify_roundtrip(rules, captured, restored, witnesses):
     """Compare independently normalized logical restore and CSMS evidence."""
     for row in (captured, restored):
         validate(rules, row, {})
+    verify_export_roundtrip(rules, captured, restored, witnesses)
+
+
+def verify_client_only_roundtrip(rules, captured, restored, witnesses):
+    for row in (captured, restored):
+        validate_client_only(rules, row, {})
+    verify_export_roundtrip(rules, captured, restored, witnesses)
+
+
+def verify_export_roundtrip(rules, captured, restored, witnesses):
     rules.require(captured == restored)
     heads = {}
     for item in witnesses:

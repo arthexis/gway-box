@@ -90,6 +90,23 @@ def _power(limit, timeout):
     require(re.fullmatch(r"[0-9]{1,6}", temp) and 0 < int(temp) < limit)
 
 
+def _reviewed_policy(bundle, runtime):
+    raw = _trusted_bytes(Path("/etc/gway-box/recovery-policy.json"), runtime.card)
+    require(hashlib.sha256(raw).hexdigest() == bundle["review"]["policy_sha256"])
+    policy = runtime.selected.schedule.policy_module.parse(raw)
+    runtime.selected.schedule.policy_module.validate(policy)
+    runtime.selected.reviewed_exclusions(policy)
+    return policy["content"]
+
+
+def _client_only(runtime):
+    # Fixed live roots, never a caller-provided path. The source package and
+    # filesystem check does not stand in for the CSMS owner's consumer proof.
+    tree = runtime.selected.audit.Tree(Path("/"), Path("/boot/firmware"))
+    require(runtime.selected.audit.postgres_client(tree)["client_only"] is True)
+    return True
+
+
 def _owner_pins(bundle, group, runtime):
     review = bundle["review"]
     members = next(row["members"] for row in bundle["inventory"]["groups"] if row["id"] == group)
@@ -118,15 +135,33 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
         require(dict(pins) == expected and not active)
         deadline = time.monotonic() + review["estimated_seconds"]
         owners = []
+        policy_content = _reviewed_policy(bundle, runtime)
+        client_only = policy_content.get("postgres_client_only") is True
+        dispositions = policy_content.get("dispositions", [])
+        if client_only:
+            charging = next((g for g in bundle["inventory"]["groups"]
+                             if g["id"] == "charging-recovery"), None)
+            require(charging is not None and charging["members"] == ["csms"])
+        elif any(g["id"] == "charging-recovery" and g["members"] == ["csms"]
+                 for g in bundle["inventory"]["groups"]):
+            require(False)
 
         def check():
             runtime.supervisor.remaining(deadline)
             _identity(bundle, runtime)
             _power(bundle["custody"]["max_temperature_millicelsius"],
                    runtime.supervisor.remaining(deadline))
+            require(_reviewed_policy(bundle, runtime) == policy_content)
+            if client_only:
+                require(_client_only(runtime) is True)
             for proof, binding in owners:
                 runtime._proof(proof, binding, ("installed_identity_verified",
                     "owner_coverage_verified", "customer_impact_clear"))
+            if dispositions and len(owners) == len(groups):
+                system = next((proof for proof, binding in owners
+                               if binding["group"] == "system-rebuild"), None)
+                verify = getattr(system, "verify_dispositions", None)
+                require(callable(verify) and verify(copy.deepcopy(dispositions), deadline) is True)
             runtime.supervisor.remaining(deadline)
             return True
 
@@ -156,7 +191,9 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                             "target_health_verified": True, "all_namespace_mounts_holders_swap_clear": True,
                             "target_capacity_verified": True,
                             "target_empty_preflight_verified": device["prior_device_number"] is not None,
-                            "target_digest_verified": device["prior_device_number"] is None}
+                            "target_digest_verified": device["prior_device_number"] is None,
+                            **({"postgres_client_only_verified": True} if client_only else {}),
+                            **({"disposition_evidence_verified": True} if dispositions else {})}
 
             held = Held()
             active.append((held, media, deadline))
@@ -192,9 +229,12 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                     all(result[key] == value for key, value in assembled_receipt.items()
                         if key != "status"))
             require(media.verify_candidate_paths(directory, result["firmware"], result) is True)
+            # Supply the exact custodian-verified root to the private owner
+            # measurement contract. Never accept it from the writer caller.
+            owner_result = MappingProxyType({**result, "direct_root": Path(directory)})
             for name in groups:
                 held.recheck()
-                require(guards[name][1](Path(directory), result, deadline) is True)
+                require(guards[name][1](Path(directory), owner_result, deadline) is True)
             require(media.verify_candidate_paths(directory, result["firmware"], result) is True)
             direct_verified = True
             return True

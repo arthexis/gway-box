@@ -65,6 +65,15 @@ class ProviderTests(unittest.TestCase):
             with result["reconciliation_scope_factory"]({"group":"developer-continuation"},"dir",42):
                 self.fail("unreviewed restoration")
 
+    def test_grouped_git_companions_remain_native_only_with_reviewed_layout(self):
+        row = {"method": "git-worktree", "selectors": [
+            {"kind": "git-worktree"}, {"kind": "git-note"}, {"kind": "git-bare"}]}
+        self.assertFalse(provider._native(row))
+        row["git_layout"] = {"transfer": "direct-v1"}
+        self.assertTrue(provider._native(row))
+        row["selectors"].append({"kind": "directory"})
+        self.assertFalse(provider._native(row))
+
     def test_missing_or_wrong_owner_capture_fails(self):
         for explicit,sqlite_sets in (({},[]),({"history":self.capture,"dbs":self.capture},["dbs"]),
                                      ({"warehouse":self.capture},["dbs"]),({},["history","dbs"]),
