@@ -446,7 +446,10 @@ class Group:
                 for identity, head, pages in data["exports"]:
                     require(len(witnesses) < len(source["source_heads"]))
                     witnesses.append(api.export_witness(pages, source_id=identity, recovered_head=head))
-                api.verify_roundtrip(self.rules, source, recovered, witnesses)
+                if "postgres" in self.members:
+                    api.verify_roundtrip(self.rules, source, recovered, witnesses)
+                else:
+                    api.verify_client_only_roundtrip(self.rules, source, recovered, witnesses)
             elif name == "reports-replay":
                 self.rules.fields(data, ())
                 measured = api.verify_warehouse(database("reports-warehouse"),
@@ -609,7 +612,16 @@ def build_authorities(bundle, *, runtime, profiles, site):
     require(groups.keys() == graph.keys() == GROUPS)
     checked = {}
     for name, build in profiles.items():
-        key, members, requires, validate = build()
+        owner = build.owner_module
+        if name == "charging-recovery" and groups[name] == ("csms",):
+            # Explicit owner-supplied alternative, not removal of a logical
+            # database from the legacy profile. Actual absence and consumer
+            # scope are established in source, restore and target projections.
+            require(callable(getattr(owner, "build_client_only_authorities", None)) and
+                    callable(getattr(owner, "verify_client_only_roundtrip", None)))
+            key, members, requires, validate = owner.build_client_only_authorities()
+        else:
+            key, members, requires, validate = build()
         # Box's independently reviewed native SQLite supplement belongs to
         # the same held Remote group. Preserve the upstream owner module's
         # exact pin and projection API; only the explicit native binding is
@@ -630,7 +642,6 @@ def build_authorities(bundle, *, runtime, profiles, site):
                             binding["method"] == "sqlite")
         require(key == name and tuple(members) == groups[name] and requires == graph[name])
         require(all(resources[k] == spec for k, spec in members.items()))
-        owner = build.owner_module
         for hook in HOOKS[name]:
             require(callable(getattr(owner, hook, None)))
         checked[name] = members, requires, validate, owner

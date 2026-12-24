@@ -12,10 +12,10 @@
     "sha256": "29f7b43ae8ad487122f377207134eaf5a60ba62885552b1d9395a0d430508914"
   },
   "charging-recovery": {
-    "blob": "2b21d1af33fe000e342a0c208f501c458e491b35",
-    "commit": "068e35660b7989a40c01dd7a07ce007c98d475a4",
+    "blob": "05bc043c258989eac34ad8859cac2f8746def62a",
+    "commit": "a2501553a39ed8397545ba18da4ffa1a3b0394f0",
     "repo": "ocpp-csms",
-    "sha256": "28d0a58dac9cca9b85f98af23653a5b7be4753f0f6cfef2520ed44ed57acf46f"
+    "sha256": "9db33f1b55e8cce7af8b6f56d294c0d08e57c1d6578f451aa15b45fbba535b58"
   },
   "developer-continuation": {
     "blob": "6c5209375640adc69f0a3a3f47e1aae3b615325c",

@@ -449,7 +449,52 @@ class GroupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
 
+    def set_client_only_charging(self):
+        inv, selection, approval = (self.bundle[k] for k in
+                                    ("inventory", "selection", "approval"))
+        group = next(row for row in inv["groups"] if row["id"] == "charging-recovery")
+        group["members"].remove("postgres")
+        inv["resources"] = [row for row in inv["resources"] if row["id"] != "postgres"]
+        selection["bindings"] = [row for row in selection["bindings"] if row["id"] != "postgres"]
+        approval["resources"] = [row for row in approval["resources"] if row["id"] != "postgres"]
+        self.bundle["plan"]["mappings"] = [row for row in self.bundle["plan"]["mappings"]
+                                              if row["resource"] != "postgres"]
+        selection["inventory_sha256"] = digest(inv)
+        approval["selection_sha256"] = self.review["selection_sha256"] = digest(selection)
+        self.review["approval_sha256"] = digest(approval)
+        self.review["assembly_plan_sha256"] = digest(self.bundle["plan"])
+        self.bindings = selected._review(inv, self.bundle["dependencies"], selection,
+                                         approval, digest(approval))
+        for data in (self.source_rows, self.restore_rows, self.assembled_rows):
+            data["charging-recovery"] = dict(
+                csms_schema=A, source_heads={SOURCE: 7}, consumer_inventory=B,
+                postgresql=dict(role="client-only", local_server_absent=True,
+                                local_data_absent=True, local_consumers_absent=True))
+
+    def test_client_only_charging_native_group_roundtrip(self):
+        self.set_client_only_charging()
+        self.add_system_sqlite()
+        self.build()
+        with self.hold():
+            self.assertEqual(self.stage()["status"], "selected-stage-verified")
+            self.verify_assembly()
+        self.assertNotIn("postgres", self.calls)
+        self.assertIn("csms", self.calls)
+
+    def test_client_only_charging_rejects_unverified_local_data(self):
+        self.set_client_only_charging()
+        self.source_rows["charging-recovery"]["postgresql"]["local_data_absent"] = False
+        self.build()
+        with self.hold(), self.assertRaises(ValueError):
+            self.stage()
+        self.assertFalse((self.base/"stage/charging-recovery/receipt.json").exists())
+
     def test_canonical_root_and_groups_check_direct_candidate(self):
+        self.canonical_direct_candidate(tamper=False)
+
+    def test_client_only_system_sqlite_and_direct_candidate_in_one_attempt(self):
+        self.set_client_only_charging()
+        self.add_system_sqlite()
         self.canonical_direct_candidate(tamper=False)
 
     def test_canonical_root_rejects_changed_native_sqlite_on_direct_candidate(self):
