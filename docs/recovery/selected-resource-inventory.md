@@ -29,7 +29,7 @@ Production changes and P5 require separate authorization.
 
 ## Candidate selection bindings
 
-`gway-001.selection.json` is a companion to the 22-scope inventory and nine
+`gway-001.selection.json` is a companion to the 23-scope inventory and nine
 restore groups. It binds the canonical JSON SHA-256 of both exact documents
 and records one review entry for each required resource, including unresolved
 ones. Historical observed SQLite paths and enumeration roots are candidates,
@@ -45,8 +45,8 @@ Validate offline:
       docs/recovery/gway-001.dependencies.json \
       docs/recovery/gway-001.selection.json
 
-The public source plan provides 11 explicit historical path candidates, with
-12 resources still requiring concrete selection. Private owner selectors,
+The public source plan provides 12 explicit historical path candidates, with
+11 resources still requiring concrete selection. Private owner selectors,
 including private paths for Kindle, stay in protected owner artifacts rather
 than public source. A private selection can bind an exact owner source
 revision; that is provenance, not authorization. Every candidate retains an

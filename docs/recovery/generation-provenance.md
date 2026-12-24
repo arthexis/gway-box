@@ -116,11 +116,19 @@ not proof of a physical boot. No scheduler is activated by composing a draft.
 
 ## Remaining #98 integration
 
-- Validate the actual snapshot set against the resolved owner inventory
-  (including the durable fault store and previously missed Codex DB), which
-  requires the private operating-site review and live readiness evidence.
-  The coordinator's existing SQLite snapshot/restore primitive remains the
-  owner-scoped mechanism; no raw-copy or silent omissions are authorized.
+- The public inventory now requires a separate `remote-fault-history` native
+  SQLite resource (23 resources across nine groups). The previous 22-resource
+  private selection, site, approval and capacity evidence must be reconciled,
+  not re-pinned mechanically. The schema 2 installed dispatch checks every
+  explicitly selected standalone SQLite against a required baseline row and
+  exact root restore destination. Baseline Codex/fault SQLite paths missing
+  from the snapshot set defer. Final group verification covers each Codex
+  snapshot and the fault database, rejecting changed bytes or leftover SQLite
+  sidecars. Discovery remains owner-reviewed; `.db` (including codex-dev.db),
+  `.sqlite` and `.sqlite3` are supported by the existing snapshot mechanism.
+  Actual current private selected sets, reservations, owner commitments and
+  capacity still require live readiness evidence. Native snapshot integrity
+  does not certify historical journal coverage or boot.
 - Ensure the installed timer plan is regenerated for the explicit next
   maintenance window and verified future occurrence; an elapsed one-shot
   timer is not readiness. The legacy supplement in backup history is not

@@ -167,6 +167,42 @@ def _component_bytes(bundle):
     return result
 
 
+def _sqlite_generation_coverage(plan, bindings, baseline):
+    """Bind reviewed standalone SQLite resources to their audit and restore paths.
+
+    Owner-contract stores may carry separate proof. A Codex/fault-store
+    SQLite observation cannot be fulfilled by a raw base copy or another
+    resource. Never infer private selections from extension or basename.
+    """
+    audited={row["selector"]["path"] for row in baseline["resources"] if row["kind"]=="sqlite"}
+    offline={(row["selector"]["path"],row["owner"]) for row in baseline["resources"]
+             if row["kind"]=="sqlite" and row["stage"]=="offline"}
+    selected_paths=set()
+    for key,binding in bindings.items():
+        if binding["method"] not in ("sqlite","sqlite-discovery"):
+            continue
+        rows={row["id"]:Path(row["path"]).relative_to("/").as_posix() for row in binding["selectors"]}
+        if not rows or any(row["kind"]!="sqlite" for row in binding["selectors"]):
+            raise Deferred("exact SQLite generation selection required")
+        selected_paths.update(rows.values())
+        if any((path,binding["owner"]) not in offline for path in rows.values()):
+            raise Deferred("SQLite generation baseline missing reviewed database")
+        maps=[row for row in plan["mappings"] if row["resource"]==key]
+        if len(maps)==1 and maps[0]["source"]==".":
+            destination=Path(maps[0]["destination"])
+            actual={label:(destination/label).as_posix() for label in rows}
+        else:
+            actual={row["source"]:row["destination"] for row in maps}
+        if len(maps)!=len({row["source"] for row in maps}) or any(row["volume"]!="root" for row in maps) or actual!=rows:
+            raise Deferred("SQLite generation restore paths differ")
+    if not selected_paths<=audited:
+        raise Deferred("SQLite generation baseline missing reviewed database")
+    for path in audited:
+        if (path.startswith(("home/arthe/.codex/","home/arthe/.local/share/gway-agent-ops/codex-home/")) or
+                path=="var/lib/gway-fault-retention/faults.sqlite3") and path not in selected_paths:
+            raise Deferred("SQLite generation baseline database was not selected for snapshot")
+
+
 def _validate(bundle,policy_raw,provider_raw,mode):
     if (type(bundle) is not dict or type(bundle.get("schema_version")) is not int
             or bundle["schema_version"] not in (1,2)
@@ -214,6 +250,7 @@ def _validate(bundle,policy_raw,provider_raw,mode):
         if bundle["schema_version"]!=2:
             raise Deferred("generation evidence requires installed owner custody")
         generation,raw,baseline,parent=evidence
+        _sqlite_generation_coverage(bundle["plan"],bindings,baseline)
         if (generation["runtime_manifest_sha256"]!=bundle["custody"]["runtime_manifest_sha256"] or
                 generation["source_identity"]["machine_sha256"]!=bundle["custody"]["machine_id_sha256"]):
             raise Deferred("generation evidence and owner custody differ")

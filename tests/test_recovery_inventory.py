@@ -18,7 +18,7 @@ class RecoveryInventoryTest(unittest.TestCase):
 
     def test_source_inventory_remains_non_authoritative(self):
         result = inventory.validate(self.data)
-        self.assertEqual(result["resource_count"], 22)
+        self.assertEqual(result["resource_count"], 23)
         self.assertEqual(result["group_count"], 9)
         for field in ("inventory_complete", "restore_verified", "backup_admitted"):
             self.assertIs(result[field], False)

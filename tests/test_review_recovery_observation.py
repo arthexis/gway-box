@@ -51,7 +51,7 @@ class ObservationReviewTests(unittest.TestCase):
         path.write_text("fixture content must not appear")
         result = self.review(self.observed())
         self.assertEqual(result["resource_review_counts"], {
-            "selector-required": 11, "candidate-reconciliation-required": 10,
+            "selector-required": 11, "candidate-reconciliation-required": 11,
             "owner-review-required": 1})
         self.assertEqual(self.row(result, "remote-jobs")["owner"], "gway-remote")
         self.assertEqual(self.row(result, "remote-jobs")["review_state"], "owner-review-required")
@@ -59,7 +59,7 @@ class ObservationReviewTests(unittest.TestCase):
         self.assertEqual(self.row(result, "reports-auth")["review_state"],
                          "candidate-reconciliation-required")
         self.assertEqual(len(result["groups"]), 9)
-        self.assertEqual(sum(len(g["resources"]) for g in result["groups"]), 22)
+        self.assertEqual(sum(len(g["resources"]) for g in result["groups"]), 23)
         self.assertTrue(all(not g["group_resolved"] for g in result["groups"]))
         self.assertTrue(all(not r["resource_resolved"] for g in result["groups"]
                             for r in g["resources"]))

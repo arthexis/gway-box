@@ -29,7 +29,13 @@ owner capture and replay implementation passes operational acceptance.
 
 The eight external components in owners/components match the source revisions
 and hashes in owner-sources.json. System recovery remains native to Box.
-Update the lock and components together after review. Dispatch still checks
+Update the lock and components together after review. The Box installed
+adapter additionally requires the explicit native `remote-fault-history`
+SQLite resource under the same held Remote group when the reviewed inventory
+contains it. Its resource approval, snapshot/restore, and final payload hash
+are independent of the legacy job projection. The older v1 opaque Remote
+provider does not claim this new resource; do not treat that older manifest
+as coverage of the expanded inventory. Dispatch still checks
 the approved closure before compilation. No discovered package is imported.
 
 Each application capture lease must implement the context manager

@@ -121,7 +121,7 @@ class RestoreContractTests(unittest.TestCase):
             target, digest = self.stage(Path(tmp), selection=selection)
             result = contract.verify(target, digest, "arm64", "gway-001")
             self.assertTrue(result["candidate_selection_verified"])
-            self.assertEqual(result["candidate_path_count"], 11)
+            self.assertEqual(result["candidate_path_count"], 12)
             self.assertFalse(result["installed_paths_verified"])
             self.assertFalse(result["backup_admitted"])
 

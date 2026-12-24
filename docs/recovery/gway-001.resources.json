@@ -51,6 +51,12 @@
       "scope": "/var/lib/gway-exec/jobs.sqlite3"
     },
     {
+      "id": "remote-fault-history",
+      "owner": "gway-remote",
+      "method": "sqlite",
+      "scope": "/var/lib/gway-fault-retention/faults.sqlite3; durable retained faults, not the general journal"
+    },
+    {
       "id": "remote-receipts",
       "owner": "gway-remote",
       "method": "owner-contract",
@@ -160,9 +166,10 @@
       "members": [
         "remote-jobs",
         "executor-jobs",
-        "remote-receipts"
+        "remote-receipts",
+        "remote-fault-history"
       ],
-      "required_evidence": "reconcile jobs and receipts with owner-defined restart semantics"
+      "required_evidence": "reconcile jobs and receipts with owner-defined restart semantics; preserve the standalone retained-fault SQLite snapshot"
     },
     {
       "id": "charging-recovery",

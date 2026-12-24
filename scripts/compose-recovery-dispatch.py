@@ -58,7 +58,7 @@ def source_inputs():
     inv, graph = (installed._parse(read("docs/recovery/gway-001." + kind + ".json"))
                   for kind in ("resources", "dependencies"))
     order = runtime.supervisor.contract.order_groups(inv, graph)
-    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 22)
+    require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 23)
     names = ["root", "media", "group-adapters", *("group-" + key for key in order)]
     parts = {name: raw_hash(read("owners/components/" + name + ".py")) for name in names}
     provider = read("owners/recovery-provider.py")

@@ -25,11 +25,11 @@ class SelectionTests(unittest.TestCase):
 
     def test_candidate_inventory_complete_as_review_only(self):
         result = self.verify()
-        self.assertEqual(result["resource_count"], 22)
+        self.assertEqual(result["resource_count"], 23)
         self.assertEqual(result["group_count"], 9)
-        self.assertEqual(result["resources_with_candidate_paths"], 11)
+        self.assertEqual(result["resources_with_candidate_paths"], 12)
         self.assertEqual(result["resources_without_paths"], 11)
-        self.assertEqual(result["candidate_path_count"], 11)
+        self.assertEqual(result["candidate_path_count"], 12)
         for flag in ("inventory_complete", "installed_paths_verified", "owner_contracts_verified",
                      "backup_admitted", "restore_verified", "activation_authorized"):
             self.assertIs(result[flag], False)
@@ -102,7 +102,7 @@ class SelectionTests(unittest.TestCase):
         row = self.row("kindle-state")
         row["basis"] = {"kind": "owner-source", "repository": "fixture/owner", "revision": "a"*40}
         row["selectors"] = [{"id": "inbox", "kind": "directory", "path": "/private/fixture/inbox"}]
-        self.assertEqual(self.verify()["candidate_path_count"], 12)
+        self.assertEqual(self.verify()["candidate_path_count"], 13)
         row["basis"]["revision"] = "main"
         with self.assertRaises(ValueError):
             self.verify()
@@ -122,7 +122,7 @@ class SelectionTests(unittest.TestCase):
                 self.verify()  # Historical candidates cannot assert exact selection.
             row["basis"] = dict(basis)
             self.assertFalse(self.verify()["installed_paths_verified"])
-        self.assertEqual(self.verify()["candidate_path_count"], 13)
+        self.assertEqual(self.verify()["candidate_path_count"], 14)
         self.row("worktrees")["selectors"].append(
             {"id": "parent", "kind": "repository-parent", "path": "/other/repos"})
         with self.assertRaises(ValueError):
