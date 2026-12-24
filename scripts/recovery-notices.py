@@ -1,4 +1,5 @@
 """Optional, one-way backup telemetry. No provider calls in the supervisor."""
+import grp
 import hashlib
 import json
 import os
@@ -11,6 +12,21 @@ import time
 
 
 TERMINAL = {"verified": "completed", "failed": "failed", "interrupted": "interrupted"}
+
+
+LCD_SECONDS = 3
+SOUND_SECONDS = 6
+
+
+def _playback_groups(name, primary):
+    """Keep only pre-existing GPIO access on GPIO-equipped hosts."""
+    try:
+        gpio = grp.getgrnam("gpio").gr_gid
+        if gpio > 0 and gpio != primary and gpio in os.getgrouplist(name, primary):
+            return [gpio]
+    except (KeyError, OSError):
+        pass
+    return []
 
 
 class Episode:
@@ -38,7 +54,8 @@ class Episode:
             self.worker = subprocess.Popen(
                 ["/usr/bin/python3", "-I", "-B", __file__, review["box_id"], episode,
                  str(interval), str(time.monotonic())],
-                user=user.pw_uid, group=user.pw_gid, extra_groups=[], cwd="/",
+                user=user.pw_uid, group=user.pw_gid, cwd="/",
+                extra_groups=_playback_groups(review["selected_user"], user.pw_gid),
                 env={"PATH": "/usr/bin:/bin", "HOME": user.pw_dir,
                      "XDG_RUNTIME_DIR": f"/run/user/{user.pw_uid}",
                      "GWAY_LCD_SOUND_FORCE_LOCAL": "1", "PYTHONDONTWRITEBYTECODE": "1"},
@@ -89,7 +106,7 @@ class Episode:
             try:
                 self.worker.stdin.close()
                 # All recovery scopes have exited. Bound final delivery for oneshot units.
-                self.worker.wait(timeout=2.5)
+                self.worker.wait(timeout=LCD_SECONDS + SOUND_SECONDS + 1)
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
@@ -100,7 +117,7 @@ def local(command, *args):
         with subprocess.Popen([str(Path.home() / ".local/bin" / command), *args],
                               stdin=subprocess.DEVNULL, start_new_session=True) as child:
             try:
-                child.wait(timeout=1)
+                child.wait(timeout=SOUND_SECONDS if command == "sound" else LCD_SECONDS)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, 9)
     except OSError:

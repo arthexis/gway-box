@@ -57,6 +57,24 @@ class NoticeTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["env"]["GWAY_LCD_SOUND_FORCE_LOCAL"], "1")
             self.assertEqual(json.loads(write.call_args.args[1])[0], "failed")
 
+    def test_only_preexisting_gpio_membership_survives(self):
+        with patch.object(notices.grp, "getgrnam", return_value=Mock(gr_gid=993)), patch.object(
+                os, "getgrouplist", return_value=[1000, 27, 993, 44]) as groups:
+            self.assertEqual(notices._playback_groups("fixture", 1000), [993])
+            groups.return_value = [1000, 27]
+            self.assertEqual(notices._playback_groups("fixture", 1000), [])
+        with patch.object(notices.grp, "getgrnam", side_effect=KeyError):
+            self.assertEqual(notices._playback_groups("fixture", 1000), [])
+
+    def test_local_route_timeouts_allow_cold_start(self):
+        with patch.object(notices.subprocess, "Popen") as spawn:
+            child = spawn.return_value.__enter__.return_value
+            notices.local("lcd", "notice", "{}")
+            child.wait.assert_called_once_with(timeout=3)
+            child.wait.reset_mock()
+            notices.local("sound", "--event", "backup-completed", "--source", "gway-box")
+            child.wait.assert_called_once_with(timeout=6)
+
     def test_no_provider(self):
         with patch.object(notices.subprocess, "Popen", side_effect=FileNotFoundError):
             notices.publish("gway-001", "a"*32, 30, 0, ("prepare", None, None), start=True)
