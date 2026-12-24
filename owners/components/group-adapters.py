@@ -223,7 +223,30 @@ class SystemSnapshot:
                 os.fsync(fd)
             require(card._stamp(os.fstat(src.fileno())) == card._stamp(before))
 
+    def copy_directory(self, source, target, deadline, guard):
+        """Copy an already reviewed system tree with numeric owner preservation.
+
+        The ordinary user-owned restore intentionally rejects foreign owners.
+        Root system recovery instead uses the existing guarded card copy,
+        whose descriptor bindings and independent manifest checks preserve
+        mixed numeric ownership without executing any copied files.
+        """
+        import os
+        import stat
+        guard()
+        require(os.getresuid() == (0, 0, 0))
+        require(source.resolve(strict=True) == source and stat.S_ISDIR(source.lstat().st_mode))
+        require(target.parent.resolve(strict=True) == target.parent)
+        target.mkdir(mode=0o700)
+        before, after = source.lstat(), target.lstat()
+        self.runtime.card._copy(source, target, False,
+            self.runtime.supervisor.remaining(deadline),
+            (before.st_dev, before.st_ino), (after.st_dev, after.st_ino))
+        guard()
+        self.runtime.supervisor.remaining(deadline)
+
     def roundtrip(self, key, captured, restored, deadline, guard):
+        import os
         guard()
         for base in (captured, restored):
             base.mkdir(mode=0o700)
@@ -233,7 +256,12 @@ class SystemSnapshot:
             src, saved, recovered = Path(row["path"]), captured / label, restored / label
             original = self.measure(src, row["kind"], deadline)
             if row["kind"] == "directory":
-                self.runtime.supervisor.native_roundtrip("stable-tree", src, saved, recovered, deadline)
+                if os.getresuid() == (0, 0, 0):
+                    self.copy_directory(src, saved, deadline, guard)
+                    require(self.measure(saved, "directory", deadline) == original)
+                    self.copy_directory(saved, recovered, deadline, guard)
+                else:
+                    self.runtime.supervisor.native_roundtrip("stable-tree", src, saved, recovered, deadline)
             else:
                 self.copy_file(src, saved, deadline, guard)
                 guard()
