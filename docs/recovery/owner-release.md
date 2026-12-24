@@ -81,3 +81,9 @@ only the exact writable custody pair, supplies the verified candidate root to
 the site projection, and rejects mismatched or repeated verification. The
 private site must independently measure the real target, including the Git
 portable seals and all other owner invariants.
+
+### Single-use private base assembly
+
+The authenticated v2 assembly plan may opt into `base_transfer: single-use-private-v1`. Default behavior remains the independent base copy. The opt-in requires a canonical, private, owner-controlled `base-once-*` directory containing exactly the reviewed `root` and `firmware` trees, separate from the recovery workspace but on the same filesystem. The coordinator verifies this binding and counts free staging space after the base is allocated; only the redundant additional base copy is removed from the staging projection. Target capacity, native SQLite/Git owner evidence and reserve checks remain mandatory.
+
+After checking the exact base manifest and every overlay destination, assembly records a durable handoff intent and atomically moves the entire private pair with no-replace semantics. It verifies the moved base manifest, independently copies and verifies the selected restores, then remeasures the actual base projection outside the authenticated overlay paths. The plan-bound handoff receipt is included in the assembly receipt. A failed or uncertain handoff is not reusable; preserve the attempt for reconciliation, do not infer that the original private base is available or replay it. This never moves the live source root, mounts the candidate early, or skips the final candidate verification. The bounded two-million-entry limit covers the measured 001 full-system tree.

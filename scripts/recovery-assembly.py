@@ -6,6 +6,7 @@ base must be prepared with each overlay scope absent and exact enrolled boot
 references already set. All restored resource outputs must be explicitly
 mapped once; an unresolved/omitted artifact fails before assembly.
 """
+import ctypes
 import hashlib
 import importlib.util
 import json
@@ -246,6 +247,94 @@ def _copy_file(source,target,firmware,deadline):
     supervisor.tree.sync_dir(target.parent)
 
 
+BASE_TRANSFER = "single-use-private-v1"
+
+
+def consumes_base(plan):
+    """An authenticated v2 plan may consume one private staged base."""
+    return plan.get("base_transfer") == BASE_TRANSFER
+
+
+def private_base_parent(base_root, base_firmware, destination_parent):
+    """Require a single private same-filesystem pair, never a live root."""
+    root,firmware=Path(base_root),Path(base_firmware)
+    parent=supervisor.private_directory(root.parent)
+    dst=supervisor.private_directory(destination_parent)
+    if (not parent.name.startswith("base-once-") or root != parent/"root"
+            or firmware != parent/"firmware" or set(p.name for p in parent.iterdir()) != {"root","firmware"}
+            or supervisor.overlaps(parent,dst) or parent.stat().st_dev != dst.stat().st_dev):
+        raise Deferred("single-use base requires a private isolated same-filesystem pair")
+    for item in (root,firmware):
+        _,info=card._tree_root(item)
+        if info.st_dev != parent.stat().st_dev or info.st_uid != os.geteuid():
+            raise Deferred("private base tree binding differs")
+    return parent
+
+
+def _consume_base(base_root,base_firmware,destination,base,plan_sha256,deadline,guard):
+    """Move the sealed pair atomically, leaving an intent on any uncertainty."""
+    parent=private_base_parent(base_root,base_firmware,destination.parent)
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    old_fd=os.open(parent.parent,flags)
+    try:
+        new_fd=os.open(destination.parent,flags)
+        src_fd=None
+        try:
+            src_fd=os.open(parent.name,flags,dir_fd=old_fd)
+            source_info=os.fstat(src_fd)
+            children={name:os.stat(name,dir_fd=src_fd,follow_symlinks=False)
+                      for name in ("root","firmware")}
+            def verify_children():
+                return (set(os.listdir(src_fd)) == {"root","firmware"} and
+                        all(os.path.samestat(os.stat(name,dir_fd=src_fd,follow_symlinks=False),info)
+                            for name,info in children.items()))
+            def verify_named():
+                if (not os.path.samestat(os.fstat(old_fd),parent.parent.lstat())
+                        or not os.path.samestat(os.fstat(new_fd),destination.parent.lstat())
+                        or not os.path.samestat(os.stat(parent.name,dir_fd=old_fd,follow_symlinks=False),source_info)
+                        or not verify_children() or os.path.lexists(destination)):
+                    raise Deferred("private base handoff path changed")
+            verify_named()
+            supervisor.write_receipt(destination.parent,"base-handoff-intent.json",
+                {"schema_version":1,"plan_sha256":plan_sha256,"base_sha256":digest(base),
+                 "source_parent_device":source_info.st_dev,"source_parent_inode":source_info.st_ino})
+            if guard() is not True:
+                raise Deferred("private base handoff custody unavailable")
+            verify_named()
+            # The entire pair moves in one atomic no-replace operation; the
+            # path remains on source staging, never on candidate media.
+            try:
+                rename=ctypes.CDLL(None,use_errno=True).renameat2
+            except AttributeError:
+                raise Deferred("atomic no-replace base handoff unavailable") from None
+            rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+            rename.restype=ctypes.c_int
+            if rename(old_fd,os.fsencode(parent.name),new_fd,os.fsencode(destination.name),1)!=0:
+                error=ctypes.get_errno()
+                raise OSError(error,os.strerror(error))
+            os.fsync(old_fd)
+            os.fsync(new_fd)
+            if (os.path.lexists(parent) or not os.path.samestat(destination.lstat(),source_info)
+                    or not os.path.samestat(os.fstat(new_fd),destination.parent.lstat())
+                    or not verify_children()):
+                raise Deferred("private base handoff outcome uncertain")
+        finally:
+            if src_fd is not None:
+                os.close(src_fd)
+            os.close(new_fd)
+    finally:
+        os.close(old_fd)
+    if guard() is not True:
+        raise Deferred("private base handoff custody unavailable")
+    observed={v:card.manifest(destination/v,firmware=v=="firmware",deadline=deadline)
+              for v in ("root","firmware")}
+    if observed!=base:
+        raise Deferred("moved private base manifest mismatch")
+    return supervisor.write_receipt(destination,"base-handoff.json",
+        {"schema_version":1,"plan_sha256":plan_sha256,"base_sha256":digest(base),
+         "status":"single-use-private-base-moved"})
+
+
 PLAN_FIELDS=("schema_version","box_id","inventory_sha256","dependencies_sha256",
              "selection_sha256","approval_sha256","base_sha256","enrollment_sha256","mappings")
 
@@ -255,7 +344,10 @@ def validate_plan(plan, *, enrollment, request_id):
     version=plan.get("schema_version")
     if type(version) is not int or version not in (1,2):
         raise Deferred("unsupported assembly plan")
-    inv.fields(plan,PLAN_FIELDS+(("generation_evidence",) if version==2 else ()))
+    if "base_transfer" in plan and (version!=2 or not consumes_base(plan)):
+        raise Deferred("unsupported base handoff")
+    inv.fields(plan,PLAN_FIELDS+(("generation_evidence",) if version==2 else ())
+               +(("base_transfer",) if consumes_base(plan) else ()))
     if version==1:
         return None
     row=plan["generation_evidence"]
@@ -374,16 +466,20 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         if volume=="root" and str(relative) in ("etc/fstab","usr/lib/systemd/systemd"):
             raise Deferred("overlay may not replace base boot-critical files")
     check()
-    destination.mkdir(mode=0o700)
-    supervisor.tree.sync_dir(parent)
     roots={name:destination/name for name in bases}
-    for volume,source in bases.items():
-        target=roots[volume]
-        target.mkdir(mode=0o700)
-        copy_tree(source,target,volume=="firmware",deadline)
-        if card.manifest(target,firmware=volume=="firmware",deadline=deadline)!=base[volume]:
-            raise Deferred("base tree copy mismatch")
-        check()
+    handoff=None
+    if consumes_base(plan):
+        handoff=_consume_base(base_root,base_firmware,destination,base,plan_sha256,deadline,guard)
+    else:
+        destination.mkdir(mode=0o700)
+        supervisor.tree.sync_dir(parent)
+        for volume,source in bases.items():
+            target=roots[volume]
+            target.mkdir(mode=0o700)
+            copy_tree(source,target,volume=="firmware",deadline)
+            if card.manifest(target,firmware=volume=="firmware",deadline=deadline)!=base[volume]:
+                raise Deferred("base tree copy mismatch")
+            check()
     modified={}
     expected=[]
     for source,volume,relative in mappings:
@@ -424,8 +520,18 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     # specific boot references before the writer can receive the result.
     verify_execution(stage,pins=pins,execution_sha256=execution_sha256,
                      inventory=inventory,dependencies=dependencies,deadline=deadline)
-    if {"root":card.manifest(base_root,firmware=False,deadline=deadline),
-        "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}!=base:
+    if handoff is not None:
+        # The original base was consumed, not copied. Compare the actual
+        # resulting base projection, omitting only authenticated overlays;
+        # overlap and exact overlay content were independently checked above.
+        for volume in roots:
+            omitted=tuple(str(relative) for _,vol,relative in mappings if vol==volume)
+            observed=card._manifest(roots[volume],firmware=volume=="firmware",deadline=deadline,
+                                    allow_empty_lost_found=False,delegated=(),direct_paths=omitted)
+            if observed!=base[volume]:
+                raise Deferred("consumed base changed outside reviewed overlays")
+    elif {"root":card.manifest(base_root,firmware=False,deadline=deadline),
+          "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}!=base:
         raise Deferred("base changed during assembly")
     prepared=None
     if plan["schema_version"]==2:
@@ -439,6 +545,8 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     outcome={"schema_version":1,**pins,"execution_sha256":execution_sha256,"plan_sha256":plan_sha256,
              "assembly_sha256":digest(actual),"status":"assembled-selected-candidate",
              "boot_reference_verified":True,"boot_tested":False,"production_last_good":False}
+    if handoff is not None:
+        outcome["base_handoff_sha256"]=handoff
     if prepared is not None:
         outcome["generation_evidence"]=prepared
     return {**outcome,"receipt_sha256":supervisor.write_receipt(destination,"receipt.json",outcome)}

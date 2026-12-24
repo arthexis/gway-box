@@ -226,6 +226,17 @@ class ActivityTests(unittest.TestCase):
         result=budget.verify_projection({"a":{}},base,self.stage,statvfs=lambda _:self.fs)
         self.assertEqual(result["minimum_projected_inodes"],21)
         self.assertEqual(result["minimum_projected_bytes"],2400+21*512)
+        consumed=budget.verify_projection({"a":{}},base,self.stage,
+                        statvfs=lambda _:self.fs,consume_base=True)
+        self.assertEqual(consumed["minimum_projected_inodes"],14)
+        self.assertEqual(consumed["minimum_projected_bytes"],900+14*512)
+        budget.required_bytes=consumed["minimum_projected_bytes"]
+        budget.required_inodes=consumed["minimum_projected_inodes"]
+        with self.assertRaises(system.Deferred):
+            budget.verify_projection({"a":{}},base,self.stage,statvfs=lambda _:self.fs)
+        budget.verify_projection({"a":{}},base,self.stage,statvfs=lambda _:self.fs,consume_base=True)
+        budget.required_bytes=1000000
+        budget.required_inodes=1000
         with self.assertRaises(system.Deferred):
             budget.verify_projection({"a":{},"b":{}},base,self.stage,statvfs=lambda _:self.fs)
         budget.required_bytes=1000

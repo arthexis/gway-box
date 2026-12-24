@@ -28,7 +28,8 @@ class Proof:
 class Budget:
     required_bytes=1
     def __init__(self, **kwargs): pass
-    def verify_projection(self,bindings,base,workspace):
+    def verify_projection(self,bindings,base,workspace,*,consume_base=False):
+        self.consume_base=consume_base
         return {"projection_verified":True}
     def observe(self,path,*,binding=None,initial=False):
         info=path.lstat()
@@ -240,6 +241,67 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256((self.w.dst_root/generation.BASELINE).read_bytes()).hexdigest(),result["baseline_sha256"])
         self.assertFalse(outcome["boot_tested"])
 
+    def enable_single_use_base(self):
+        self.enable_generation()
+        base=self.f.root/"base-once-fixture"
+        base.mkdir(mode=0o700)
+        for name,source in (("root",self.w.root),("firmware",self.w.firmware)):
+            shutil.copytree(source,base/name,symlinks=True)
+        self.kw.update(base_root=base/"root",base_firmware=base/"firmware")
+        self.plan["base_transfer"]=c.assembly.BASE_TRANSFER
+        self.review["assembly_plan_sha256"]=c.digest(self.plan)
+        return base
+
+    def test_single_use_base_moves_pair_without_second_copy(self):
+        base=self.enable_single_use_base()
+        inode=(base/"root").stat().st_ino
+        def assemble(destination,**kw):
+            def copier(source,target,*rest):
+                self.assertNotIn(source,(base/"root",base/"firmware"))
+                shutil.copytree(source,target,dirs_exist_ok=True,symlinks=True)
+            return c.assembly.assemble(destination,**kw,copy_tree=copier)
+        self.kw["assemble"]=assemble
+        result=self.run_fixture()
+        attempt=self.workspace/("attempt-"+self.review["request_id"])
+        self.assertFalse(base.exists())
+        self.assertEqual((attempt/"assembly/root").stat().st_ino,inode)
+        self.assertTrue((attempt/"base-handoff-intent.json").is_file())
+        self.assertTrue((attempt/"assembly/base-handoff.json").is_file())
+        self.assertTrue((self.w.root/"state.txt").is_file())
+        self.assertEqual((self.w.dst_root/"state.txt").read_text(),"private fixture")
+        self.assertEqual(result["status"],"candidate-offline-verified")
+
+    def test_single_use_base_rejects_extra_sibling_before_capture(self):
+        base=self.enable_single_use_base()
+        (base/"not-reviewed").write_text("prevent accidental move")
+        with self.assertRaises(ValueError):self.run_fixture()
+        self.assertTrue((base/"root").is_dir())
+        self.assertNotIn("root-enter",self.events)
+        self.assertNotIn("media-enter",self.events)
+
+    def test_single_use_base_tamper_never_writes_candidate(self):
+        base=self.enable_single_use_base()
+        def assemble(destination,**kw):
+            original=c.assembly._copy_file
+            def corrupt(source,target,firmware,deadline):
+                original(source,target,firmware,deadline)
+                (destination/"root/state.txt").write_text("changed outside overlay")
+            with patch.object(c.assembly,"_copy_file",side_effect=corrupt):
+                return c.assembly.assemble(destination,**kw,copy_tree=lambda a,b,*rest:
+                                           shutil.copytree(a,b,dirs_exist_ok=True,symlinks=True))
+        self.kw["assemble"]=assemble
+        with self.assertRaisesRegex(ValueError,"consumed base changed"):
+            self.run_fixture()
+        self.assertFalse(base.exists())
+        self.assertNotIn("media-enter",self.events)
+
+    def test_single_use_base_manifest_mismatch_never_moves(self):
+        base=self.enable_single_use_base()
+        (base/"root/state.txt").write_text("changed")
+        with self.assertRaises(ValueError):self.run_fixture()
+        self.assertTrue(base.exists())
+        self.assertNotIn("media-enter",self.events)
+
     def test_generation_wrong_source_never_captures_or_writes(self):
         self.enable_generation()
         self.observation["blockdevices"][0]["children"][0]["uuid"]="different-source"
@@ -305,10 +367,13 @@ class IntegrationTests(unittest.TestCase):
     def test_direct_git_and_generation_provenance_in_one_attempt(self):
         self.direct_git_fixture(generation=True)
 
+    def test_single_use_base_direct_git_and_generation(self):
+        self.direct_git_fixture(generation=True,consume=True)
+
     def test_direct_lease_loss_after_assembly_cannot_reach_media(self):
         self.direct_git_fixture(generation=False, lose_reservation=True)
 
-    def direct_git_fixture(self, *, generation, lose_reservation=False):
+    def direct_git_fixture(self, *, generation, lose_reservation=False, consume=False):
         import json
         import tempfile
         import test_git_layout
@@ -339,7 +404,11 @@ class IntegrationTests(unittest.TestCase):
             key = name + "_sha256"
             self.plan[key] = self.review[key] = c.digest(getattr(f,name))
         self.review["assembly_plan_sha256"] = c.digest(self.plan)
-        if generation:
+        base_once=None
+        if consume:
+            self.assertTrue(generation)
+            base_once=self.enable_single_use_base()
+        elif generation:
             self.enable_generation()
         def replay(path,result):
             if result["status"] == "direct-candidate":
@@ -379,6 +448,9 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(set(json.loads((attempt/"staging-peaks.json").read_bytes())),
                          {"capture","assemble","candidate"})
         self.assertFalse((attempt/"assembly/root"/relative/"dirty").exists())
+        if consume:
+            self.assertFalse(base_once.exists())
+            self.assertTrue((attempt/"assembly/base-handoff.json").is_file())
 
     def test_end_to_end_real_capture_assembly_payload_and_journal(self):
         outcome=self.run_fixture()

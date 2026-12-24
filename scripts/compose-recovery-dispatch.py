@@ -189,7 +189,8 @@ def check_capacity(bundle, bindings, base, units):
     budget = runtime.system.ResourceBudget(**review["budget"])
     # Explicit review inputs only. No statvfs of the operator's real workspace.
     return budget.verify_projection(bindings, base, None,
-                                    statvfs=lambda _: SimpleNamespace(f_frsize=units["staging"]))
+                                    statvfs=lambda _: SimpleNamespace(f_frsize=units["staging"]),
+                                    consume_base=runtime.assembly.consumes_base(bundle["plan"]))
 
 
 def check_window(run, raw, now):
@@ -225,9 +226,12 @@ def check_window(run, raw, now):
 def compose(review, data, now):
     version=review.get("schema_version")
     require(type(version) is int and version in (1,2) and review["box_id"] == BOX)
+    if "base_transfer" in review:
+        require(version==2 and runtime.assembly.consumes_base(review))
     fields(review, ("schema_version", "box_id", "source_sha256", "site_sha256", "inputs",
                     "paths", "owner_import_paths", "system_reviews", "custody", "enrollment",
-                    "base", "allocation_units", "mappings", "run")+(("generation_evidence",) if version==2 else ()))
+                    "base", "allocation_units", "mappings", "run")+(("generation_evidence",) if version==2 else ())
+                    +(("base_transfer",) if "base_transfer" in review else ()))
     fields(review["paths"], PATHS)
     fields(review["inputs"], INPUTS)
     fields(data, INPUTS)
@@ -259,6 +263,11 @@ def compose(review, data, now):
     plan = bundle["plan"] = dict(**shared, base_sha256=digest(review["base"]), mappings=review["mappings"])
     if version==2:
         plan.update(schema_version=2,generation_evidence=review["generation_evidence"])
+        if "base_transfer" in review:
+            root,firmware=(Path(review["paths"][k]) for k in ("base_root","base_firmware"))
+            require(root==root.parent/"root" and firmware==root.parent/"firmware"
+                    and root.parent.name.startswith("base-once-"))
+            plan["base_transfer"]=review["base_transfer"]
         runtime.assembly.validate_plan(plan,enrollment=bundle["enrollment"],request_id=request)
     bundle["review"] = {**shared, **run, "request_id": request, "policy_sha256": raw_hash(raw),
                         "assembly_plan_sha256": digest(plan), "owner_runtime_sha256": installed._runtime_pin(bundle),
