@@ -25,7 +25,9 @@ def _callable(value):
 def _native(row):
     kinds={item["kind"] for item in row["selectors"]}
     return ((row["method"]=="sqlite" and kinds=={"sqlite"})
-            or (row["method"]=="git-worktree" and kinds=={"git-worktree"})
+            or (row["method"]=="git-worktree" and "git-worktree" in kinds and
+                (kinds=={"git-worktree"} or ("git_layout" in row and kinds <= {
+                    "git-worktree", "git-note", "git-bundles", "git-bare", "git-container"})))
             or (row["method"]=="stable-tree" and kinds=={"directory"}))
 
 
