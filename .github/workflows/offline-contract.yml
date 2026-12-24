@@ -1,10 +1,12 @@
 name: Offline contract
 on:
   pull_request:
+  workflow_dispatch: # explicit trusted main-only cache warming; no post-merge build
 permissions:
   contents: read
 jobs:
   unit:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -30,6 +32,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
   offline-integrity:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -57,6 +60,7 @@ jobs:
           PYTHON="$(command -v python3)"
           sudo -n unshare --mount --propagation private -- "$PYTHON" -B tests/integration/audit_readonly_ext4.py
   postgres-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -75,6 +79,7 @@ jobs:
           BINDIR="$(pg_config --bindir)"
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/postgres_roundtrip.py --bindir "$BINDIR"
   native-resolver-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -86,6 +91,7 @@ jobs:
           "$PYTHON" -m pip --version
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/native_resolution.py
   ansible-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -98,6 +104,7 @@ jobs:
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "$PYTHON" -B tests/integration/ansible_staging.py
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "$PYTHON" -B tests/integration/ansible_timer.py
   arm64-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -109,6 +116,7 @@ jobs:
           "$PYTHON" -m pip --version
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/arm64_staging.py
   real-components-arm64-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -162,6 +170,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
   owner-components-arm64-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -185,6 +194,7 @@ jobs:
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/owner_arm64_components.py "$PWD/acquisition"
   remaining-public-arm64-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
@@ -233,6 +243,7 @@ jobs:
           PYTHON="$(command -v python3)"
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/remaining_public_arm64.py "$PWD/acquisition" "$RUNNER_TEMP/box-remaining"
   bastion-arm64-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -254,6 +265,7 @@ jobs:
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$RUNNER_TEMP/box-bastion-tools/bin/python" -B tests/integration/bastion_arm64_staging.py "$PWD/acquisition/gway-bastion"
 
   owner-boundary-offline:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -306,6 +318,7 @@ jobs:
           sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B tests/integration/kindle_recovery.py "$PWD/acquisition/kindle-boundary"
 
   codex-native-offline:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'arthexis/gway-box')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -330,19 +343,55 @@ jobs:
           git diff --stat -- Cargo.lock
           mkdir -p thread-store/tests
           cp "$GITHUB_WORKSPACE/tests/integration/box_native_history.rs" thread-store/tests/box_native_history.rs
+      - name: Derive exact native build cache identity
+        id: cache-key
+        working-directory: acquisition/codex-native/codex-rs
+        run: python3 -B "$GITHUB_WORKSPACE/tests/integration/codex_cache_key.py" >> "$GITHUB_OUTPUT"
+      - name: Restore exact compiled target cache
+        id: native-cache
+        if: steps.cache-key.outputs.key != ''
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: acquisition/codex-native/codex-rs/target
+          key: ${{ steps.cache-key.outputs.key }}
       - name: Generate private synthetic recovery subset
         run: python3 -B tests/integration/ci_timing.py phase --label codex-fixture --output "$RUNNER_TEMP/box-codex-fixture.json" -- python3 -B tests/integration/native_codex_fixture.py "$RUNNER_TEMP/box-native-fixture"
       - name: Build native Codex history acceptance without network
         working-directory: acquisition/codex-native/codex-rs
         run: |
           export BOX_NATIVE_FIXTURE="$RUNNER_TEMP/box-native-fixture"
-          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-build --output "$RUNNER_TEMP/box-codex-build.json" -- sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline -p codex-thread-store --test box_native_history --no-run
+          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-build --output "$RUNNER_TEMP/box-codex-build.json" -- sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 "CARGO_TARGET_DIR=$PWD/target" cargo test --locked --offline -p codex-thread-store --test box_native_history --no-run
       - name: Native migration and projection acceptance without network
         working-directory: acquisition/codex-native/codex-rs
         run: |
           export BOX_NATIVE_FIXTURE="$RUNNER_TEMP/box-native-fixture"
-          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-test --output "$RUNNER_TEMP/box-codex-test.json" -- sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline -p codex-thread-store --test box_native_history -- --nocapture
+          python3 -B "$GITHUB_WORKSPACE/tests/integration/ci_timing.py" phase --label codex-test --output "$RUNNER_TEMP/box-codex-test.json" -- sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "HOME=$HOME" "BOX_NATIVE_FIXTURE=$BOX_NATIVE_FIXTURE" CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 "CARGO_TARGET_DIR=$PWD/target" cargo test --locked --offline -p codex-thread-store --test box_native_history -- --nocapture
           (cd "$BOX_NATIVE_FIXTURE" && sha256sum -c subset.sha256)
+      - name: Bound trusted cache before saving
+        id: cache-bound
+        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'arthexis/gway-box' && steps.cache-key.outputs.key != '' && steps.native-cache.outputs.cache-hit != 'true'
+        working-directory: acquisition/codex-native/codex-rs
+        run: |
+          bytes=$(du -sb target | cut -f1)
+          if [ "$bytes" -le 4294967296 ]; then
+            echo 'save=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'save=false' >> "$GITHUB_OUTPUT"
+            echo "Native target cache exceeds 4 GiB; not saved"
+          fi
+      - name: Save trusted native build cache
+        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'arthexis/gway-box' && steps.cache-bound.outputs.save == 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: acquisition/codex-native/codex-rs/target
+          key: ${{ steps.cache-key.outputs.key }}
+      - name: Record native cache outcome
+        if: always()
+        env:
+          BOX_CACHE_KEY: ${{ steps.cache-key.outputs.key }}
+          BOX_CACHE_HIT: ${{ steps.native-cache.outputs.cache-hit }}
+        run: |
+          python3 -B -c 'import json, os, pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"box-codex-cache.json"; p.write_text(json.dumps({"key": os.environ.get("BOX_CACHE_KEY") or None, "exact_hit": os.environ.get("BOX_CACHE_HIT") == "true"},sort_keys=True)+"\n")'
       - name: Retain Codex phase timing evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -353,5 +402,6 @@ jobs:
             ${{ runner.temp }}/box-codex-fixture.json
             ${{ runner.temp }}/box-codex-build.json
             ${{ runner.temp }}/box-codex-test.json
+            ${{ runner.temp }}/box-codex-cache.json
           if-no-files-found: warn
           retention-days: 30
