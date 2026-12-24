@@ -379,6 +379,64 @@ class GroupTests(unittest.TestCase):
             self.assertEqual((src.stat().st_uid, src.stat().st_gid),
                              (dst.stat().st_uid, dst.stat().st_gid))
 
+    def add_system_sqlite(self):
+        self.system_snapshot = True
+        inv, selection, approval = (self.bundle[k] for k in
+                                    ("inventory", "selection", "approval"))
+        system = next(row for row in inv["groups"] if row["id"] == "system-rebuild")
+        for key in ("sound-event-history", "lcd-event-history"):
+            source = self.source / key
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute("CREATE TABLE records(name TEXT)")
+                db.execute("INSERT INTO records VALUES (?)", (key,))
+            # Preserve the same resource schema as the existing native fault DB.
+            resource = copy.deepcopy(next(row for row in inv["resources"]
+                                              if row["id"] == "remote-fault-history"))
+            resource.update(id=key, owner="gway-lcd-sound")
+            inv["resources"].append(resource)
+            system["members"].append(key)
+            binding = copy.deepcopy(next(row for row in selection["bindings"]
+                                            if row["id"] == "remote-fault-history"))
+            binding.update(id=key, owner="gway-lcd-sound",
+                           selectors=[dict(id="item", kind="sqlite", path=str(source))])
+            selection["bindings"].append(binding)
+            approval["resources"].append(dict(id=key, binding_sha256=digest(binding),
+                                              owner_evidence_sha256=B))
+            self.bundle["plan"]["mappings"].append(dict(group="system-rebuild", resource=key,
+                source=".", volume="root", destination=key))
+        selection["inventory_sha256"] = digest(inv)
+        approval["selection_sha256"] = self.review["selection_sha256"] = digest(selection)
+        self.review["approval_sha256"] = digest(approval)
+        self.review["assembly_plan_sha256"] = digest(self.bundle["plan"])
+        self.bindings = selected._review(inv, self.bundle["dependencies"], selection,
+                                         approval, digest(approval))
+
+    def test_system_native_sqlite_roundtrip(self):
+        self.add_system_sqlite()
+        self.build()
+        with self.hold():
+            self.assertEqual(self.stage()["status"], "selected-stage-verified")
+            self.verify_assembly()
+        self.assertNotIn("sound-event-history", self.calls)
+        self.assertNotIn("lcd-event-history", self.calls)
+
+    def test_system_native_sqlite_rejects_sidecar(self):
+        self.add_system_sqlite()
+        self.build()
+        with self.hold():
+            self.stage()
+            with self.assertRaises(ValueError):
+                self.verify_assembly(lambda root:
+                    (root/"lcd-event-history/item-wal").write_bytes(b"invalid"))
+
+    def test_system_native_sqlite_rejects_raw_file(self):
+        self.add_system_sqlite()
+        binding = next(row for row in self.bundle["selection"]["bindings"]
+                       if row["id"] == "lcd-event-history")
+        binding["selectors"][0]["kind"] = "file"
+        with self.assertRaises(ValueError):
+            self.build()
+
     def test_every_group_has_a_replay_rejection(self):
         cases = [
             ("system-rebuild", "identity", {}),

@@ -13,6 +13,10 @@ from types import MappingProxyType
 GROUPS = frozenset(("system-rebuild", "developer-continuation", "remote-continuation",
                     "charging-recovery", "reports-replay", "artifact-recovery",
                     "mail-replay", "arthexis-recovery", "kindle-replay"))
+SYSTEM_SQLITE = {
+    "sound-event-history": ("gway-lcd-sound", "sqlite"),
+    "lcd-event-history": ("gway-lcd-sound", "sqlite"),
+}
 ADMISSION = ("installed_identity_verified", "owner_coverage_verified", "customer_impact_clear")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -301,7 +305,9 @@ class Group:
         completed = False
         with self.site["hold_admission"](pins, deadline) as owner:
             if self.name == "system-rebuild" and getattr(owner, "system_snapshot_v1", None) is True:
-                self.snapshot = SystemSnapshot(self.runtime, self.bindings)
+                self.snapshot = SystemSnapshot(self.runtime, {
+                    key: binding for key, binding in self.bindings.items()
+                    if key not in SYSTEM_SQLITE})
             else:
                 require(callable(getattr(owner, "assembled_measurement", None)))
             self.admission = owner
@@ -487,7 +493,8 @@ class Group:
         source = self.projection(self.snapshot.projection(self.deadline) if self.snapshot is not None else
                                  self.active.source_measurement(self.deadline))
         self.witness.recheck()
-        recovered = self.projection(self.snapshot.projection(self.deadline, restored=restored)
+        recovered = self.projection(self.snapshot.projection(self.deadline, restored={
+                                        key: restored[key] for key in self.snapshot.rows})
                                     if self.snapshot is not None else
                                     self.active.restore_measurement(restored, prior, self.deadline))
         require(self.runtime.digest(source) == self.runtime.digest(recovered))
@@ -506,7 +513,8 @@ class Group:
                 self.deadline, firmware=self.firmware))
             self.witness.recheck()
             assembly_facts = self.projection(self.snapshot.projection(
-                self.deadline, restored=restored, firmware=self.firmware))
+                self.deadline, restored={key: restored[key] for key in self.snapshot.rows},
+                firmware=self.firmware))
             require(self.runtime.digest(assembly_facts) == self.runtime.digest(expected_fat))
             self.witness.recheck()
         self.pending = {"facts": recovered, "witnesses": witnesses, "paths": dict(restored),
@@ -537,7 +545,8 @@ class Group:
             parts[part] = path
         require(set(outputs) == set(self.members))
         self.runtime.supervisor.remaining(deadline)
-        observed = self.projection(self.snapshot.projection(deadline, outputs=outputs, firmware=self.firmware)
+        observed = self.projection(self.snapshot.projection(deadline, outputs={
+                                       key: outputs[key] for key in self.snapshot.rows}, firmware=self.firmware)
                                    if self.snapshot is not None else
                                    self.admission.assembled_measurement(outputs, result, deadline))
         require(self.runtime.digest(observed) == self.sealed[self.name]["assembly_sha256"])
@@ -591,6 +600,17 @@ def build_authorities(bundle, *, runtime, profiles, site):
         if name=="remote-continuation" and "remote-fault-history" in groups[name]:
             require("remote-fault-history" not in members)
             members={**members,"remote-fault-history":("gway-remote","sqlite")}
+        # Native sound/LCD snapshots have independent owner approval and
+        # payload verification. Never let them enter the stable-file projection.
+        if name == "system-rebuild":
+            for resource, spec in SYSTEM_SQLITE.items():
+                if resource in groups[name]:
+                    require(resource not in members)
+                    members = {**members, resource: spec}
+            for binding in bundle["selection"]["bindings"]:
+                if binding["id"] in members and binding["id"] in SYSTEM_SQLITE:
+                    require(runtime.selected._native(binding) and
+                            binding["method"] == "sqlite")
         require(key == name and tuple(members) == groups[name] and requires == graph[name])
         require(all(resources[k] == spec for k, spec in members.items()))
         owner = build.owner_module
