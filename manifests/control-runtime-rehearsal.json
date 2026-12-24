@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "base": {
+    "artifact_id": 17720236434,
+    "run_id": 51468972723,
+    "head_sha": "669dfea43c694e6b0dfe66f69ab0b765ecedcd10",
+    "name": "bookworm-arm64-control-candidate",
+    "sha256": "548b044bb69050faf5565513f6ec2d4ca177b0ccab638724643ad5f199c16eef"
+  },
+  "wheelsets": {
+    "artifact_id": 17723820557,
+    "run_id": 51476160279,
+    "head_sha": "1ba1b8ce3ba1153e974227660bf04b26f7235390",
+    "name": "public-control-wheelsets-bookworm-arm64-candidate",
+    "sha256": "4a7a08b016005a7b4f02db2d1f30fb8d5a5d0ab09ecf6fe707ceee4ed9f1dde1"
+  }
+}

@@ -1,0 +1,54 @@
+name: Exact control runtime rehearsal (ARM64)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/control-runtime-rehearsal.yml'
+      - 'scripts/fetch-control-rehearsal-artifacts.py'
+      - 'manifests/control-runtime-rehearsal.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime-smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch only reviewed, exact public CI archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/fetch-control-rehearsal-artifacts.py manifests/control-runtime-rehearsal.json "$RUNNER_TEMP/rehearsal"
+      - name: Unpack exact control root without build packages
+        run: |
+          stage="$RUNNER_TEMP/rehearsal"
+          (cd "$stage/base"; sha256sum -c SHA256SUMS; test "$(cat profile.txt)" = control; zstd -t root.tar.zst)
+          cmp manifests/public-control-wheelsets.json "$stage/wheelsets/public-control-wheelsets.json"
+          sudo mkdir -m 0755 "$stage/root"
+          sudo tar --zstd --numeric-owner --acls --xattrs -xpf "$stage/base/root.tar.zst" -C "$stage/root"
+          sudo mkdir -m 0755 "$stage/root/work"
+          sudo chown "$(id -u):$(id -g)" "$stage/root/work"
+          cp scripts/build-public-control-wheelsets.py "$stage/root/work/"
+          cp -a "$stage/wheelsets" "$stage/root/work/wheels"
+          mkdir -m 0700 "$stage/root/work/staging"
+          # The prior acquisition receipt is retained separately; the copied
+          # receipt inside the root will be independently regenerated.
+          cp "$stage/root/work/wheels/offline-acceptance.json" "$stage/prior-acceptance.json"
+      - name: Execute all three wheelset installs and entrypoints offline on exact root
+        run: |
+          stage="$RUNNER_TEMP/rehearsal"
+          sudo unshare --net -- chroot --userspec="$(id -u):$(id -g)" "$stage/root" /usr/bin/env HOME=/work PATH=/usr/bin:/bin /bin/sh -ec 'cd /work; /usr/bin/python3 build-public-control-wheelsets.py verify --lock /work/wheels/public-control-wheelsets.json --output /work/wheels --staging /work/staging'
+          mkdir "$stage/evidence"
+          cp manifests/control-runtime-rehearsal.json "$stage/evidence/"
+          cp "$stage/root/work/wheels/offline-acceptance.json" "$stage/evidence/actual-runtime-acceptance.json"
+          cp "$stage/prior-acceptance.json" "$stage/evidence/"
+          (cd "$stage/evidence"; sha256sum *.json >SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: exact-control-runtime-offline-evidence
+          path: ${{ runner.temp }}/rehearsal/evidence/
+          retention-days: 5
+          if-no-files-found: error
