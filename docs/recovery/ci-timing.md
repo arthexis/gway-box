@@ -26,3 +26,28 @@ for wall-clock critical path, distinguishing queue wait from execution; never
 sum concurrent job durations as the elapsed workflow time. Keep timing data
 separate from the existing synthetic backup evidence. This does not optimize,
 cache, or change the actual recovery schedule.
+
+## Native Codex warm target cache
+
+The native test remains mandatory for every PR. Fetch exact upstream source
+and locked dependencies, generate a fresh synthetic subset, and run the same
+locked Cargo build and test in the network-isolated namespace even on a hit.
+The target directory alone is an optimization: an exact cache key binds the
+upstream revision, normalized lock file, native test source, Rust/Cargo and
+linker versions, hosted image identity, architecture and fixed build flags.
+There is no prefix fallback and missing identity means a cold build.
+
+Because GitHub PR caches are isolated by ref, only an explicitly dispatched
+trusted main-branch run of **Offline contract** saves an exact successful
+target cache (at most 4 GiB). The dispatch runs only the Codex job, not an
+extra post-merge CI suite; a PR can restore but cannot populate the shared
+trusted cache. Warm it once after merging this change, then again only when an
+exact key changes or expires. The cache contains no actual history, fixture
+inputs, credentials, package registry, or SD-card backup content. It is
+regenerable hosted CI data, not recovery evidence. No dependency validation
+or actual native acceptance is skipped on a cache hit.
+
+Compare the cache outcome JSON and the fetch/build/test phase timing artifacts
+for equivalent cold and warm runs. Missing/evicted caches are ordinary misses,
+not grounds for weakening the offline test. Do not publish speedups before
+measuring a real exact hit.
