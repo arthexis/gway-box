@@ -16,8 +16,8 @@ disable future episodes. No timer or device is activated by installation.
 
 The reviewed non-root selected user needs the installed `~/.local/bin/lcd`
 and `~/.local/bin/sound` routes and a live user runtime under /run/user.
-The worker forces local delivery with the normal event mappings. It has
-no supplementary groups or recovery descriptors. Check session audio access
+The worker forces local delivery with the normal event mappings. It retains only existing supplementary gpio membership and inherits no
+recovery descriptors. Check session audio access
 and mute/cooldown settings in the separate physical acceptance window.
 
 ## Episode boundaries
@@ -105,7 +105,7 @@ Never pass resource names, paths, logs, exception messages or credentials.
 An unprivileged worker starts once and reads small atomic records from a
 nonblocking pipe. It coalesces samples before publication. The first terminal
 transition discards pending updates and exits. Pipe saturation can drop
-telemetry. The supervisor allows up to 2.5 seconds after all recovery scopes
+telemetry. The supervisor allows up to 10 seconds after all recovery scopes
 exit for final delivery before returning the unchanged result. Do not
 retry uncertain cues or reconstruct them from receipts. The reservation
 prevents replay across dispatches. A hard kill may lose a cue.
@@ -118,7 +118,7 @@ directory so reboot clears state. Never delete other owners' notices.
 
 Keep all peripheral I/O off the recovery path. Use fixed installed commands
 under the authorized LCD user, a clean environment, closed inherited handles,
-no shell and a one-second timeout per call. Never execute user-owned code as
+no shell and timeouts of three seconds for LCD and six seconds for sound. Never execute user-owned code as
 the root supervisor. Skip publication if that boundary cannot be established.
 Isolate publisher startup and delivery failures. No waiting in owner scopes,
 new persistent diagnostics, journal samples or changes to backup receipts.
