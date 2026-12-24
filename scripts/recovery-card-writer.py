@@ -119,7 +119,7 @@ def worktree_manifest(path, *, deadline):
                      allow_empty_lost_found=False, delegated=("state", "devices"))
 
 
-def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None):
+def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None, direct_paths=()):
     """Hash actual payloads incrementally, including root metadata and links.
 
     FAT has no Unix xattrs/ACLs/ownership. Compare exact paths/types/contents,
@@ -167,7 +167,9 @@ def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, pr
                     if not stat.S_ISDIR(lost.st_mode) or lost.st_dev != start.st_dev or any(child.iterdir()):
                         raise Deferred("unexpected lost+found content")
                     continue
-                walk(child, child.name if relative == "." else relative+"/"+child.name, depth+1)
+                name = child.name if relative == "." else relative+"/"+child.name
+                if name not in direct_paths:
+                    walk(child, name, depth+1)
         elif stat.S_ISREG(before.st_mode):
             size += before.st_size
             if size > MAX_BYTES:
@@ -409,7 +411,7 @@ def required_flags(single):
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, progress=None):
+                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, progress=None, direct=None, verify_direct=None):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
@@ -485,13 +487,32 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     expected = assembly(root, firmware, enrollment, deadline)
     if supervisor.digest(supervisor.canonical_json(expected)) != pins["assembly_sha256"]:
         raise Deferred("assembled tree digest mismatch")
+    root_capacity = dict(expected["root"])
+    if direct is not None:
+        if not callable(verify_direct):
+            raise Deferred("direct owner restore verifier required")
+        for key, value in direct.capacity().items():
+            root_capacity[key] += value
+        root_capacity["entries"] += 1
+        if root_capacity["entries"] > MAX_ENTRIES or root_capacity["bytes"] > MAX_BYTES:
+            raise Deferred("direct Git exceeds candidate bounds")
     def require_empty_capacity():
         _empty(target_firmware, firmware=True)
         _empty(target_root, firmware=False)
         _capacity(target_firmware, expected["firmware"], reserve_bytes, reserve_inodes, firmware=True)
-        _capacity(target_root, expected["root"], reserve_bytes, reserve_inodes, firmware=False)
+        _capacity(target_root, root_capacity, reserve_bytes, reserve_inodes, firmware=False)
 
     intent = {}
+    if direct is not None:
+        # Include the complete measured Git payload even for an in-place
+        # rotation. Reclaimable blocks are checked again after base transfer.
+        check()
+        fs = os.statvfs(target_root)
+        if (fs.f_frsize <= 0 or root_capacity["entries"] + reserve_inodes > fs.f_files
+                or root_capacity["bytes"] + root_capacity["entries"] * fs.f_frsize
+                + reserve_bytes > fs.f_blocks * fs.f_frsize):
+            raise Deferred("direct Git exceeds target capacity")
+        direct.recheck_sources(deadline, check)
     if reuse:
         prepare = getattr(proof, "prepare_replacement", None)
         if not single_reader and not callable(prepare):
@@ -547,6 +568,39 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         progress.phase("recheck")
     if observed != expected or assembly(root, firmware, enrollment, deadline) != expected:
         raise Deferred("candidate copy or assembled source verification failed")
+    if direct is not None:
+        check()
+        # The ordinary assembly has been read back in full, including seals
+        # and separately restored owner overlays. Only these slots may change.
+        supervisor.write_receipt(journal, "direct-intent.json", {
+            "assembly_sha256": pins["assembly_sha256"], "direct_git": direct.capacity()})
+        def outside(path):
+            return _manifest(path, firmware=False, deadline=deadline,
+                             allow_empty_lost_found=True, delegated=(), direct_paths=direct.paths)
+        def subtree(path):
+            return manifest(path, firmware=False, deadline=deadline)
+        try:
+            _capacity(target_root, direct.capacity(), reserve_bytes, reserve_inodes + 1, firmware=False)
+            overlays = direct.transfer(target_root, bindings[1], deadline, check, subtree)
+            check()
+            sync(target_root)
+            check()
+            if verify_direct(target_root, target_firmware) is not True:
+                raise Deferred("direct owner restore not verified")
+            check()
+            intent.update(direct.verify(target_root, overlays, deadline, check, subtree))
+            if (outside(root) != outside(target_root)
+                    or manifest(target_firmware, firmware=True, deadline=deadline) != expected["firmware"]
+                    or assembly(root, firmware, enrollment, deadline) != expected):
+                raise Deferred("candidate changed outside authorized Git slots")
+            _capacity(target_root, {"bytes": 0, "entries": 0}, reserve_bytes, reserve_inodes, firmware=False)
+            intent["final_root"] = manifest(target_root, firmware=False, deadline=deadline,
+                                            allow_empty_lost_found=True)
+            check()
+        except BaseException as error:
+            supervisor.write_receipt(journal, "direct-failure.json", {
+                "status": "unaccepted", "error": type(error).__name__, "errno": getattr(error, "errno", None)})
+            raise
     boot_references(target_root, target_firmware, enrollment)
     check()
     outcome = {"schema_version": 1, **pins, **intent, "status": "candidate-filesystems-verified",

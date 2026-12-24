@@ -9,7 +9,7 @@ test "$#" -ge 1
 profile=${2:-minimal}
 case "$profile" in
   minimal) additional= ;;
-  control) additional=accountsservice,avahi-daemon,bluez,cron,adb,lightdm,nginx,rtkit,systemd-timesyncd,udisks2,uuid-runtime,vsftpd,xserver-xorg-core,lxde-core ;;
+  control|control-client) additional=accountsservice,avahi-daemon,bluez,cron,adb,lightdm,nginx,rtkit,systemd-timesyncd,udisks2,uuid-runtime,vsftpd,xserver-xorg-core,lxde-core ;;
   *) echo "Unknown base profile" >&2; exit 2 ;;
 esac
 test "$#" -le 2
@@ -21,6 +21,7 @@ mkdir keys
 gpg --batch --dearmor -o keys/pi.gpg archive.asc
 cp /usr/share/keyrings/debian-archive-keyring.gpg keys/debian.gpg
 packages=systemd-sysv,udev,dbus,network-manager,openssh-server,sudo,python3,python3-venv,ca-certificates,git,rsync,locales,iproute2,kmod,initramfs-tools,firmware-brcm80211,linux-image-rpi-v8,raspi-firmware,postgresql-15,python3-apt,raspberrypi-sys-mods,wireless-regdb,wpasupplicant,nftables,curl,zstd,tar,gzip,tzdata
+if [[ "$profile" == control-client ]]; then packages=${packages/postgresql-15/postgresql-client-15}; fi
 if [[ -n "$additional" ]]; then packages="$packages,$additional"; fi
 mmdebstrap --mode=root --variant=minbase --include="$packages" --keyring="$PWD/keys" \
   --aptopt='APT::Install-Recommends "false"' --aptopt='Acquire::Retries "2"' \

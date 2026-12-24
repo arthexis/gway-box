@@ -9,6 +9,9 @@ permissions:
   contents: read
 jobs:
   build:
+    strategy:
+      matrix:
+        profile: [control, control-client]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
@@ -20,10 +23,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring
       - name: Build clean base in disposable runner
-        run: sudo bash scripts/build-reduced-base.sh "$RUNNER_TEMP/base" control
+        run: sudo bash scripts/build-reduced-base.sh "$RUNNER_TEMP/base" ${{ matrix.profile }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: bookworm-arm64-control-candidate
+          name: bookworm-arm64-${{ matrix.profile }}-candidate
           path: ${{ runner.temp }}/base/output/
           compression-level: 0
           retention-days: 5

@@ -85,6 +85,10 @@ def validate(data, graph, selection):
         if grouped:
             layout = row["git_layout"]
             fields = ("inactive", "owner") if "owner" in layout else ("inactive",)
+            if "transfer" in layout:
+                if layout["transfer"] != "direct-v1":
+                    raise ValueError("unknown Git transfer")
+                fields += ("transfer",)
             inventory.fields(layout, fields + (("exceptions",) if "exceptions" in layout else ()))
             if "owner" in layout:
                 owner = layout["owner"]
