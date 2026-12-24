@@ -391,6 +391,23 @@ class Custody:
             self.binding["replacement_sha256"] = self.bundle["review"]["replacement_sha256"]
         self.actual = observed
 
+    def verify_candidate_paths(self, root, firmware, result):
+        """Only the active writable mounts of this exact admitted attempt."""
+        require(self.used and self.binding is not None and
+                set(self.allowed) == set(self.parts))
+        require(result["assembly_sha256"] == self.binding["assembly_sha256"] and
+                result["execution_sha256"] == self.binding["execution_sha256"])
+        require(all(result[key] == self.binding[key] for key in
+                    ("request_id", "policy_sha256", "selection_sha256")))
+        for volume, path, number in zip(("firmware", "root"),
+                                        (Path(firmware), Path(root)), self.parts):
+            require(path == self.paths[volume] == path.resolve(strict=True))
+            allowed = self.allowed[number]
+            require(allowed[0] == path and allowed[2] == "rw" and
+                    _number(path.lstat().st_dev) == number)
+        self.recheck()
+        return True
+
     @contextmanager
     def _partition(self, number, fs, mode, path):
         self._inspect(probe=True)
