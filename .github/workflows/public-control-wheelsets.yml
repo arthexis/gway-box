@@ -73,7 +73,7 @@ jobs:
       - name: Acquire and pin native Python 3.11 wheels
         run: |
           root="$RUNNER_TEMP/wheel-root"
-          sudo chroot --userspec="$(id -u):$(id -g)" "$root" /usr/bin/env HOME=/work PATH=/usr/bin:/bin             /bin/sh -ec 'cd /work; python3 -m venv acquisition-venv; acquisition-venv/bin/python build-public-control-wheelsets.py acquire --lock /work/public-control-wheelsets.json --sources /work/sources --output /work/out'
+          sudo chroot --userspec="$(id -u):$(id -g)" "$root" /usr/bin/env HOME=/work PATH=/usr/bin:/bin             /bin/sh -ec 'cd /work; python3 -m venv acquisition-venv; acquisition-venv/bin/python -m pip --isolated install --no-cache-dir --only-binary=:all: --no-deps wheel==0.45.1; acquisition-venv/bin/python build-public-control-wheelsets.py acquire --lock /work/public-control-wheelsets.json --sources /work/sources --output /work/out'
       - name: Independently install wheelsets without network or device access
         run: |
           root="$RUNNER_TEMP/wheel-root"
