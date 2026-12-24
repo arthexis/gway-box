@@ -5,6 +5,7 @@ from io import BytesIO
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -346,6 +347,35 @@ class GroupTests(unittest.TestCase):
             self.verify_assembly()
         self.assertEqual(set(self.calls), {k for k,v in self.bindings.items()
                          if v["method"] in ("postgres-logical", "owner-contract")})
+
+    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("rsync"),
+                         "root and rsync required for mixed numeric owners")
+    def test_system_snapshot_restores_mixed_numeric_ownership(self):
+        adapters = wiring.load("root_mixed_owner", COMPONENTS/"group-adapters.py")
+        bindings = {key: copy.deepcopy(self.bindings[key]) for key in
+                    ("boot-root", "node-identity", "peripheral-config")}
+        directory = self.source/"peripheral-config"
+        directory.unlink()
+        directory.mkdir(mode=0o700)
+        (directory/"user-config").write_text("fixture")
+        (directory/"root-config").write_text("fixture-root")
+        os.chown(directory, 1000, 1000)
+        os.chown(directory/"user-config", 1000, 1000)
+        (directory/"user-config").chmod(0o600)
+        bindings["peripheral-config"]["selectors"][0]["kind"] = "directory"
+        snapshot = adapters.SystemSnapshot(runtime, bindings)
+        captured, restored = self.base/"capture", self.base/"restore"
+        snapshot.roundtrip("peripheral-config", captured, restored, self.deadline,
+                           lambda: True)
+        for name in ("user-config", "root-config"):
+            original = directory/name
+            for target in (captured/"item"/name, restored/"item"/name):
+                self.assertEqual(original.read_bytes(), target.read_bytes())
+                self.assertEqual((original.stat().st_uid, original.stat().st_gid),
+                                 (target.stat().st_uid, target.stat().st_gid))
+        self.assertEqual(restored.joinpath("item").stat().st_uid,1000)
+        self.assertEqual(snapshot.measure(directory,"directory",self.deadline),
+                         snapshot.measure(restored/"item","directory",self.deadline))
 
     def test_system_snapshot_through_coordinator(self):
         import test_recovery_coordinator as coordinator
