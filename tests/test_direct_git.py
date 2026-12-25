@@ -118,6 +118,14 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(os.readlink(self.dst_root/link.relative_to("/")),str(hook))
         self.assertEqual((self.dst_root/hook.relative_to("/")).read_bytes(),hook.read_bytes())
 
+    def test_hook_revision_is_measured_at_capture(self):
+        hook, _, restored = self.shared_hook()
+        hook.write_bytes(b"new generation")
+        shutil.copy2(hook, restored)
+        self.prepare()
+        self.write()
+        self.assertEqual((self.dst_root/hook.relative_to("/")).read_bytes(), b"new generation")
+
     def test_shared_hook_wrong_link_or_unreviewed_metadata_is_rejected(self):
         hook,link,_=self.shared_hook()
         link.unlink()

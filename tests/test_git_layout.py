@@ -250,7 +250,22 @@ class GitLayoutTests(unittest.TestCase):
         self.capture()
         self.assertEqual((self.restore / "main/.venv/package").stat().st_nlink, 1)
 
-    def test_review_changed_content_fails(self):
+    def test_exception_scope_authorizes_identity_only(self):
+        path = self.external(".venv/package")
+        info = path.stat()
+        sv = stage["supervisor"]
+        def pin(value):
+            return sv.digest(sv.canonical_json(value))
+        item = pin([".venv/package", "file", info.st_uid, info.st_gid, 0o644, 2])
+        self.work["git_layout"]["exceptions"]["main"] = {
+            "source": pin(["git-exception-scope-v1", [item]]),
+            "restored": pin(["git-exception-scope-v1", []])}
+        path.chmod(0o644)
+        path.write_text("new payload")
+        self.capture()
+        self.assertEqual((self.restore/"main/.venv/package").read_text(), "new payload")
+
+    def test_legacy_exact_exception_does_not_expand(self):
         self.external(".venv/package").write_text("changed")
         with self.assertRaises(stage["supervisor"].Deferred):
             self.capture()

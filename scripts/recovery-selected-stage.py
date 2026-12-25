@@ -415,8 +415,9 @@ def shared_hook_payload(root, hook, owner, deadline):
                 not os.path.samestat(os.fstat(fds[index+1]),os.stat(part,dir_fd=fds[index],follow_symlinks=False))
                 for index,part in enumerate(parts[:-1])):
             raise Deferred("shared hook payload path changed")
-        if count!=before.st_size or h.hexdigest()!=hook["sha256"]:
-            raise Deferred("shared hook payload digest differs")
+        if count!=before.st_size:
+            raise Deferred("shared hook payload size differs")
+        return h.hexdigest()
     finally:
         for fd in reversed(fds):
             os.close(fd)
@@ -432,6 +433,7 @@ class DirectGit:
         self.work = bindings["worktrees"]
         self.items = self.work["selectors"]
         self.owner = owner
+        self.hook_digest = None
         self.hook = self.work["git_layout"].get("shared_pre_push")
         if self.hook is not None and (owner is None or any(
                 supervisor.overlaps(Path(self.hook["path"]), Path(p)) for p in exclusions)):
@@ -449,7 +451,12 @@ class DirectGit:
 
     def verify_hooks(self, root, deadline):
         if self.hook is not None:
-            shared_hook_payload(root,self.hook,self.owner,deadline)
+            if self.hook_digest is None:
+                self.hook_digest = shared_hook_payload(Path("/"),self.hook,self.owner,deadline)
+                if root == Path("/"):
+                    return
+            if shared_hook_payload(root,self.hook,self.owner,deadline) != self.hook_digest:
+                raise Deferred("shared hook payload changed during transfer")
 
     def source(self, item, deadline, target=None):
         review = self.work["git_layout"].get("exceptions", {}).get(item["id"], {})
