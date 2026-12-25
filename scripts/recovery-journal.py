@@ -94,6 +94,15 @@ class Journal:
         if type(request_id) is not str or not ID.fullmatch(request_id):
             raise ValueError("invalid request ID")
 
+    def require_available(self, request_id):
+        """Read-only preflight while a process-bound deployment lease is held."""
+        self._request(request_id)
+        with self.transaction(read_only=True) as db:
+            if db.execute("SELECT 1 FROM requests WHERE request_id=?", (request_id,)).fetchone():
+                raise Busy("request already recorded; reconcile before further work")
+            if db.execute("SELECT 1 FROM requests WHERE state='active' LIMIT 1").fetchone():
+                raise Busy("local cooperative reservation busy or unreconciled")
+
     def reserve(self, request_id, kind):
         """Reserve exclusively among cooperating participants in one transaction.
 

@@ -1,0 +1,519 @@
+"""Generate one private recovery base inside the admitted backup transaction.
+
+The persistent contract declares policy, not a predicted manifest. The actual
+base is sealed by the coordinator before selected-resource capture and handed
+to assembly without a second payload copy. No block device operations here.
+"""
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import time
+
+MAX_ITEMS = 4096
+RUNTIME_DIRS = ("dev", "proc", "sys", "run", "boot/firmware",
+                "var/lib/gway-box/staging")
+
+
+class Deferred(ValueError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Deferred(reason)
+
+
+def path(value):
+    require(type(value) is str and value.startswith("/") and value != "/"
+            and str(Path(value)) == value and ".." not in Path(value).parts
+            and not value.startswith("//") and not any(c in value for c in "\0\n\r*?[]\\") and len(os.fsencode(value))<=1024,
+            "invalid base capture path")
+    return Path(value)
+
+
+def validate(spec):
+    require(type(spec) is dict and set(spec) == {
+        "schema_version", "strategy", "native_sqlite", "raw_sqlite_archives", "mutable_files",
+        "runtime_ipc", "swap", "retries", "max_bytes", "max_inodes"},
+        "exact base capture policy required")
+    require(type(spec["schema_version"]) is int and spec["schema_version"] == 1
+            and spec["strategy"] == "local-system-v1", "unsupported base capture strategy")
+    for name in ("native_sqlite", "raw_sqlite_archives", "mutable_files", "runtime_ipc", "swap"):
+        rows = spec[name]
+        require(type(rows) is list and len(rows) <= MAX_ITEMS
+                and all(type(p) is str for p in rows) and len(rows) == len(set(rows)),
+                "invalid base capture resource list")
+        for row in rows:
+            path(row)
+    rows = [path(p) for name in ("native_sqlite", "raw_sqlite_archives", "mutable_files", "runtime_ipc", "swap") for p in spec[name]]
+    require(len(rows)<=MAX_ITEMS and sum(len(os.fsencode(p)) for p in rows)<=512*1024 and len(rows) == len(set(rows)) and not any(
+        a != b and a in b.parents for a in rows for b in rows),
+        "overlapping typed base capture resources")
+    require(type(spec["retries"]) is int and 1 <= spec["retries"] <= 4
+            and type(spec["max_bytes"]) is int and 0 < spec["max_bytes"] <= 2**40
+            and type(spec["max_inodes"]) is int and 0 < spec["max_inodes"] <= 8_000_000,
+            "invalid autonomous base capacity or retry bound")
+    return spec
+
+
+def exact_pattern(relative):
+    # The pathname is literal, not an arbitrary rsync filter expression.
+    return "/" + "".join("\\" + ch if ch in "*?[\\" else ch for ch in relative)
+
+
+def _check(guard, deadline):
+    require(time.monotonic() < deadline, "base capture deadline exceeded")
+    require(guard() is True, "base capture custody unavailable")
+
+
+def _rsync(args, guard, deadline):
+    # Keep subprocess in the normal bounded execution lifecycle; never detach.
+    # The verification output is captured to a bounded local temporary file,
+    # never reported verbatim (source names can be private).
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(["/usr/bin/rsync", *args], stdin=subprocess.DEVNULL,
+                              stdout=out, stderr=err,
+                              env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
+            try:
+                while proc.poll() is None:
+                    _check(guard, deadline)
+                    time.sleep(.2)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            code = proc.returncode
+        size = out.tell()
+        require(size <= 16 * 1024 * 1024, "base verification output bound exceeded")
+        return code, size
+
+
+def _stamp(p):
+    s = p.lstat()
+    return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_nlink,
+            s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def _copy_file(src, dst, guard, deadline):
+    before = _stamp(src)
+    require(stat.S_ISREG(before[2]) and before[5] == 1 and src.resolve(strict=True) == src,
+            "typed base file is not independent and regular")
+    require(dst.parent.resolve(strict=True) == dst.parent and not os.path.lexists(dst),
+            "typed base destination unavailable")
+    expected=hashlib.sha256()
+    with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME), "rb") as inp:
+        require(_stamp(src) == before and os.path.samestat(os.fstat(inp.fileno()), src.lstat()),
+                "typed base source changed")
+        with dst.open("xb") as output:
+            for block in iter(lambda: inp.read(1024 * 1024), b""):
+                _check(guard, deadline)
+                expected.update(block)
+                output.write(block)
+            output.flush()
+            os.fsync(output.fileno())
+    require(_stamp(src) == before, "typed base source changed during capture")
+    os.chown(dst, before[3], before[4])
+    shutil.copystat(src, dst, follow_symlinks=False)
+    with dst.open("rb") as copied:
+        require(hashlib.file_digest(copied,"sha256").digest()==expected.digest() and _stamp(src)==before,
+                "typed base copy verification failed")
+    return before
+
+
+def _sqlite(src, dst, guard, deadline):
+    # Capture the DB and its sidecars as a stable local set in RAM; SQLite
+    # recovery never opens live source databases or creates source auxiliaries.
+    def family():
+        return [p for p in [src, *(Path(str(src)+s) for s in ("-wal", "-shm", "-journal"))]
+                if os.path.lexists(p)]
+    files = family()
+    before = {p: _stamp(p) for p in files}
+    size = sum(s[6] for s in before.values())
+    require(src in before and size <= 512 * 1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16 * 1024**2,
+            "native SQLite shadow exceeds RAM bound")
+    with tempfile.TemporaryDirectory(prefix="gway-base-db-", dir="/dev/shm") as tmp:
+        shadow = Path(tmp)
+        for p in files:
+            _copy_file(p, shadow/p.name, guard, deadline)
+        require(family() == files and all(_stamp(p) == s for p,s in before.items()),
+                "native SQLite source set changed")
+        with closing(sqlite3.connect(shadow/src.name)) as inp, closing(sqlite3.connect(dst)) as out:
+            inp.execute("PRAGMA trusted_schema=OFF")
+            inp.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+            out.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+            require(inp.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
+                    "native SQLite source integrity failed")
+            inp.backup(out, pages=128, progress=lambda *_: _check(guard, deadline), sleep=.05)
+            require(out.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+                    and out.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
+                    "native SQLite restored integrity failed")
+            out.commit()
+        require(family() == files and all(_stamp(p) == s for p,s in before.items()),
+                "native SQLite source changed during capture")
+    require(not any(os.path.lexists(str(dst)+s) for s in ("-wal","-shm","-journal")),
+            "native SQLite restored sidecar remains")
+    os.chown(dst,before[src][3],before[src][4])
+    shutil.copystat(src,dst,follow_symlinks=False)
+
+
+def _rewrite_boot(root, firmware, enrollment, source_identity):
+    # Only the two source mount references and the single root= token change.
+    boot, ext = enrollment["partitions"]
+    fstab = root/"etc/fstab"
+    cmdline = firmware/"cmdline.txt"
+    for p in (fstab,cmdline):
+        require(p.resolve(strict=True) == p and stat.S_ISREG(p.lstat().st_mode)
+                and p.lstat().st_nlink == 1 and p.stat().st_size <= 65536,
+                "unsafe boot reference file")
+    mapping = {"/": (ext, "root"), "/boot/firmware": (boot, "boot")}
+    found = set()
+    lines = []
+    for line in fstab.read_text().splitlines(keepends=True):
+        fields = line.split("#",1)[0].split()
+        if not fields or len(fields) < 2 or fields[1] not in mapping:
+            lines.append(line)
+            continue
+        mount = fields[1]
+        part, name = mapping[mount]
+        require(len(fields) == 6 and mount not in found
+                and fields[0] in {"UUID="+source_identity[name+"_uuid"], "PARTUUID="+source_identity[name+"_partuuid"]},
+                "source fstab identity differs")
+        found.add(mount)
+        lines.append(re.sub(r"^(\s*)\S+", lambda m: m[1]+"PARTUUID="+part["partuuid"], line, count=1))
+    require(found == set(mapping), "source fstab mount references missing")
+    command = cmdline.read_text()
+    tokens = command.split()
+    roots = [t for t in tokens if t.startswith("root=")]
+    require(len(command.splitlines()) == 1 and len(roots) == 1 and roots[0] in {
+        "root=UUID="+source_identity["root_uuid"], "root=PARTUUID="+source_identity["root_partuuid"]},
+        "source firmware root reference differs")
+    fstab.write_text("".join(lines))
+    cmdline.write_text(re.sub(r"(?<!\S)root=\S+", "root=PARTUUID="+ext["partuuid"], command, count=1))
+
+
+def verify_package_closure(source_root, candidate_root, exclusions, guard, deadline):
+    """Revalidate actual dpkg list ownership and candidate package inventory.
+
+    Independent from any predicted base digest. A disposition may not erase
+    package-owned data. The caller also verifies complete boot closure and
+    the full candidate's actual payload before writing media.
+    """
+    source_root,candidate_root=map(Path,(source_root,candidate_root))
+    roots=[path(str(p)) for p in exclusions]
+    if not roots:
+        return True
+    info=Path("var/lib/dpkg/info")
+    src=source_root/info;dst=candidate_root/info
+    require(src.resolve(strict=True)==src and dst.resolve(strict=True)==dst,
+            "package ownership closure unavailable")
+    source_names=sorted(p.name for p in src.glob("*.list"))
+    require(source_names and len(source_names)<=100_000
+            and source_names==sorted(p.name for p in dst.glob("*.list")),
+            "candidate package file-list inventory differs")
+    def read(p):
+        require(p.resolve(strict=True)==p and p.is_file() and not p.is_symlink()
+                and p.stat().st_size<=16*1024**2,"package ownership manifest unavailable")
+        before=_stamp(p)
+        with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME),"rb") as f:
+            data=f.read(16*1024**2+1)
+        require(len(data)<=16*1024**2 and _stamp(p)==before,"package ownership manifest changed")
+        return data
+    require(read(source_root/"var/lib/dpkg/status")==read(candidate_root/"var/lib/dpkg/status"),
+            "candidate package status differs")
+    last=0.0
+    for name in source_names:
+        require(time.monotonic()<deadline,"package ownership closure deadline exceeded")
+        if time.monotonic()-last>=5:
+            _check(guard,deadline);last=time.monotonic()
+        raw=read(src/name)
+        require(raw==read(dst/name),"candidate package file-list differs")
+        for line in raw.splitlines():
+            require(line.startswith(b"/"),"invalid package ownership record")
+            value=Path(os.fsdecode(line))
+            require(".." not in value.parts and
+                    not any(value==excluded or excluded in value.parents for excluded in roots),
+                    "reviewed disposition intersects package ownership")
+    _check(guard,deadline)
+    return True
+
+
+def _checkpoint(root, firmware, pin):
+    """Read a sealed ownership record, never adopt arbitrary existing trees."""
+    root,firmware=map(Path,(root,firmware))
+    parent=root.parent
+    require(type(pin) is str and re.fullmatch(r"[0-9a-f]{64}",pin)
+            and root==parent/"root" and firmware==parent/"firmware"
+            and parent.name.startswith("base-once-")
+            and parent.parent.resolve(strict=True)==parent.parent,
+            "base checkpoint binding unavailable")
+    checkpoint=parent.with_name(parent.name+".capture.json")
+    holder=parent.parent.lstat()
+    require(stat.S_ISDIR(holder.st_mode) and holder.st_uid==os.geteuid()
+            and not holder.st_mode&0o077,"private base checkpoint parent required")
+    if not os.path.lexists(parent):
+        require(not os.path.lexists(checkpoint),"base checkpoint exists without its pair")
+        return checkpoint,None
+    require(parent.resolve(strict=True)==parent and parent.is_dir()
+            and {p.name for p in parent.iterdir()}=={"root","firmware"},
+            "unsafe existing base pair")
+    info=checkpoint.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+            and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1 and 0<info.st_size<=4096,
+            "base checkpoint is not private")
+    with os.fdopen(os.open(checkpoint,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC),"rb") as f:
+        require(os.path.samestat(os.fstat(f.fileno()),info),"base checkpoint changed")
+        row=json.load(f)
+    expected={"schema_version":1,"capture_authority_sha256":pin,
+              "parent":list((parent.stat().st_dev,parent.stat().st_ino)),
+              "root":list((root.stat().st_dev,root.stat().st_ino)),
+              "firmware":list((firmware.stat().st_dev,firmware.stat().st_ino))}
+    require(row==expected,"base checkpoint does not belong to approved plan")
+    for item in (parent,root,firmware):
+        st=item.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid()
+                and item.resolve(strict=True)==item and st.st_dev==holder.st_dev,
+                "base pair identity changed")
+    return checkpoint,row
+
+
+def partial_allocation(root,firmware,pin):
+    """Bounded accounting of already allocated private bytes and inodes."""
+    checkpoint, row=_checkpoint(root,firmware,pin)
+    if row is None:
+        return 0,0
+    seen=set();bytes_=entries=0
+    def error(exc):raise Deferred("private base accounting unavailable") from exc
+    for volume in (Path(root),Path(firmware)):
+        dev=volume.stat().st_dev
+        for directory,dirs,files in os.walk(volume,topdown=True,followlinks=False,onerror=error):
+            for p in (Path(directory),*(Path(directory)/n for n in files),
+                      *(Path(directory)/n for n in dirs if (Path(directory)/n).is_symlink())):
+                st=p.lstat();key=(st.st_dev,st.st_ino)
+                require(st.st_dev==dev and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)),
+                        "private base contains unsupported object")
+                linked=stat.S_ISREG(st.st_mode) and st.st_nlink>1
+                if not linked or key not in seen:
+                    if linked:seen.add(key)
+                    bytes_+=st.st_blocks*512;entries+=1
+                    require(entries<=8_000_000,"private base accounting entry bound exceeded")
+    return bytes_,entries
+
+
+def _make_pair(root,firmware,pin):
+    checkpoint,row=_checkpoint(root,firmware,pin)
+    if row is not None:
+        return True
+    parent=root.parent
+    parent.mkdir(mode=0o700)
+    root.mkdir(mode=0o700)
+    firmware.mkdir(mode=0o700)
+    row={"schema_version":1,"capture_authority_sha256":pin,
+         "parent":[parent.stat().st_dev,parent.stat().st_ino],
+         "root":[root.stat().st_dev,root.stat().st_ino],
+         "firmware":[firmware.stat().st_dev,firmware.stat().st_ino]}
+    fd=os.open(checkpoint,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    with os.fdopen(fd,"w") as out:
+        json.dump(row,out,sort_keys=True);out.flush();os.fsync(out.fileno())
+    holder=os.open(parent.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(holder)
+    finally:os.close(holder)
+    return False
+
+
+def _remove_partial_file(root,dst):
+    """Only discard exact generated private typed copies, never live data."""
+    require(root in dst.parents and dst.parent.resolve(strict=True)==dst.parent,
+            "unsafe private typed destination")
+    if os.path.lexists(dst):
+        st=dst.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_dev==root.stat().st_dev,
+                "private typed destination changed")
+        dst.unlink()
+
+
+def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
+          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync):
+    """Build privately during one admitted run; return only after stable copy.
+
+    An existing partial is accepted only with the exact plan/inode checkpoint.
+    No unreviewed broad exclusions, media access or production files are written.
+    """
+    validate(spec)
+    root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
+    parent=root.parent
+    require(root==parent/"root" and firmware==parent/"firmware"
+            and parent.name.startswith("base-once-") and parent.parent.resolve(strict=True)==parent.parent,
+            "private base pair required")
+    used_bytes,used_inodes=partial_allocation(root,firmware,capture_pin)
+    require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
+    for src in (source_root,source_firmware):
+        require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
+                "canonical source filesystem required")
+    root_excluded={str(Path(p).relative_to("/")) for p in exclusions}
+    disposables={Path(p) for p in root_excluded}
+    firmware_excluded=set()
+    # Overlay destinations are known from the authenticated assembly mapping.
+    for row in mappings:
+        relative=Path(row["destination"])
+        require(not relative.is_absolute() and relative!=Path(".") and ".." not in relative.parts,
+                "unsafe base overlay")
+        (root_excluded if row["volume"]=="root" else firmware_excluded).add(str(relative))
+    typed=[path(p).relative_to("/") for name in ("native_sqlite","raw_sqlite_archives","mutable_files","runtime_ipc","swap") for p in spec[name]]
+    require(not any(t==Path(e) or Path(e) in t.parents or t in Path(e).parents
+                    for t in typed for e in root_excluded), "typed base resource overlaps reviewed exclusion/overlay")
+    root_excluded.update(str(path(p).relative_to("/")) for name in ("native_sqlite","mutable_files","runtime_ipc","swap")
+                         for p in spec[name])
+    sidecars=("-wal","-shm","-journal")
+    for p in selected_sqlite:
+        db=path(p).relative_to("/")
+        require(any(db==Path(e) or Path(e) in db.parents for e in root_excluded),
+                "selected SQLite database is not omitted by reviewed base mapping")
+        root_excluded.update(str(db)+suffix for suffix in sidecars)
+    for p in spec["native_sqlite"]:
+        root_excluded.update(str(path(p+s).relative_to("/")) for s in sidecars)
+    # Keep ordinary directories as mount points; omit only their contents.
+    for p in RUNTIME_DIRS:
+        if p not in ("boot/firmware",):
+            root_excluded.add(p+"/*")
+    root_excluded.update(("boot/firmware/*","lost+found", "var/lib/gway-box/recovery", "var/lib/gway-box/recovery-state"))
+    # Exclude the private output and staging tree even on a nonstandard path.
+    if source_root in parent.parents:
+        root_excluded.add(str(parent.relative_to(source_root)))
+    for p in spec["runtime_ipc"]:
+        item=source_root/path(p).relative_to("/")
+        if os.path.lexists(item):
+            s=item.lstat()
+            require(stat.S_ISSOCK(s.st_mode) or stat.S_ISFIFO(s.st_mode), "runtime IPC became durable file")
+    for p in spec["swap"]:
+        item=source_root/path(p).relative_to("/")
+        require(item.is_file() and not item.is_symlink() and item.stat().st_size>0,
+                "reviewed swap file differs")
+    native={path(p).relative_to("/") for p in spec["native_sqlite"]}
+    archive={path(p).relative_to("/") for p in spec["raw_sqlite_archives"]}
+    def sqlite_header(item, info):
+        # SQLite pages are at least 512 bytes and power-of-two sized.
+        # Also check familiar extensions for malformed/zero-page files.
+        # Avoid opening every tiny ordinary file while still recognizing
+        # database payloads with arbitrary names.
+        if info.st_size<16 or (info.st_size%512 and item.suffix.lower() not in (".db",".sqlite",".sqlite3")):
+            return False
+        fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC)
+        with os.fdopen(fd,"rb") as stream:
+            require(os.path.samestat(os.fstat(stream.fileno()),info),"base source identity changed")
+            return stream.read(16)==b"SQLite format 3\0"
+    def verify_link(item,relative):
+        target=os.readlink(item)
+        # Lexical source namespace: never follow the live link.
+        value=Path(os.path.normpath("/"+str(relative.parent/target).lstrip("/"))).relative_to("/")
+        require(not any(value==p or p in value.parents for p in disposables),
+                "retained symlink depends on an excluded disposition")
+    def scan_specials(src):
+        dev=src.stat().st_dev
+        exact={Path(p) for p in root_excluded if not p.endswith("/*")}
+        contents={Path(p[:-2]) for p in root_excluded if p.endswith("/*")}
+        last=0.0
+        def error(exc):raise Deferred("source traversal unavailable") from exc
+        for directory,dirs,files in os.walk(src,topdown=True,followlinks=False,onerror=error):
+            require(time.monotonic()<deadline,"base capture deadline exceeded")
+            if time.monotonic()-last>=5:
+                _check(guard,deadline)
+                last=time.monotonic()
+            relative=Path(directory).relative_to(src)
+            dirs[:]=[name for name in dirs if relative/name not in exact
+                     and relative/name not in contents and (Path(directory)/name).lstat().st_dev==dev]
+            for name in dirs:
+                item=Path(directory)/name
+                if item.is_symlink():verify_link(item,relative/name)
+            for name in files:
+                rel=relative/name
+                if rel in exact:continue
+                item=Path(directory)/name
+                info=item.lstat()
+                require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
+                        "unclassified special object in base capture")
+                if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
+                if stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info):
+                    native.add(rel)
+                    require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
+    scan_specials(source_root)
+    for rel in native:
+        root_excluded.add(str(rel))
+        root_excluded.update(str(rel)+suffix for suffix in sidecars)
+    _check(guard, deadline)
+    resumed=_make_pair(root,firmware,capture_pin)
+    fs=os.statvfs(parent)
+    require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]-used_bytes and fs.f_favail>=spec["max_inodes"]-used_inodes,
+            "base allocation below reviewed bound")
+    def copy(src,dst,omits,fat):
+        filters=[]
+        for p in sorted(omits):
+            filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
+        opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
+        for retry in range(spec["retries"]):
+            _check(guard,deadline)
+            code,_=runner([*opts,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
+            require(code in (0,24), "base copy failed")
+            code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes",
+                                 str(src)+"/",str(dst)+"/"],guard,deadline)
+            if code==0 and changes==0:
+                return
+        raise Deferred("base source did not stabilize within reviewed retry bound")
+    copy(source_root,root,root_excluded,False)
+    # Reconcile the actual static payload: a new database introduced after
+    # discovery must not slip through as an ordinary flat copy.
+    known=set(native)
+    scan_specials(root)
+    added=native-known
+    if added:
+        for rel in added:
+            live=source_root/rel
+            info=live.lstat()
+            require(stat.S_ISREG(info.st_mode) and sqlite_header(live,info),
+                    "base SQLite inventory changed during copy")
+            for suffix in ("",*sidecars):
+                _remove_partial_file(root,Path(str(root/rel)+suffix))
+                root_excluded.add(str(rel)+suffix)
+        copy(source_root,root,root_excluded,False)
+        known=set(native)
+        scan_specials(root)
+        require(native==known,"base SQLite inventory did not stabilize")
+    copy(source_firmware,firmware,firmware_excluded,True)
+    for rel in RUNTIME_DIRS:
+        target=root/rel
+        if rel in root_excluded:continue
+        if not os.path.lexists(target):
+            target.mkdir(parents=True,mode=0o700)
+            original=source_root/rel
+            if original.is_dir() and not original.is_symlink():
+                info=original.lstat()
+                os.chown(target,info.st_uid,info.st_gid)
+                shutil.copystat(original,target,follow_symlinks=False)
+        require(target.is_dir() and target.resolve(strict=True)==target, "invalid base mountpoint")
+    # Capture the approved mutable set as a coherent small set. No generic
+    # omission of changed paths: a concurrent modification fails this attempt.
+    mutable=[source_root/path(p).relative_to("/") for p in spec["mutable_files"]]
+    prior={p:_stamp(p) for p in mutable}
+    for p in mutable:
+        dst=root/p.relative_to(source_root)
+        if resumed:_remove_partial_file(root,dst)
+        _copy_file(p,dst,guard,deadline)
+    require(all(_stamp(p)==s for p,s in prior.items()), "mutable base set changed")
+    for rel in sorted(native):
+        if resumed:
+            for suffix in ("","-wal","-shm","-journal"):_remove_partial_file(root,Path(str(root/rel)+suffix))
+        _sqlite(source_root/rel,root/rel,guard,deadline)
+    _rewrite_boot(root,firmware,enrollment,source_identity)
+    _check(guard,deadline)
+    return {"status":"base-generated","resumed":resumed,"source_untouched":True,"media_written":False}

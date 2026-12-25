@@ -164,17 +164,23 @@ def check_mappings(rows, inventory, bindings):
 
 
 def check_capacity(bundle, bindings, base, units):
-    fields(base, ("firmware", "root"))
+    live = "base_capture" in bundle["plan"]
+    if live:
+        require(base is None)
+        runtime.assembly.base_capture.validate(bundle["plan"]["base_capture"])
+    else:
+        fields(base, ("firmware", "root"))
     fields(units, ("firmware", "root", "staging"))
     for size in units.values():
         require(type(size) is int and 0 < size <= 2**31 and size & (size-1) == 0)
     review = bundle["review"]
     for volume, partition in zip(("firmware", "root"), bundle["enrollment"]["partitions"]):
-        part = base[volume]
-        fields(part, ("sha256", "bytes", "entries"))
-        sha(part["sha256"])
-        media.size(part["entries"])
-        require(type(part["bytes"]) is int and part["bytes"] >= 0)
+        part = None if live else base[volume]
+        if part is not None:
+            fields(part, ("sha256", "bytes", "entries"))
+            sha(part["sha256"])
+            media.size(part["entries"])
+            require(type(part["bytes"]) is int and part["bytes"] >= 0)
         projection = bundle["custody"]["target_projection"][volume]
         overlays = sum(row["volume"] == volume for row in bundle["plan"]["mappings"])
         extra_bytes=extra_entries=0
@@ -182,12 +188,16 @@ def check_capacity(bundle, bindings, base, units):
             row=bundle["plan"]["generation_evidence"]
             extra_bytes=len(media.canonical(row["baseline"]))+len(media.canonical(row["runtime_manifest"]))+16384
             extra_entries=5
-        require(projection["entries"] >= part["entries"] + overlays + extra_entries)
-        require(projection["bytes"] >= part["bytes"] + extra_bytes)
+        require(projection["entries"] >= (part["entries"] if part else 0) + overlays + extra_entries)
+        require(projection["bytes"] >= (part["bytes"] if part else 0) + extra_bytes)
         require(projection["bytes"] + units[volume]*projection["entries"] +
                 review["target_reserve_bytes"] <= partition["size_bytes"])
     budget = runtime.system.ResourceBudget(**review["budget"])
     # Explicit review inputs only. No statvfs of the operator's real workspace.
+    if live:
+        # This is a projected check only: generation independently measures
+        # base capacity, and the writer checks actual target sizes.
+        base={volume:{"bytes":0,"entries":1} for volume in ("firmware","root")}
     return budget.verify_projection(bindings, base, None,
                                     statvfs=lambda _: SimpleNamespace(f_frsize=units["staging"]),
                                     consume_base=runtime.assembly.consumes_base(bundle["plan"]))
@@ -228,10 +238,14 @@ def compose(review, data, now):
     require(type(version) is int and version in (1,2) and review["box_id"] == BOX)
     if "base_transfer" in review:
         require(version==2 and runtime.assembly.consumes_base(review))
+    if "base_capture" in review:
+        require(version==2 and runtime.assembly.consumes_base(review) and review["base"] is None)
+        runtime.assembly.base_capture.validate(review["base_capture"])
     fields(review, ("schema_version", "box_id", "source_sha256", "site_sha256", "inputs",
                     "paths", "owner_import_paths", "system_reviews", "custody", "enrollment",
                     "base", "allocation_units", "mappings", "run")+(("generation_evidence",) if version==2 else ())
-                    +(("base_transfer",) if "base_transfer" in review else ()))
+                    +(("base_transfer",) if "base_transfer" in review else ())
+                    +(("base_capture",) if "base_capture" in review else ()))
     fields(review["paths"], PATHS)
     fields(review["inputs"], INPUTS)
     fields(data, INPUTS)
@@ -260,7 +274,7 @@ def compose(review, data, now):
                   dependencies_sha256=pins["dependencies_sha256"], selection_sha256=digest(selection),
                   approval_sha256=digest(approval),
                   enrollment_sha256=media.digest(media.normalize_enrollment(bundle["enrollment"])))
-    plan = bundle["plan"] = dict(**shared, base_sha256=digest(review["base"]), mappings=review["mappings"])
+    plan = bundle["plan"] = dict(**shared, base_sha256=None if "base_capture" in review else digest(review["base"]), mappings=review["mappings"])
     if version==2:
         plan.update(schema_version=2,generation_evidence=review["generation_evidence"])
         if "base_transfer" in review:
@@ -268,6 +282,8 @@ def compose(review, data, now):
             require(root==root.parent/"root" and firmware==root.parent/"firmware"
                     and root.parent.name.startswith("base-once-"))
             plan["base_transfer"]=review["base_transfer"]
+        if "base_capture" in review:
+            plan["base_capture"]=review["base_capture"]
         runtime.assembly.validate_plan(plan,enrollment=bundle["enrollment"],request_id=request)
     bundle["review"] = {**shared, **run, "request_id": request, "policy_sha256": raw_hash(raw),
                         "assembly_plan_sha256": digest(plan), "owner_runtime_sha256": installed._runtime_pin(bundle),

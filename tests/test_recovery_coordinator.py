@@ -27,6 +27,9 @@ class Proof:
 
 class Budget:
     required_bytes=1
+    required_inodes=1
+    reserve_bytes=1
+    reserve_inodes=1
     def __init__(self, **kwargs): pass
     def verify_projection(self,bindings,base,workspace,*,consume_base=False):
         self.consume_base=consume_base
@@ -251,6 +254,75 @@ class IntegrationTests(unittest.TestCase):
         self.plan["base_transfer"]=c.assembly.BASE_TRANSFER
         self.review["assembly_plan_sha256"]=c.digest(self.plan)
         return base
+
+    def enable_autonomous_base(self):
+        self.enable_generation()
+        parent=self.f.root/"base-once-autonomous"
+        self.kw.update(base_root=parent/"root",base_firmware=parent/"firmware")
+        self.plan.update(base_transfer=c.assembly.BASE_TRANSFER,base_sha256=None,
+                         base_capture=dict(schema_version=1,strategy="local-system-v1",
+                             native_sqlite=[],raw_sqlite_archives=[],mutable_files=[],runtime_ipc=[],swap=[],
+                             retries=2,max_bytes=32*1024**2,max_inodes=1000))
+        self.review["assembly_plan_sha256"]=c.digest(self.plan)
+        identity=self.plan["generation_evidence"]["baseline"]["source_identity"]
+        boot,root=self.enrollment["partitions"]
+        for dest in (self.w.root/"etc/fstab", self.w.firmware/"cmdline.txt"):
+            raw=dest.read_text().replace(root["partuuid"],identity["root_partuuid"]).replace(boot["partuuid"],identity["boot_partuuid"])
+            dest.write_text(raw)
+        original=c.assembly.base_capture.build
+        def runner(args,guard,deadline):
+            self.assertTrue(guard())
+            if "--dry-run" in args:
+                return 0,0
+            src,dst=map(Path,args[-2:])
+            shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
+            return 0,0
+        def builder(*args,**kwargs):
+            self.assertIn("owner-enter",self.events)
+            self.assertNotIn("media-enter",self.events)
+            self.assertFalse(parent.exists())
+            self.events.append("base-build")
+            kwargs.update(source_root=self.w.root,source_firmware=self.w.firmware,runner=runner,selected_sqlite=())
+            return original(*args,**kwargs)
+        return parent,builder
+
+    def test_autonomous_base_generated_within_one_transaction(self):
+        parent,builder=self.enable_autonomous_base()
+        with patch.object(c.assembly.base_capture,"build",side_effect=builder):
+            result=self.run_fixture()
+        self.assertFalse(parent.exists())
+        self.assertEqual(result["status"],"candidate-offline-verified")
+        self.assertEqual(len(result["generated_base_sha256"]),64)
+        self.assertEqual(self.events.count("owner-enter"),1)
+        self.assertLess(self.events.index("base-build"),self.events.index("write"))
+        attempt=self.workspace/("attempt-"+self.review["request_id"])
+        self.assertTrue((attempt/"generated-base.json").is_file())
+        self.assertTrue((attempt/"base-handoff-intent.json").is_file())
+
+    def test_autonomous_wrong_target_never_generates_or_writes(self):
+        _,builder=self.enable_autonomous_base()
+        self.observation["blockdevices"][-1]["serial"]="other"
+        with patch.object(c.assembly.base_capture,"build",side_effect=builder) as build:
+            with self.assertRaises(ValueError):
+                self.run_fixture()
+            build.assert_not_called()
+        self.assertNotIn("write",self.events)
+
+    def test_autonomous_existing_reservation_never_generates(self):
+        _,builder=self.enable_autonomous_base()
+        c.journal.Journal(self.w.state).reserve("e"*32,"maintenance")
+        with patch.object(c.assembly.base_capture,"build",side_effect=builder) as build:
+            with self.assertRaisesRegex(ValueError,"busy or unreconciled"):
+                self.run_fixture()
+            build.assert_not_called()
+        self.assertNotIn("write",self.events)
+
+    def test_autonomous_generation_failure_never_writes(self):
+        _,_=self.enable_autonomous_base()
+        with patch.object(c.assembly.base_capture,"build",side_effect=ValueError("base fixture failure")):
+            with self.assertRaisesRegex(ValueError,"base fixture failure"):
+                self.run_fixture()
+        self.assertNotIn("write",self.events)
 
     def test_single_use_base_moves_pair_without_second_copy(self):
         base=self.enable_single_use_base()

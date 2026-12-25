@@ -213,7 +213,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     if any(plan[k]!=exact[k] for k in ("box_id","inventory_sha256","dependencies_sha256",
                         "selection_sha256","approval_sha256","enrollment_sha256")):
         raise Deferred("assembly review differs")
-    selected._sha(plan["base_sha256"])
+    autonomous = "base_capture" in plan
+    if not autonomous:
+        selected._sha(plan["base_sha256"])
     # The independently pinned base, state and workspace may not overlap.
     state,workspace=map(supervisor.private_directory,(state,workspace))
     base_root,base_firmware=map(Path,(base_root,base_firmware))
@@ -221,8 +223,15 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     if any(supervisor.overlaps(a,b) for i,a in enumerate(paths) for b in paths[i+1:]):
         raise Deferred("recovery path overlap")
     consume_base=assembly.consumes_base(plan)
-    if consume_base:
+    if consume_base and not autonomous:
         assembly.private_base_parent(base_root,base_firmware,workspace)
+    if autonomous:
+        parent=base_root.parent
+        if (base_root!=parent/"root" or base_firmware!=parent/"firmware"
+                or not parent.name.startswith("base-once-")
+                or supervisor.overlaps(parent, workspace) or supervisor.overlaps(parent, state)
+                or supervisor.private_directory(parent.parent).stat().st_dev!=workspace.stat().st_dev):
+            raise Deferred("autonomous base requires a disjoint private location")
     deadline=time.monotonic()+estimate
     # Keep the existing owner lease through a bounded compensation grace.
     # Work checks still use only the original deadline/window.
@@ -280,10 +289,49 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
         unmounted()
+        if autonomous:
+            # Same process-bound lease also covers selected resources; a deploy
+            # cannot race the base generation.
+            direct_pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256")}
+            direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
+                selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
+                deadline=restoration_deadline))
+            _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+            ledger.require_available(request)
+            episode.start(review)
+            episode.phase("base")
+            generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
+            spec=plan["base_capture"]
+            partial_bytes,partial_inodes=assembly.base_capture.partial_allocation(base_root,base_firmware,review_sha256)
+            if partial_bytes>spec["max_bytes"] or partial_inodes>spec["max_inodes"]:
+                raise Deferred("private partial base exceeds reviewed capacity")
+            free=os.statvfs(workspace)
+            if (free.f_bavail*free.f_frsize<spec["max_bytes"]-partial_bytes+budget.required_bytes+budget.reserve_bytes
+                    or free.f_favail<spec["max_inodes"]-partial_inodes+budget.required_inodes+budget.reserve_inodes):
+                raise Deferred("autonomous base and selected staging capacity unavailable")
+            def base_guard():
+                unmounted()
+                measured=budget.observe(workspace,binding=workspace_binding,initial=True)
+                current=os.statvfs(workspace)
+                return (measured.get("initial_budget_verified") is True
+                        and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
+                        and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
+            selected_sqlite=tuple(row["path"] for binding in bindings.values() for row in binding["selectors"]
+                                  if row["kind"]=="sqlite" or (binding["id"]=="csms" and row["id"]=="active-store"))
+            base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
+                source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
+                mappings=plan["mappings"],enrollment=enrollment,
+                source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
+                capture_pin=review_sha256,selected_sqlite=selected_sqlite)
+            assembly.private_base_parent(base_root,base_firmware,workspace)
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
               "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
-        if digest(base)!=plan["base_sha256"]:
+        base_seal=digest(base)
+        if not autonomous and base_seal!=plan["base_sha256"]:
             raise Deferred("reviewed base content differs")
+        if autonomous:
+            if sum(p["bytes"] for p in base.values())>spec["max_bytes"] or sum(p["entries"] for p in base.values())>spec["max_inodes"]:
+                raise Deferred("generated base exceeds reviewed capacity")
         card.boot_references(base_root,base_firmware,enrollment)
         selected.verify_boot_closure(base_root, base_firmware, policy)
         if direct:
@@ -310,6 +358,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if dispatch_sha256 is not None:
             supervisor.write_receipt(attempt,"restoration-binding.json",
                 restoration_binding(review,dispatch_sha256))
+        if autonomous:
+            supervisor.write_receipt(attempt,"generated-base.json",{"status":"base-generated-verified",
+                "plan_sha256":review["assembly_plan_sha256"],"base_sha256":base_seal,
+                "base":base,"resumed":base_result["resumed"],"media_written":False})
         pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
         peaks = {}
         start = os.statvfs(attempt)
@@ -320,7 +372,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             row["bytes"] = max(row["bytes"], (start.f_bfree - fs.f_bfree) * fs.f_frsize)
             row["inodes"] = max(row["inodes"], start.f_ffree - fs.f_ffree)
         active=[]
-        if direct:
+        if direct and direct_owner is None:
             # The direct source lease must cover its first seal through the
             # actual target verification. It is not an independent Boolean
             # claimed by the root or two reservations separated by assembly.
@@ -334,7 +386,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             if dict(stage_pins)!=pins:
                 raise Deferred("selected stage pins differ")
             owner_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
-            scope = nullcontext(direct_owner) if direct else owner_scope(
+            scope = nullcontext(direct_owner) if direct_owner is not None else owner_scope(
                 owner_pins,selected_user=review["selected_user"],
                 owner_import_paths=owner_import_paths,deadline=restoration_deadline)
             with scope as owner:
@@ -390,10 +442,15 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
-                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=assembly_guard)
+                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=assembly_guard,
+                **({"base_seal_sha256":base_seal} if autonomous else {}))
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
             raise Deferred("sealed generation evidence unavailable")
         selected.verify_boot_closure(attempt/"assembly/root", attempt/"assembly/firmware", policy)
+        if autonomous and exclusions:
+            if assembly.base_capture.verify_package_closure(Path("/"),attempt/"assembly/root",
+                    exclusions,unmounted,deadline) is not True:
+                raise Deferred("generated candidate disposition closure unavailable")
         if direct:
             direct.verify_hooks(attempt/"assembly/root",deadline)
         if exclusions or client:
@@ -494,6 +551,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                  "candidate_receipt_sha256":written["receipt_sha256"],
                  "status":"candidate-offline-verified","offline_fs_check_verified":True,
                  "boot_tested":False,"production_last_good":False}
+        if autonomous:
+            outcome["generated_base_sha256"]=base_seal
         if single:
             outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
         if plan["schema_version"]==2:
