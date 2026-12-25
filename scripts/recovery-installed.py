@@ -4,12 +4,13 @@ No defaults, private-policy creation, device preparation, or unit activation.
 Only existing root-owned, independently pinned local owner code can supply
 live authority; configuration data never chooses a callable or executable.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import partial
 from datetime import datetime, timezone
 import copy
 import hashlib
 import secrets
+import pwd
 import importlib.util
 import json
 import os
@@ -395,7 +396,20 @@ def _provider(raw, *, attempt=None):
         if attempt is not None:
             # Inject capabilities only into the exact authenticated private module.
             parts["site"].__globals__["_box_attempt"] = attempt
-        return builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
+        authority = builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
+        if attempt is not None:
+            verify = authority["assembled_verifier"]
+
+            def verified(directory, result):
+                if verify(directory, result) is not True:
+                    return False
+                root = Path(directory)
+                if result["status"] != "direct-candidate":
+                    root = root/"root"
+                return attempt.verify_resources(root)
+
+            authority = {**authority, "assembled_verifier": verified}
+        return authority
     return build
 
 class Combined:
@@ -548,7 +562,8 @@ AUTHORIZATION = Path("/etc/gway-box/recovery-run-authority.json")
 REASONS = frozenset(("owner-policy-revoked", "owner-contract-invalid", "owner-contract-changed",
     "run-authority-invalid", "run-authority-expired", "run-authority-changed",
     "run-evidence-expired", "run-evidence-replayed", "target-not-authorized",
-    "service-revision-unapproved", "service-record-invalid", "baseline-unavailable",
+    "resource-identity-unsafe", "resource-changed", "resource-candidate-mismatch",
+    "resource-unavailable", "service-record-invalid", "baseline-unavailable",
     "outside-window"))
 
 
@@ -590,7 +605,7 @@ class Attempt:
         self.review = self.bundle["review"]
         self.modes = envelope["modes"]
         self.mode = mode
-        self.services = envelope["services"]
+        self.observed = {}
         self.closed = self.started = False
         self.groups = {g["id"]: g["owner_restore_evidence_sha256"]
                        for g in template["approval"]["groups"]}
@@ -606,7 +621,8 @@ class Attempt:
             raw = _read(AUTHORIZATION, uid=0, private=True)
             record = _parse(raw)
             selected.inv.fields(record, ("schema_version", "dispatch_sha256", "enabled",
-                "erase_enrollment_sha256", "modes", "valid_from", "valid_until", "revisions"))
+                "erase_enrollment_sha256", "modes", "valid_from", "valid_until")
+                + (("revisions",) if "revisions" in record else ()))
             require(record["enabled"] is True, "owner-policy-revoked")
             require(type(record["schema_version"]) is int and record["schema_version"] == 1
                     and record["dispatch_sha256"] == self.pin and type(record["modes"]) is list
@@ -617,10 +633,11 @@ class Attempt:
             begin, end = record["valid_from"], record["valid_until"]
             require(type(begin) is int and type(end) is int and 0 <= begin <= time.time() < end,
                     "run-authority-expired")
-            revisions = record["revisions"]
-            require(type(revisions) is dict and revisions.keys() <= self.services.keys(),
+            revisions = record.get("revisions", {})
+            require(type(revisions) is dict,
                     "service-record-invalid")
-            for value in revisions.values():
+            for key, value in revisions.items():
+                selected._sha(key)
                 selected._sha(value)
             return record
         except Refused:
@@ -644,14 +661,83 @@ class Attempt:
                 "owner-contract-changed")
         return True
 
-    def service(self, group, unit, expected, observed):
-        self.check()
-        require(self.started, "run-evidence-replayed")
-        key = digest([group, unit, expected])
-        require(self.services.get(key) == expected["sha256"], "service-record-invalid")
-        require(observed == self.record["revisions"].get(key, expected["sha256"]),
-                "service-revision-unapproved")
+    def resource(self, path, kind, guard=None):
+        """Bind the first stable observation to this attempt only."""
+        require(self.started and not self.closed, "run-evidence-replayed")
+        require(kind in ("configuration", "service", "executable"), "resource-identity-unsafe")
+        previous = self.observed.get(path)
+        current = self.measure(Path("/"), path, kind, previous, guard)
+        self.observed[path] = current
+        return current[1]
+
+    def measure(self, root, path, kind, previous=None, guard=None):
+        def budget():
+            if guard is not None:
+                guard()
+            require(self.start <= time.monotonic() < self.deadline, "run-evidence-expired")
+
+        budget()
+        unsafe = "resource-identity-unsafe"
+        require(path.is_absolute() and path.anchor == "/" and ".." not in path.parts
+                and len(path.parts) > 1, unsafe)
+        uid = os.geteuid()  # installed admission requires all three UIDs to be root
+        stamp = coordinator.card._stamp
+        try:
+            if path.is_relative_to("/home"):
+                account = pwd.getpwnam(self.review["selected_user"])
+                require(path.is_relative_to(account.pw_dir), unsafe)
+                uid = account.pw_uid
+            target = root/path.relative_to("/")
+            require(root.is_absolute() and target.resolve(strict=True) == target, unsafe)
+            with ExitStack() as stack:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+                parent = os.open(root, flags)
+                stack.callback(os.close, parent)
+                for component in path.parts[1:-1]:
+                    parent = os.open(component, flags, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                    info = os.fstat(parent)
+                    require(info.st_uid in (0, uid) and not info.st_mode & 0o022, unsafe)
+                info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+                        and not info.st_mode & 0o7022 and info.st_mode & 0o400
+                        and (kind != "executable" or info.st_mode & 0o100 and info.st_size), unsafe)
+                before = stamp(info)
+                if previous is not None:
+                    require(before == previous[0], "resource-changed")
+                    return previous
+                h = hashlib.sha256()
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME,
+                             dir_fd=parent)
+                with os.fdopen(fd, "rb") as stream:
+                    require(stamp(os.fstat(fd)) == before, "resource-changed")
+                    left = info.st_size
+                    while left:
+                        budget()
+                        chunk = stream.read(min(left, 1024*1024))
+                        require(chunk, "resource-changed")
+                        left -= len(chunk)
+                        h.update(chunk)
+                    require(stamp(os.fstat(fd)) == before and stamp(target.lstat()) == before
+                            and target.resolve(strict=True) == target, "resource-changed")
+            budget()
+            return before, h.hexdigest(), kind, (info.st_mode, info.st_uid, info.st_gid)
+        except (OSError, RuntimeError, KeyError):
+            raise Refused("resource-unavailable") from None
+
+    @staticmethod
+    def candidate(actual, expected):
+        require(actual == expected, "resource-candidate-mismatch")
         return True
+
+    def verify_resources(self, root):
+        self.check()
+        for path, previous in self.observed.items():
+            kind = previous[2]
+            copy = self.measure(root, path, kind)
+            self.candidate(copy[1:], previous[1:])
+            self.resource(path, kind)
+        return self.check()
 
     def derive(self, policy_raw, now):
         self.check()

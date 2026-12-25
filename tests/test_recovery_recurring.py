@@ -1,6 +1,8 @@
 """Synthetic v21 -> installed daily/manual admission. No hardware or service calls."""
 from datetime import datetime, timedelta
 import json
+from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -16,11 +18,27 @@ A, B = fixtures.A, fixtures.B
 
 def site_source():
     ordinary = """
+    def validate_identity():
+        for name, x in cfg['executables'].items():
+            p = P(name)
+            need(p.resolve(strict=True)==p and p.is_file() and sha(p, lambda: None) == x)
+    def client_only_proof(phase, prior, guard):
+        rows = []
+        for item in cfg['client_only_consumers']['rows']:
+            need(set(item) == {'id','path','sha256','reviewed_no_local_server'})
+            source = P(item['path'])
+            need(sha(source, guard) == item['sha256'])
+            if candidate is not None:
+                restored = candidate/source.relative_to('/')
+                need(sha(restored, guard) == item['sha256'])
+            rows.append([item['id'], item['sha256']])
+        return rows
     def verify_services():
         need(sha(f, lambda: None) == expected['sha256'])
     def recheck():
         need(time.time() < cfg['valid_until'] and time.time() >= cfg['valid_from'])
         need(receipt['valid_until'] > time.time())
+    return validate_identity, verify_services, client_only_proof
 """
     archive = """
     def cfg():
@@ -158,26 +176,80 @@ class RecurringTests(unittest.TestCase):
             with patch.dict(self.record, {key:value}), self.assertRaisesRegex(ValueError,code):
                 attempt.check()
 
-    def test_deploy_requires_exact_owner_record_and_new_attempt(self):
-        name = "system-rebuild"
-        attempt = self.attempt()
-        attempt.derive(self.policy, self.now)
-        key = c.digest([name, "demo", self.expected])
-        with self.assertRaisesRegex(ValueError, "revision-unapproved"):
-            attempt.service(name, "demo", self.expected, B)
-        self.record["revisions"][key] = B
-        with self.assertRaisesRegex(ValueError, "authority-changed"):
-            attempt.check()
-        current = self.attempt()
-        current.derive(self.policy, self.now)
-        self.assertTrue(current.service(name, "demo", self.expected, B))
-        with self.assertRaisesRegex(ValueError, "revision-unapproved"):
-            current.service(name, "demo", self.expected, A)
-        with self.assertRaisesRegex(ValueError, "service-record-invalid"):
-            current.service(name, "other", self.expected, B)
-        self.record["revisions"][A] = B
-        with self.assertRaisesRegex(ValueError, "service-record-invalid"):
-            self.attempt()
+    def test_upgrade_recurring_preserves_scope_and_history(self):
+        old = self.site
+        for _, before, after in migration.RULES:
+            old = old.replace(before.encode(), after.encode())
+        doc = json.loads(self.raw)
+        bundle = doc["template"]
+        bundle["provider_components"]["site"] = c.raw_hash(old)
+        bundle["review"]["owner_runtime_sha256"] = installed._runtime_pin(bundle)
+        self.save("site.py", old)
+        self.save("dispatch.json", encode(doc))
+        pin = c.digest(doc)
+        (self.directory/"recurring.draft.json").unlink()
+        migration.migrate(self.directory, pin, self.modes, True)
+        draft = json.loads((self.directory/"recurring.draft.json").read_bytes())
+        updated = json.loads(draft["recovery-dispatch.json"])
+        self.assertEqual(updated, dict(self.document, legacy_dispatch_sha256=pin))
+        self.assertEqual(draft["site.py"].encode(), migration.migrate_site(self.site))
+        self.assertEqual((self.directory/"dispatch.json").read_bytes(), encode(doc))
+        self.assertEqual((self.directory/"site.py").read_bytes(), old)
+        self.save("site.py", old+b"# tampered")
+        with self.assertRaises(ValueError):
+            migration.migrate(self.directory, pin, self.modes)
+
+    def test_current_content_across_runs_and_candidate_integrity(self):
+        live = self.directory/"live"
+        candidate = self.directory/"candidate"
+        live.mkdir()
+        candidate.mkdir()
+        paths = [Path("/tool"), Path("/unit"), Path("/conf")]
+        cfg = {"executables": {"/tool": A}, "client_only_consumers": {"rows": [
+            dict(id="consumer", path="/conf", reviewed_no_local_server=True)]}}
+        def need(value):
+            self.assertTrue(value)
+        def sha(path, guard):
+            guard()
+            return c.raw_hash(path.read_bytes())
+        self.record.pop("revisions")
+        for revision in (b"first", b"second", b"third"):
+            for path in paths:
+                src = live/path.name
+                src.write_bytes(revision)
+                src.chmod(0o755)
+                shutil.copy2(src, candidate/path.name)
+            attempt = self.attempt()
+            attempt.derive(self.policy, self.now)
+            measure = attempt.measure
+            def measured(root, *args):
+                return measure(live if root == Path("/") else root, *args)
+            attempt.measure = measured
+            env = dict(P=Path, cfg=cfg, f=paths[1], need=need, sha=sha, candidate=candidate,
+                       _box_attempt=attempt)
+            exec(migration.migrate_site(self.site), env)
+            identity, services, proof = env["_box_group_0"]({}, group="demo")
+            identity()
+            services()
+            self.assertEqual(proof(None, None, lambda: None), [["consumer", c.raw_hash(revision)]])
+            self.assertEqual(set(attempt.observed), set(paths))
+            self.assertTrue(attempt.verify_resources(candidate))
+            (candidate/"tool").write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+                attempt.verify_resources(candidate)
+            (live/"unit").write_bytes(b"race")
+            with self.assertRaisesRegex(ValueError, "resource-changed"):
+                services()
+        with self.assertRaisesRegex(ValueError, "identity-unsafe"):
+            attempt.resource(Path("../unsafe"), "service")
+        (live/"tool").chmod(0o777)
+        with self.assertRaisesRegex(ValueError, "identity-unsafe"):
+            attempt.resource(paths[0], "executable")
+        (live/"tool").unlink()
+        (live/"tool").symlink_to(live/"conf")
+        with self.assertRaisesRegex(ValueError, "identity-unsafe") as error:
+            attempt.resource(paths[0], "executable")
+        self.assertEqual(installed.public_reason(error.exception), "installed-recovery-resource-identity-unsafe")
 
     def test_diagnostics_are_closed(self):
         self.assertTrue(installed.public_reason(installed.Refused("owner-policy-revoked")).endswith("revoked"))

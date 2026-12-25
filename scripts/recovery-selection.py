@@ -162,13 +162,13 @@ def validate(data, graph, selection):
                     raise ValueError("invalid Git exception evidence")
         if grouped and "shared_pre_push" in layout:
             hook = layout["shared_pre_push"]
-            inventory.fields(hook, ("path", "sha256", "members"))
+            inventory.fields(hook, ("path", "members") + (("sha256",) if "sha256" in hook else ()))
             trees = {x["id"] for x in selectors if x["kind"] == "git-worktree"}
             target = absolute_selector(hook["path"])
             members = hook["members"]
             if (layout.get("transfer") != "direct-v1" or "owner" not in layout
                     or target.parts[-4:] != (".config", "git", "arthexis", "pre-push")
-                    or type(hook["sha256"]) is not str or not SHA.fullmatch(hook["sha256"])
+                    or ("sha256" in hook and (type(hook["sha256"]) is not str or not SHA.fullmatch(hook["sha256"])))
                     or type(members) is not list or not members
                     or any(type(x) is not str for x in members)
                     or members != sorted(set(members)) or not set(members) <= trees

@@ -125,6 +125,7 @@ class GitStream:
         self.shared_hook_target = shared_hook_target
         self.shared_hook_seen = False
         self.exceptions = []
+        self.exception_scope = []
         self.markers = set()
         self.target = target
         self.inspect_git = inspect_git
@@ -143,7 +144,13 @@ class GitStream:
     def verify_review(self):
         if self.shared_hook_target is not None and not self.shared_hook_seen:
             raise Deferred("reviewed shared pre-push hook is missing")
-        if self.review is not None and digest(canonical_json(sorted(self.exceptions))) != self.review:
+        # Legacy exception grants are opaque, exact authorizations to
+        # preserve root ownership or detach a hardlink. Never infer broader
+        # authority from a mismatch. Structural grants bind those same
+        # exceptions independently of the ordinary portable content seal.
+        if self.review is not None and self.review not in (
+                digest(canonical_json(["git-exception-scope-v1", sorted(self.exception_scope)])),
+                digest(canonical_json(sorted(self.exceptions)))):
             raise Deferred("Git exception evidence changed")
 
     def writer(self, name, info):
@@ -172,6 +179,8 @@ class GitStream:
                 evidence = [name, kind, *pair, row["mode"], row.get("sha256"),
                             row["links"] if kind == "file" else None]
                 self.exceptions.append(digest(canonical_json(evidence)))
+                scope = [name, kind, *pair, row["mode"], evidence[-1]]
+                self.exception_scope.append(digest(canonical_json(scope)))
                 if detach:
                     # Retain the original in the source receipt. Project a new inode.
                     row = dict(row, original_links=row["links"], links=1)

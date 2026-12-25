@@ -1,4 +1,4 @@
-"""Review v21 owner contracts offline. Never import the site or install output."""
+"""Review v21 or recurring owner contracts offline. Never import the site or install output."""
 import argparse
 import ast
 import copy
@@ -27,10 +27,34 @@ RULES = (
 )
 
 
-def migrate_site(raw):
+RESOURCE_RULES = (
+    ("validate_identity", "p.resolve(strict=True) == p and p.is_file() and sha(p, lambda: None) == x",
+     "_box_attempt.resource(p, 'executable')"),
+    ("verify_services", "sha(f, lambda: None) == expected['sha256']",
+     "_box_attempt.resource(f, 'service')"),
+    ("client_only_proof", "need(sha(source, guard) == item['sha256'])",
+     "_box_consumer = _box_attempt.resource(source, 'configuration', guard)"),
+    ("client_only_proof", "sha(restored, guard) == item['sha256']",
+     "_box_attempt.candidate(sha(restored, guard), _box_consumer)"),
+    ("client_only_proof", "rows.append([item['id'], item['sha256']])",
+     "rows.append([item['id'], _box_consumer])"),
+    ("client_only_proof", "set(item) == {'id','path','sha256','reviewed_no_local_server'}",
+     "set(item) in ({'id','path','reviewed_no_local_server'}, "
+     "{'id','path','sha256','reviewed_no_local_server'})"),
+)
+
+
+def migrate_site(raw, recurring=False):
     """Preserve every byte outside reviewed expressions, including comments."""
     module = ast.parse(raw)
-    require(not any(isinstance(n, ast.Name) and n.id == "_box_attempt" for n in ast.walk(module)))
+    reserved = {n for n in ast.walk(module) if isinstance(n, ast.Name)
+                and n.id in ("_box_attempt", "_box_consumer")}
+    rules = [(fn, new if recurring else old, new)
+             for fn, old, new in RULES if fn != "verify_services"]
+    for fn, old, new in RESOURCE_RULES:
+        if recurring and fn == "verify_services":
+            old = RULES[1][2]
+        rules.append((fn, old, new))
     lines = raw.splitlines(keepends=True)
     offsets = [0]
     for line in lines:
@@ -41,19 +65,20 @@ def migrate_site(raw):
     ordinary = 0
     for builder in groups:
         counts = []
-        for function, old, new in RULES:
+        for function, old, new in rules:
             pattern = ast.dump(ast.parse(old, mode="eval").body)
             matches = [node for fn in ast.walk(builder)
                        if isinstance(fn, ast.FunctionDef) and fn.name == function
-                       for node in ast.walk(fn) if isinstance(node, (ast.Call, ast.Compare))
+                       for node in ast.walk(fn) if isinstance(node, (ast.Call, ast.Compare, ast.BoolOp))
                        and ast.dump(node) == pattern]
             counts.append(len(matches))
             for node in matches:
+                reserved.difference_update(ast.walk(node))
                 edits.append((offsets[node.lineno-1]+node.col_offset,
                               offsets[node.end_lineno-1]+node.end_col_offset, new.encode()))
-        require(counts in ([1, 1, 0, 0], [0, 0, 1, 1]))
+        require(counts in ([1, 0, 0] + [1]*6, [0, 1, 1] + [0]*6))
         ordinary += counts[0]
-    require(ordinary == 8)
+    require(ordinary == 8 and not reserved)
     for start, end, replacement in sorted(edits, reverse=True):
         raw = raw[:start]+replacement+raw[end:]
     require(len(raw) <= c.installed.LIMIT)
@@ -75,6 +100,9 @@ def migrate(directory, pin, modes, write=False):
 
     def names(bundle):
         # read_reviewed authenticates the raw predecessor before this callback.
+        if bundle["schema_version"] == 3:
+            require(set(modes) <= set(bundle["modes"]))
+            bundle = c.installed.validate_recurring(bundle)
         require(bundle["schema_version"] == 2)
         require(set(c.runtime.supervisor.contract.order_groups(
             bundle["inventory"], bundle["dependencies"])) == supported)
@@ -89,7 +117,9 @@ def migrate(directory, pin, modes, write=False):
         return files
 
     original, files, parent = c.read_reviewed(directory, "dispatch.json", pin, names)
-    bundle = copy.deepcopy(original)
+    recurring = original["schema_version"] == 3
+    predecessor = original["template"] if recurring else original
+    bundle = copy.deepcopy(predecessor)
     groups = {row["id"]: set(row["members"]) for row in bundle["inventory"]["groups"]}
     policy = c.selected.schedule.policy_module.parse(files["policy"])
     require((groups["charging-recovery"] == {"csms"}) ==
@@ -119,16 +149,17 @@ def migrate(directory, pin, modes, write=False):
             require(c.digest(resource) == approvals[key]["owner_evidence_sha256"]
                     and resource["binding"] == approvals[key]["binding_sha256"])
         for unit, expected in row.get("services", {}).items():
-            services[c.digest([name, unit, expected])] = c.sha(expected["sha256"])
+            if "sha256" in expected:
+                services[c.digest([name, unit, expected])] = c.sha(expected["sha256"])
 
-    site = migrate_site(files["site"])
+    site = migrate_site(files["site"], recurring)
     bundle.update(provider_components={**public["public_components"], "site": c.raw_hash(site)},
                   provider_sha256=public["provider_sha256"])
     bundle["custody"]["runtime_manifest_sha256"] = public["runtime_manifest_sha256"]
     evidence = bundle["plan"].get("generation_evidence")
     if evidence is not None:
         require(c.media.digest(evidence["runtime_manifest"]) == evidence["runtime_manifest_sha256"]
-                == original["custody"]["runtime_manifest_sha256"])
+                == predecessor["custody"]["runtime_manifest_sha256"])
         evidence.update(runtime_manifest=manifest,
                         runtime_manifest_sha256=public["runtime_manifest_sha256"])
     review.update(owner_runtime_sha256=c.installed._runtime_pin(bundle),
@@ -136,7 +167,7 @@ def migrate(directory, pin, modes, write=False):
     bindings = c.installed._validate(bundle, files["policy"], provider, review["mode"])
     c.check_mappings(bundle["plan"]["mappings"], bundle["inventory"], bindings)
     document = dict(schema_version=3, template=bundle, legacy_dispatch_sha256=pin,
-                    services=services, modes=sorted(modes))
+                    services=original["services"] if recurring else services, modes=sorted(modes))
     c.installed.validate_recurring(document)
     raw = c.runtime.supervisor.canonical_json(document)
     require(len(raw) <= c.installed.LIMIT)
@@ -162,7 +193,7 @@ def main():
             warnings.simplefilter("error")
             print(json.dumps(migrate(args.directory, args.dispatch_sha256, args.mode, args.write)))
     except Exception:
-        print(json.dumps(dict(status="refused", reason="v21-review-mismatch", admitted=False)))
+        print(json.dumps(dict(status="refused", reason="owner-migration-mismatch", admitted=False)))
         return 3
     return 0
 
