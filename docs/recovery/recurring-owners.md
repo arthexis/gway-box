@@ -73,7 +73,9 @@ changes. Protect and audit root writes as for the installed policy itself.
 
 The existing run-installed command takes the new dispatch pin. Scheduled
 requests use the exact UTC opportunity and durable exclusive claim. Manual
-requests use random 128-bit IDs. Box recaptures generation observations from
+requests use random 128-bit IDs. Autonomous base pairs use the approved
+base-once directory name suffixed by the request ID under the same private
+parent. A previous pair and checkpoint are never adopted or removed. Box recaptures generation observations from
 the pinned specification and revalidates identity under custody. Required
 unknowns defer. The monotonic attempt deadline never renews. The independent
 media owner still verifies enrollment, exclusivity and the approved custody

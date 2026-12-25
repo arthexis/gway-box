@@ -695,9 +695,7 @@ def reconcile(pin,name,request=None):
         if not request:
             raise Deferred("exact interrupted request required")
         saved=_parse(_read(_history(request),uid=0,private=True))
-        bundle=saved["bundle"]
-        if saved["dispatch_sha256"]!=pin or bundle["review"]["request_id"]!=request:
-            raise Deferred("interrupted dispatch differs")
+        bundle=recurring.verify_history(_recurring_api(),bundle,saved,pin,request)
     elif request is not None:
         raise Deferred("unexpected request")
     return _reconcile(bundle,policy_raw,provider_raw,pin,name,
@@ -739,6 +737,10 @@ def public_reason(exc):
     if isinstance(exc, recurring.Refused) and len(exc.args)==1 and type(exc.args[0]) is str:
         if exc.args[0] in recurring.REASONS:
             return "installed-recovery-"+exc.args[0]
+    if isinstance(exc,coordinator.journal.Busy):
+        return "installed-recovery-reservation-busy"
+    if isinstance(exc,FileExistsError) and exc.filename and str(exc.filename).startswith("scheduled-"):
+        return "installed-recovery-run-evidence-replayed"
     if isinstance(exc, coordinator.system.AggregateCPUDeferred):
         return "installed-recovery-aggregate-cpu-pressure"
     if isinstance(exc, (Deferred, ValueError, coordinator.system.Deferred, selected.Deferred)) and len(exc.args)==1 and type(exc.args[0]) is str:

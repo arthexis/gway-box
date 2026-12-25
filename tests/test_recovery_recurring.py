@@ -184,3 +184,43 @@ class RecurringTests(unittest.TestCase):
         self.assertTrue(installed.public_reason(recurring.Refused("owner-policy-revoked")).endswith("revoked"))
         self.assertNotIn("private", installed.public_reason(recurring.Refused("private")))
         self.assertTrue(installed.public_reason(ValueError("no unique enrolled card")).endswith("wrong-target"))
+
+    def test_history_rejects_changed_scope_and_base_checkpoint_reuse(self):
+        template = self.document["template"]
+        template["plan"]["base_capture"] = {}
+        template.update(base_root="/stage/base-once-approved/root",
+                        base_firmware="/stage/base-once-approved/firmware")
+        paths = set()
+        for _ in range(2):
+            attempt = self.attempt()
+            bundle = attempt.derive(self.policy, self.now)
+            request = bundle["review"]["request_id"]
+            paths.add(bundle["base_root"])
+            self.assertEqual(bundle["base_root"], "/stage/base-once-approved-"+request+"/root")
+            saved = dict(dispatch_sha256=self.pin, authority_sha256=c.digest(self.record), bundle=bundle)
+            self.assertEqual(recurring.verify_history(installed, self.document, saved, self.pin, request), bundle)
+            bundle["base_root"] = template["base_root"]
+            with self.assertRaisesRegex(ValueError, "owner-contract-changed"):
+                recurring.verify_history(installed, self.document, saved, self.pin, request)
+        self.assertEqual(len(paths), 2)
+
+    def test_reobserve_exact_baseline_and_refuse_unknown(self):
+        audit = c.runtime.assembly.generation.audit
+        spec = dict(schema_version=1, source_node=c.BOX, scope="partial", generation="0"*32,
+                    resources=[dict(id="helper", owner="gway-box", category="backup-tools",
+                        stage="next-backup", kind="file-hash", selector={"path":"helper"}, disposition="required")])
+        identity = dict(machine_sha256=A, root_uuid="old-root", boot_uuid="old-boot",
+                        root_partuuid="old-root-part", boot_partuuid="old-boot-part")
+        (self.directory/"helper").write_text("synthetic")
+        tree = audit.Tree(self.directory, self.directory)
+        baseline = audit.capture(spec, tree, identity=identity, deadline=float("inf"))
+        evidence = dict(baseline=baseline)
+        (self.directory/"helper").write_text("new")
+        with patch.object(audit, "Tree", return_value=tree):
+            recurring.refresh_baseline(installed, evidence, "1"*32, float("inf"))
+            self.assertEqual(evidence["baseline"]["generation"], "1"*32)
+            self.assertNotEqual(evidence["baseline"]["resources"], baseline["resources"])
+            self.assertEqual(evidence["baseline_sha256"], audit.digest(evidence["baseline"]))
+            (self.directory/"helper").unlink()
+            with self.assertRaisesRegex(ValueError, "baseline-unavailable"):
+                recurring.refresh_baseline(installed, evidence, "2"*32, float("inf"))

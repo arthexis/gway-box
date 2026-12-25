@@ -132,11 +132,49 @@ class Attempt:
         review["request_id"] = request
         api._gate(self.bundle, policy_raw, self.mode, now)
         plan = self.bundle["plan"]
+        scope_base(self.bundle, request)
         if "generation_evidence" in plan:
             refresh_baseline(api, plan["generation_evidence"], request, self.deadline)
             review["assembly_plan_sha256"] = api.digest(plan)
         self.check()
         return self.bundle
+
+
+def scope_base(bundle, request):
+    # Autonomous assembly moves the pair but retains its checkpoint. Never
+    # reuse, remove or adopt another request's staging or private receipt.
+    if "base_capture" in bundle["plan"]:
+        root, firmware = (Path(bundle[k]) for k in ("base_root", "base_firmware"))
+        parent = root.parent
+        require(root == parent/"root" and firmware == parent/"firmware"
+                and parent.name.startswith("base-once-") and ".." not in parent.parts
+                and parent.is_absolute(), "owner-contract-invalid")
+        scoped = parent.with_name(parent.name+"-"+request)
+        bundle.update(base_root=str(scoped/"root"), base_firmware=str(scoped/"firmware"))
+
+
+def verify_history(api, envelope, saved, pin, request):
+    """Only request-derived fields may differ from the pinned template."""
+    api.selected.inv.fields(saved, ("dispatch_sha256", "authority_sha256", "bundle"))
+    api.selected._sha(saved["authority_sha256"])
+    bundle = saved["bundle"]
+    expected = copy.deepcopy(envelope["template"])
+    review = bundle["review"]
+    require(saved["dispatch_sha256"] == pin and review["request_id"] == request
+            and review["mode"] in envelope["modes"], "run-evidence-replayed")
+    scope_base(expected, request)
+    expected["review"].update({key: review[key] for key in ("mode", "scheduled_date", "request_id")})
+    if "generation_evidence" in expected["plan"]:
+        old = expected["plan"]["generation_evidence"]
+        current = bundle["plan"]["generation_evidence"]
+        old["baseline"]["generation"] = request
+        old["baseline"]["spec_sha256"] = current["baseline"]["spec_sha256"]
+        for resource, actual in zip(old["baseline"]["resources"], current["baseline"]["resources"]):
+            resource["expected"] = actual["expected"]
+        old["baseline_sha256"] = current["baseline_sha256"]
+        expected["review"]["assembly_plan_sha256"] = api.digest(expected["plan"])
+    require(api.digest(bundle) == api.digest(expected), "owner-contract-changed")
+    return bundle
 
 
 def refresh_baseline(api, evidence, request, deadline):
