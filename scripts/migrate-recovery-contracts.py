@@ -62,22 +62,42 @@ def migrate_site(raw):
 
 
 def migrate(directory, pin, modes, write=False):
-    inventory, graph, provider, public = c.source_inputs()
-    groups = {row["id"]: set(row["members"]) for row in inventory["groups"]}
+    # The reviewed checkout fixes the component names. Only public checkout
+    # modules are compiled. No site or selector can choose a file to execute.
+    adapter_path = c.ROOT/"owners/components/group-adapters.py"
+    raw = c.source_bytes("owners/components/group-adapters.py")
+    adapters = c.installed._compile_builder(raw, adapter_path).__globals__
+    supported = adapters["GROUPS"]
+    provider, public, components, manifest = c.runtime_inputs(sorted(supported))
+    require(components["group-adapters"] == raw)
+    profiles = {name: c.installed._compile_builder(components["group-"+name],
+                adapter_path.with_name("group-"+name+".py")) for name in supported}
 
     def names(bundle):
-        require(bundle["schema_version"] == 2 and bundle["inventory"] == inventory
-                and bundle["dependencies"] == graph)
+        # read_reviewed authenticates the raw predecessor before this callback.
+        require(bundle["schema_version"] == 2)
+        require(set(c.runtime.supervisor.contract.order_groups(
+            bundle["inventory"], bundle["dependencies"])) == supported)
+        require(set(c.installed._component_pins(bundle)) == set(components) | {"site"})
+        adapters["validate_profiles"](bundle, runtime=c.runtime, profiles=profiles)
         files = {"site": ("site.py", bundle["provider_components"]["site"]),
                  "policy": ("policy.json", bundle["review"]["policy_sha256"])}
         for row in bundle["approval"]["groups"]:
-            require(row["id"] in groups)
+            require(row["id"] in supported and row["id"] not in files)
             files[row["id"]] = (row["id"]+".json", row["owner_restore_evidence_sha256"])
+        require(supported <= files.keys())
         return files
 
     original, files, parent = c.read_reviewed(directory, "dispatch.json", pin, names)
     bundle = copy.deepcopy(original)
+    groups = {row["id"]: set(row["members"]) for row in bundle["inventory"]["groups"]}
+    policy = c.selected.schedule.policy_module.parse(files["policy"])
+    require((groups["charging-recovery"] == {"csms"}) ==
+            (policy["content"].get("postgres_client_only") is True))
     review = bundle["review"]
+    for name in ("inventory", "dependencies", "selection", "approval"):
+        require(c.digest(bundle[name]) == review[name+"_sha256"] == bundle["plan"][name+"_sha256"])
+    require(bundle["plan"]["enrollment_sha256"] == review["enrollment_sha256"])
     require(c.installed._runtime_pin(bundle) == review["owner_runtime_sha256"]
             and c.digest(bundle["plan"]) == review["assembly_plan_sha256"])
     approvals = {row["id"]: row for row in bundle["approval"]["resources"]}
@@ -107,18 +127,20 @@ def migrate(directory, pin, modes, write=False):
     bundle["custody"]["runtime_manifest_sha256"] = public["runtime_manifest_sha256"]
     evidence = bundle["plan"].get("generation_evidence")
     if evidence is not None:
-        evidence.update(runtime_manifest={p: c.raw_hash((c.ROOT/p).read_bytes())
-                                          for p in c.package.RECOVERY_RUNTIME_FILES},
+        require(c.media.digest(evidence["runtime_manifest"]) == evidence["runtime_manifest_sha256"]
+                == original["custody"]["runtime_manifest_sha256"])
+        evidence.update(runtime_manifest=manifest,
                         runtime_manifest_sha256=public["runtime_manifest_sha256"])
     review.update(owner_runtime_sha256=c.installed._runtime_pin(bundle),
                   assembly_plan_sha256=c.digest(bundle["plan"]))
-    c.installed._validate(bundle, files["policy"], provider, review["mode"])
+    bindings = c.installed._validate(bundle, files["policy"], provider, review["mode"])
+    c.check_mappings(bundle["plan"]["mappings"], bundle["inventory"], bindings)
     document = dict(schema_version=3, template=bundle, legacy_dispatch_sha256=pin,
                     services=services, modes=sorted(modes))
-    c.installed.recurring.validate(c.installed, document)
+    c.installed.validate_recurring(document)
     raw = c.runtime.supervisor.canonical_json(document)
     require(len(raw) <= c.installed.LIMIT)
-    result = dict(status="draft" if write else "checked", groups=len(groups),
+    result = dict(status="draft" if write else "checked", groups=len(groups), resources=len(bindings),
                   dispatch_sha256=c.raw_hash(raw), site_sha256=c.raw_hash(site),
                   activation_authorized=False, admitted=False)
     if write:

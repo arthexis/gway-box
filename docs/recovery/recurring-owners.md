@@ -40,6 +40,19 @@ bad predecessor hashes or a changed resource require owner review. Never
 extend an expired receipt. Producer, consistency and other evidence checks
 remain in the private provider. No command here installs or activates a pair.
 
+The raw predecessor pin authenticates the private inventory and graph.
+Migration verifies owner, method, group order, dependency edges, coverage,
+selection and approvals against the same profiles as the installed builder.
+Supported variants include native system SQLite supplements and the
+explicit client-only charging profile. No public defaults are merged.
+
+The official Remote deployment checks 34 exact paths before calling the
+Box inactive Ansible playbook. Recurring execution lives in the existing
+recovery-installed.py. The migration tool runs from the reviewed checkout
+and stays outside the node runtime. Compare the deployment receipt's
+manifest_sha256 to the draft custody and generation runtime hashes.
+The owner components and private pair still require their own approval.
+
 ## Separate local authorization
 
 The root owner or trusted deployment process maintains the existing fixed
@@ -75,9 +88,15 @@ The existing run-installed command takes the new dispatch pin. Scheduled
 requests use the exact UTC opportunity and durable exclusive claim. Manual
 requests use random 128-bit IDs. Autonomous base pairs use the approved
 base-once directory name suffixed by the request ID under the same private
-parent. A previous pair and checkpoint are never adopted or removed. Box recaptures generation observations from
-the pinned specification and revalidates identity under custody. Required
-unknowns defer. The monotonic attempt deadline never renews. The independent
+parent. A previous pair and checkpoint are never adopted or removed.
+
+Box reobserves the approved baseline and revalidates identity under custody.
+Previously observed required rows must still be observable. A reviewed null
+for SQLite, Git HEAD, owner evidence, unit or timer stays pending until the
+corresponding capture or verification phase. Null cannot certify success.
+Other required observations, including paths, file hashes and package state,
+must be obtained before admission. Missing evidence never falls back to an
+old measurement. The final owner, candidate and offline checks still apply. The monotonic attempt deadline never renews. The independent
 media owner still verifies enrollment, exclusivity and the approved custody
 strategy, including the explicit disposable-target case. Daily timer planning
 only returns a proposal.

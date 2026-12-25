@@ -7,16 +7,19 @@ live authority; configuration data never chooses a callable or executable.
 from contextlib import contextmanager
 from functools import partial
 from datetime import datetime, timezone
+import copy
 import hashlib
+import secrets
 import importlib.util
 import json
 import os
 from pathlib import Path
 import socket
 import stat
+import subprocess
 import sys
 import time
-from types import SimpleNamespace, ModuleType, MappingProxyType
+from types import ModuleType, MappingProxyType
 
 POLICY=Path("/etc/gway-box/recovery-policy.json")
 DISPATCH=Path("/etc/gway-box/recovery-dispatch.json")
@@ -33,7 +36,6 @@ def load(name):
     return module
 
 
-recurring=load("recovery-recurring")
 coordinator=load("recovery-coordinator")
 timer=coordinator.timer
 selected=coordinator.selected
@@ -542,9 +544,212 @@ def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_dir
                    dispatch_sha256=dispatch_sha256)
 
 
-def _recurring_api():
-    return SimpleNamespace(selected=selected, coordinator=coordinator, timer=timer,
-                           _gate=_gate, _parse=_parse, _read=_read, digest=digest, DISPATCH=DISPATCH)
+AUTHORIZATION = Path("/etc/gway-box/recovery-run-authority.json")
+REASONS = frozenset(("owner-policy-revoked", "owner-contract-invalid", "owner-contract-changed",
+    "run-authority-invalid", "run-authority-expired", "run-authority-changed",
+    "run-evidence-expired", "run-evidence-replayed", "target-not-authorized",
+    "service-revision-unapproved", "service-record-invalid", "baseline-unavailable",
+    "outside-window"))
+
+
+class Refused(ValueError):
+    pass
+
+
+def require(ok, code):
+    if not ok:
+        raise Refused(code)
+
+
+def validate_recurring(envelope):
+    selected.inv.fields(envelope, ("schema_version", "template", "modes",
+                                      "legacy_dispatch_sha256", "services"))
+    template = envelope["template"]
+    modes = envelope["modes"]
+    selected._sha(envelope["legacy_dispatch_sha256"])
+    require(type(envelope["schema_version"]) is int and envelope["schema_version"] == 3
+            and template["schema_version"] == 2 and "site" in template["provider_components"]
+            and type(modes) is list and template["review"]["mode"] in modes
+            and len(set(modes)) == len(modes) and set(modes) <= {"manual", "scheduled"},
+            "owner-contract-invalid")
+    services = envelope["services"]
+    require(type(services) is dict, "service-record-invalid")
+    for key, value in services.items():
+        selected._sha(key)
+        selected._sha(value)
+    return template
+
+
+class Attempt:
+    """A process-local capability. Never deserialize a lease or renew its deadline."""
+
+    def __init__(self, envelope, pin, mode):
+        self.pin = pin
+        template = validate_recurring(envelope)
+        self.bundle = copy.deepcopy(template)
+        self.review = self.bundle["review"]
+        self.modes = envelope["modes"]
+        self.mode = mode
+        self.services = envelope["services"]
+        self.closed = self.started = False
+        self.groups = {g["id"]: g["owner_restore_evidence_sha256"]
+                       for g in template["approval"]["groups"]}
+        require(mode in envelope["modes"], "run-authority-invalid")
+        self.start = time.monotonic()
+        seconds = self.review["estimated_seconds"]
+        require(type(seconds) is int and 0 < seconds <= 86400, "run-authority-invalid")
+        self.deadline = self.start + seconds
+        self.record = self.authority()
+
+    def authority(self):
+        try:
+            raw = _read(AUTHORIZATION, uid=0, private=True)
+            record = _parse(raw)
+            selected.inv.fields(record, ("schema_version", "dispatch_sha256", "enabled",
+                "erase_enrollment_sha256", "modes", "valid_from", "valid_until", "revisions"))
+            require(record["enabled"] is True, "owner-policy-revoked")
+            require(type(record["schema_version"]) is int and record["schema_version"] == 1
+                    and record["dispatch_sha256"] == self.pin and type(record["modes"]) is list
+                    and self.mode in record["modes"] and set(record["modes"]) <= set(self.modes)
+                    and len(record["modes"]) == len(set(record["modes"])), "run-authority-invalid")
+            require(record["erase_enrollment_sha256"] == self.review["enrollment_sha256"],
+                    "target-not-authorized")
+            begin, end = record["valid_from"], record["valid_until"]
+            require(type(begin) is int and type(end) is int and 0 <= begin <= time.time() < end,
+                    "run-authority-expired")
+            revisions = record["revisions"]
+            require(type(revisions) is dict and revisions.keys() <= self.services.keys(),
+                    "service-record-invalid")
+            for value in revisions.values():
+                selected._sha(value)
+            return record
+        except Refused:
+            raise
+        except Exception:
+            raise Refused("run-authority-invalid") from None
+
+    def check(self):
+        require(not self.closed, "run-evidence-replayed")
+        require(self.start <= time.monotonic() < self.deadline, "run-evidence-expired")
+        require(self.authority() == self.record, "run-authority-changed")
+        raw = _read(DISPATCH, uid=0, private=True)
+        require(hashlib.sha256(raw).hexdigest() == self.pin, "owner-contract-changed")
+        require(self.start <= time.monotonic() < self.deadline, "run-evidence-expired")
+        return True
+
+    def contract(self, group, cfg):
+        self.check()
+        require(self.started and digest(cfg) == self.groups.get(group)
+                and cfg["group"] == group and cfg["selection"] == self.review["selection_sha256"],
+                "owner-contract-changed")
+        return True
+
+    def service(self, group, unit, expected, observed):
+        self.check()
+        require(self.started, "run-evidence-replayed")
+        key = digest([group, unit, expected])
+        require(self.services.get(key) == expected["sha256"], "service-record-invalid")
+        require(observed == self.record["revisions"].get(key, expected["sha256"]),
+                "service-revision-unapproved")
+        return True
+
+    def derive(self, policy_raw, now):
+        self.check()
+        require(not self.started, "run-evidence-replayed")
+        self.started = True
+        review = self.review
+        policy = selected.schedule.policy_module.parse(policy_raw)
+        local = selected.schedule.window(policy, now)[0]
+        review.update(mode=self.mode, scheduled_date=local.date().isoformat())
+        if self.mode == "scheduled":
+            gate = timer.launch_guard(policy_raw, now, estimated_seconds=review["estimated_seconds"],
+                policy_sha256=review["policy_sha256"], scheduled_date=review["scheduled_date"])
+            require(gate["eligible"], "outside-window")
+            request = hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]
+        else:
+            request = secrets.token_hex(16)
+        review["request_id"] = request
+        _gate(self.bundle, policy_raw, self.mode, now)
+        plan = self.bundle["plan"]
+        scope_base(self.bundle, request)
+        if "generation_evidence" in plan:
+            refresh_baseline(plan["generation_evidence"], request, self.deadline)
+            review["assembly_plan_sha256"] = digest(plan)
+        self.check()
+        return self.bundle
+
+
+def scope_base(bundle, request):
+    # Autonomous assembly moves the pair but retains its checkpoint. Never
+    # reuse, remove or adopt another request's staging or private receipt.
+    if "base_capture" in bundle["plan"]:
+        root, firmware = (Path(bundle[k]) for k in ("base_root", "base_firmware"))
+        parent = root.parent
+        require(root == parent/"root" and firmware == parent/"firmware"
+                and parent.name.startswith("base-once-") and ".." not in parent.parts
+                and parent.is_absolute(), "owner-contract-invalid")
+        scoped = parent.with_name(parent.name+"-"+request)
+        bundle.update(base_root=str(scoped/"root"), base_firmware=str(scoped/"firmware"))
+
+
+def verify_history(envelope, saved, pin, request):
+    """Only request-derived fields may differ from the pinned template."""
+    selected.inv.fields(saved, ("dispatch_sha256", "authority_sha256", "bundle"))
+    selected._sha(saved["authority_sha256"])
+    bundle = saved["bundle"]
+    expected = copy.deepcopy(envelope["template"])
+    review = bundle["review"]
+    require(saved["dispatch_sha256"] == pin and review["request_id"] == request
+            and review["mode"] in envelope["modes"], "run-evidence-replayed")
+    scope_base(expected, request)
+    expected["review"].update({key: review[key] for key in ("mode", "scheduled_date", "request_id")})
+    if "generation_evidence" in expected["plan"]:
+        old = expected["plan"]["generation_evidence"]
+        current = bundle["plan"]["generation_evidence"]
+        old["baseline"]["generation"] = request
+        old["baseline"]["spec_sha256"] = current["baseline"]["spec_sha256"]
+        for resource, actual in zip(old["baseline"]["resources"], current["baseline"]["resources"]):
+            resource["expected"] = actual["expected"]
+        old["baseline_sha256"] = current["baseline_sha256"]
+        expected["review"]["assembly_plan_sha256"] = digest(expected["plan"])
+    require(digest(bundle) == digest(expected), "owner-contract-changed")
+    return bundle
+
+
+def refresh_baseline(evidence, request, deadline):
+    audit = coordinator.assembly.generation.audit
+    old = audit.validate_baseline(evidence["baseline"])
+    spec = {k: old[k] for k in ("schema_version", "source_node", "scope")}
+    spec.update(generation=request, resources=[
+        {k: v for k, v in row.items() if k != "expected"} for row in old["resources"]])
+    # The authenticated v21 baseline distinguishes preflight observations
+    # from outstanding capture, restore and live-manager evidence. Do not
+    # probe live WALs, Git worktrees or future manager state for the latter.
+    tree = audit.Tree(Path("/"), Path("/boot/firmware"))
+    limit = min(deadline, time.monotonic()+60)
+    pending = {"sqlite", "git-head", "owner-evidence", "unit", "timer"}
+    rows = []
+    for row in old["resources"]:
+        require(time.monotonic() < limit, "baseline-unavailable")
+        if row["expected"] is None and row["kind"] in pending:
+            rows.append(dict(row))
+            continue
+        try:
+            if row["kind"] == "owner-evidence":
+                value = {"proof": row["selector"]["proof"]}
+            else:
+                value = audit.observe(tree, row, limit, live=True)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            raise Refused("baseline-unavailable") from None
+        require(type(value) is dict and value.get("integrity") != "failed"
+                and time.monotonic() < limit, "baseline-unavailable")
+        if row["kind"] in ("unit", "timer"):
+            require(value["LoadState"] == "loaded" and value["ActiveState"] != "failed",
+                    "baseline-unavailable")
+        rows.append({**row, "expected": value})
+    fresh = audit.validate_baseline({**spec, "resources": rows, "spec_sha256": audit.digest(spec),
+                                     "source_identity": old["source_identity"]})
+    evidence.update(baseline=fresh, baseline_sha256=audit.digest(fresh))
 
 
 def _installed_inputs(pin,mode):
@@ -558,9 +763,9 @@ def _installed_inputs(pin,mode):
     document=_parse(raw)
     bundle=document
     if document.get("schema_version")==3:
-        bundle=recurring.validate(_recurring_api(), document)
+        bundle=validate_recurring(document)
         if mode is not None and mode not in document["modes"]:
-            raise recurring.Refused("run-authority-invalid")
+            raise Refused("run-authority-invalid")
         mode=None  # Validate the immutable original first, then each derived run.
     policy_raw=_read(POLICY,uid=0,private=True)
     provider_raw=_read(PROVIDER,uid=0,private=False)
@@ -590,7 +795,7 @@ def _remember(pin, bundle, record):
     try:
         fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     except FileExistsError:
-        raise recurring.Refused("run-evidence-replayed") from None
+        raise Refused("run-evidence-replayed") from None
     with os.fdopen(fd,"wb") as stream:
         stream.write(raw)
         stream.flush()
@@ -603,7 +808,7 @@ def _remember(pin, bundle, record):
 def run(pin,mode):
     bundle,policy_raw,provider_raw=_installed_inputs(pin,mode)
     if bundle["schema_version"]==3:
-        attempt=recurring.Attempt(_recurring_api(),bundle,pin,mode)
+        attempt=Attempt(bundle,pin,mode)
         try:
             current=attempt.derive(policy_raw,datetime.now(timezone.utc))
 
@@ -695,7 +900,7 @@ def reconcile(pin,name,request=None):
         if not request:
             raise Deferred("exact interrupted request required")
         saved=_parse(_read(_history(request),uid=0,private=True))
-        bundle=recurring.verify_history(_recurring_api(),bundle,saved,pin,request)
+        bundle=verify_history(bundle,saved,pin,request)
     elif request is not None:
         raise Deferred("unexpected request")
     return _reconcile(bundle,policy_raw,provider_raw,pin,name,
@@ -734,8 +939,8 @@ def plan(pin):
 
 def public_reason(exc):
     # Only fixed codes cross the private provider boundary.
-    if isinstance(exc, recurring.Refused) and len(exc.args)==1 and type(exc.args[0]) is str:
-        if exc.args[0] in recurring.REASONS:
+    if isinstance(exc, Refused) and len(exc.args)==1 and type(exc.args[0]) is str:
+        if exc.args[0] in REASONS:
             return "installed-recovery-"+exc.args[0]
     if isinstance(exc,coordinator.journal.Busy):
         return "installed-recovery-reservation-busy"

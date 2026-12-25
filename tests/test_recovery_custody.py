@@ -327,6 +327,13 @@ class GuardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 media._probe(18, part, 10)
 
+    def test_remote_deployment_allowlist(self):
+        # arthexis/gway-remote 45e2af0 scripts/deploy-gway-box-timer.py
+        # checks the exact ordered FILES tuple before invoking Ansible.
+        raw = json.dumps(checker.RECOVERY_RUNTIME_FILES, separators=(",", ":")).encode("ascii")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "92cd9cd02002d134ee3a86feefe3dc2705c940a6b240466852df69ece2bb9f3f")
+
     def test_runtime_manifest_and_board_checks(self):
         self.assertEqual(root.RECOVERY_RUNTIME_FILES, checker.RECOVERY_RUNTIME_FILES)
         with patch.object(root.subprocess,"run",return_value=SimpleNamespace(stdout=b"throttled=0x0\n")) as run, \

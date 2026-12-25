@@ -10,7 +10,6 @@ import test_recovery_dispatch_composer as fixtures
 migration = fixtures.c.load("migrate-recovery-contracts")
 c = migration.c
 installed = c.installed
-recurring = installed.recurring
 encode = c.runtime.supervisor.canonical_json
 A, B = fixtures.A, fixtures.B
 
@@ -80,7 +79,7 @@ class RecurringTests(unittest.TestCase):
         self.addCleanup(self.read.stop)
 
     def inputs(self, path, **kwargs):
-        if path == recurring.AUTHORIZATION:
+        if path == installed.AUTHORIZATION:
             return encode(self.record)
         if path == installed.DISPATCH:
             return self.raw
@@ -96,7 +95,7 @@ class RecurringTests(unittest.TestCase):
         path.chmod(0o600)
 
     def attempt(self):
-        return recurring.Attempt(installed, self.document, self.pin, "manual")
+        return installed.Attempt(self.document, self.pin, "manual")
 
     def test_preserve_private_history_and_reject_drift(self):
         self.assertEqual(self.pin, migration.migrate(self.directory, self.old, self.modes)["dispatch_sha256"])
@@ -150,7 +149,7 @@ class RecurringTests(unittest.TestCase):
         attempt.derive(self.policy, self.now)
         with self.assertRaisesRegex(ValueError, "replayed"):
             attempt.derive(self.policy, self.now)
-        with patch.object(recurring.time, "monotonic", return_value=attempt.deadline):
+        with patch.object(installed.time, "monotonic", return_value=attempt.deadline):
             with self.assertRaisesRegex(ValueError, "evidence-expired"):
                 attempt.check()
         for key, value, code in [("enabled",False,"revoked"), ("valid_until",2,"authority-expired"),
@@ -181,8 +180,8 @@ class RecurringTests(unittest.TestCase):
             self.attempt()
 
     def test_diagnostics_are_closed(self):
-        self.assertTrue(installed.public_reason(recurring.Refused("owner-policy-revoked")).endswith("revoked"))
-        self.assertNotIn("private", installed.public_reason(recurring.Refused("private")))
+        self.assertTrue(installed.public_reason(installed.Refused("owner-policy-revoked")).endswith("revoked"))
+        self.assertNotIn("private", installed.public_reason(installed.Refused("private")))
         self.assertTrue(installed.public_reason(ValueError("no unique enrolled card")).endswith("wrong-target"))
 
     def test_history_rejects_changed_scope_and_base_checkpoint_reuse(self):
@@ -198,10 +197,10 @@ class RecurringTests(unittest.TestCase):
             paths.add(bundle["base_root"])
             self.assertEqual(bundle["base_root"], "/stage/base-once-approved-"+request+"/root")
             saved = dict(dispatch_sha256=self.pin, authority_sha256=c.digest(self.record), bundle=bundle)
-            self.assertEqual(recurring.verify_history(installed, self.document, saved, self.pin, request), bundle)
+            self.assertEqual(installed.verify_history(self.document, saved, self.pin, request), bundle)
             bundle["base_root"] = template["base_root"]
             with self.assertRaisesRegex(ValueError, "owner-contract-changed"):
-                recurring.verify_history(installed, self.document, saved, self.pin, request)
+                installed.verify_history(self.document, saved, self.pin, request)
         self.assertEqual(len(paths), 2)
 
     def test_reobserve_exact_baseline_and_refuse_unknown(self):
@@ -217,10 +216,137 @@ class RecurringTests(unittest.TestCase):
         evidence = dict(baseline=baseline)
         (self.directory/"helper").write_text("new")
         with patch.object(audit, "Tree", return_value=tree):
-            recurring.refresh_baseline(installed, evidence, "1"*32, float("inf"))
+            installed.refresh_baseline(evidence, "1"*32, float("inf"))
             self.assertEqual(evidence["baseline"]["generation"], "1"*32)
             self.assertNotEqual(evidence["baseline"]["resources"], baseline["resources"])
             self.assertEqual(evidence["baseline_sha256"], audit.digest(evidence["baseline"]))
             (self.directory/"helper").unlink()
             with self.assertRaisesRegex(ValueError, "baseline-unavailable"):
-                recurring.refresh_baseline(installed, evidence, "2"*32, float("inf"))
+                installed.refresh_baseline(evidence, "2"*32, float("inf"))
+
+    def test_migrate_private_profile_and_pending_generation(self):
+        # Two native system databases and explicit charging client-only mode.
+        f = fixtures.groups.GroupTests("test_nine_groups_real_selected_stage_and_assembly_checks")
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.add_system_sqlite()
+        f.set_client_only_charging()
+        bundle = self.bundle
+        review, plan = bundle["review"], bundle["plan"]
+        policy = json.loads(f.policy)
+        policy["content"]["postgres_client_only"] = True
+        self.policy = encode(policy)
+        review["policy_sha256"] = c.raw_hash(self.policy)
+        self.save("policy.json", self.policy)
+        for field in ("inventory", "dependencies", "selection", "approval"):
+            bundle[field] = f.bundle[field]
+        # Graph ordering is private but the edges must match every real adapter.
+        bundle["dependencies"]["groups"].reverse()
+        bundle["selection"]["dependencies_sha256"] = c.digest(bundle["dependencies"])
+        approval = bundle["approval"]
+        approval["selection_sha256"] = c.digest(bundle["selection"])
+        groups = {row["id"]: row["members"] for row in bundle["inventory"]["groups"]}
+        resources = {}
+        for row in approval["resources"]:
+            resources[row["id"]] = dict(binding=row["binding_sha256"])
+            row["owner_evidence_sha256"] = c.digest(resources[row["id"]])
+        for row in approval["groups"]:
+            name = row["id"]
+            cfg = dict(group=name, selection=approval["selection_sha256"], valid_from=1, valid_until=2,
+                       resources={k: resources[k] for k in groups[name]})
+            self.save(name+".json", encode(cfg))
+            row["owner_restore_evidence_sha256"] = c.digest(cfg)
+        for field in ("inventory", "dependencies", "selection", "approval"):
+            review[field+"_sha256"] = plan[field+"_sha256"] = c.digest(bundle[field])
+        projection = review["budget"]["capacity_projection"]
+        projection["metadata_bytes"] = 250000
+        projection["resources"] = {k: projection["resources"]["csms"] for k in resources}
+        plan["mappings"] = f.bundle["plan"]["mappings"]
+        spec = dict(schema_version=1, source_node=c.BOX, generation=review["request_id"],
+                    scope="partial", resources=[])
+        rows = spec["resources"]
+        for mapping in plan["mappings"]:
+            binding = f.bindings[mapping["resource"]]
+            if binding["method"] in ("sqlite", "sqlite-discovery"):
+                selector = binding["selectors"][0]
+                path = selector["path"].lstrip("/")
+                mapping.update(source=selector["id"], destination=path)
+                rows.append(dict(id=binding["id"], owner=binding["owner"], category="databases",
+                                 stage="offline", kind="sqlite", selector={"path":path}, disposition="required"))
+        while len(rows) < 128:
+            key = "worktree-"+str(len(rows))
+            rows.append(dict(id=key, owner="fixture", category="worktrees", stage="offline",
+                             kind="git-head", selector={"path":key}, disposition="required"))
+        for i in range(87):
+            key = "observed-"+str(i)
+            (self.directory/key).write_text("fresh")
+            rows.append(dict(id=key, owner="fixture", category="backup-tools", stage="offline",
+                             kind="file-hash", selector={"path":key}, disposition="required"))
+        for i in range(12):
+            key = "excluded-"+str(i)
+            rows.append(dict(id=key, owner="fixture", category="excluded", stage="offline",
+                             kind="exclusion", selector={"path":key, "reason":"generated"}, disposition="excluded"))
+        baseline = dict(spec, spec_sha256=c.media.digest(spec), source_identity=dict(machine_sha256=A,
+            root_uuid="old-root", boot_uuid="old-boot", root_partuuid="old-root-part", boot_partuuid="old-boot-part"),
+            resources=[dict(row, expected=None if i < 128 else {"old":True}) for i,row in enumerate(rows)])
+        old_manifest = {p: A for p in c.package.RECOVERY_RUNTIME_FILES}
+        bundle["custody"]["runtime_manifest_sha256"] = c.media.digest(old_manifest)
+        review["owner_runtime_sha256"] = installed._runtime_pin(bundle)
+        plan.update(schema_version=2, generation_evidence=dict(baseline=baseline,
+            baseline_sha256=c.media.digest(baseline), runtime_manifest=old_manifest,
+            runtime_manifest_sha256=c.media.digest(old_manifest), parent_marker=None, parent_marker_sha256=None))
+        review["assembly_plan_sha256"] = c.digest(plan)
+        directory = self.directory/"review"
+        directory.mkdir(mode=0o700)
+        for path in self.directory.iterdir():
+            if path.name in {"site.py","policy.json"} | {name+".json" for name in groups}:
+                self.save("review/"+path.name, path.read_bytes())
+        self.save("review/dispatch.json", encode(bundle))
+        with patch.object(c,"source_inputs",side_effect=AssertionError):
+            result = migration.migrate(directory, c.digest(bundle), self.modes, True)
+        self.assertEqual((result["resources"], result["groups"]), (24, 9))
+        pair = json.loads((directory/"recurring.draft.json").read_bytes())
+        self.raw = pair["recovery-dispatch.json"].encode()
+        self.pin = self.record["dispatch_sha256"] = c.raw_hash(self.raw)
+        self.document = json.loads(self.raw)
+        template = self.document["template"]
+        for field in ("inventory", "dependencies", "selection", "approval"):
+            self.assertEqual(template[field], bundle[field])
+        manifest = template["plan"]["generation_evidence"]["runtime_manifest"]
+        self.assertEqual(len(manifest), 34)
+        self.assertEqual(c.media.digest(manifest), template["custody"]["runtime_manifest_sha256"])
+        self.assertNotEqual(manifest, old_manifest)
+        audit = c.runtime.assembly.generation.audit
+        tree = audit.Tree(self.directory, self.directory)
+        with patch.object(audit, "Tree", return_value=tree):
+            for day in (0, 1):
+                current = self.attempt().derive(self.policy, self.now+timedelta(days=day))
+                installed._validate(current, self.policy, c.source_inputs()[2], "manual")
+                data = current["plan"]["generation_evidence"]["baseline"]["resources"]
+                self.assertEqual([r["expected"] for r in data[:128]], [None]*128)
+                self.assertEqual(sum(r["disposition"]=="required" and bool(r["expected"]) for r in data), 87)
+                self.assertEqual(sum(r["disposition"]=="excluded" for r in data), 12)
+                self.assertNotIn("old", data[128]["expected"])
+            (self.directory/"observed-0").unlink()
+            with self.assertRaisesRegex(ValueError, "baseline-unavailable"):
+                self.attempt().derive(self.policy, self.now)
+        for row in bundle["inventory"]["resources"]:
+            if row["id"] == "lcd-event-history":
+                row["owner"] = "unsupported"
+        self.save("review/dispatch.json", encode(bundle))
+        with self.assertRaisesRegex(ValueError, "group evidence"):
+            migration.migrate(directory, c.digest(bundle), self.modes)
+
+    def test_migration_rejects_unsupported_dependency_and_new_resource(self):
+        import copy
+        for change in ("edge", "member"):
+            bundle = copy.deepcopy(self.bundle)
+            if change == "edge":
+                next(g for g in bundle["dependencies"]["groups"] if g["id"]=="artifact-recovery")["requires"].pop()
+            else:
+                resource = dict(bundle["inventory"]["resources"][0], id="extra")
+                bundle["inventory"]["resources"].append(resource)
+                bundle["inventory"]["groups"][0]["members"].append("extra")
+            self.save("dispatch.json", encode(bundle))
+            with self.assertRaisesRegex(ValueError, "group evidence"):
+                migration.migrate(self.directory, c.digest(bundle), self.modes)
