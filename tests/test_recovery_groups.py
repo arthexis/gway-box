@@ -156,6 +156,15 @@ class GroupTests(unittest.TestCase):
         def admission(pins, deadline):
             class Guard:
                 system_snapshot_v1 = getattr(outer, "system_snapshot", False)
+                kindle_archive_v1 = getattr(outer, "kindle_archive", False)
+
+                def archive_boundary_recheck(self):
+                    return getattr(outer, "archive_boundary", True)
+
+                def verify_archive_installation(self, root, deadline):
+                    return {"original_unit_configuration_preserved": True,
+                            "no_automatic_import_route": getattr(outer, "archive_installation", True)}
+
                 def recheck(self):
                     return dict(**pins, installed_identity_verified=True,
                                 owner_coverage_verified=True, customer_impact_clear=outer.live)
@@ -191,6 +200,24 @@ class GroupTests(unittest.TestCase):
         def capture(pins, directory, held, deadline):
             class Lease:
                 system_snapshot_v1 = getattr(outer, "system_snapshot", False)
+                kindle_archive_v1 = getattr(outer, "kindle_archive", False)
+
+                def archive_boundary_recheck(self):
+                    return getattr(outer, "archive_boundary", True)
+
+                def verify_archive_snapshot(self, binding, captured, restored, deadline, proof):
+                    proof.recheck()
+                    outer.calls.append(binding["id"])
+                    original = Path(binding["selectors"][0]["path"])
+                    for path in (captured/"item", restored/"item"):
+                        outer.assertEqual(path.read_bytes(), original.read_bytes())
+                    checks = dict.fromkeys(("capture_verified", "isolated_restore_verified",
+                                  "archive_stable_verified", "importer_inactive_verified",
+                                  "archive_only_verified"), True)
+                    if outer.capture_fault in checks:
+                        checks[outer.capture_fault] = False
+                    return dict(group=group, resource=binding["id"], attempt_sha256=pins["attempt_sha256"],
+                                binding_sha256=digest(binding), owner_evidence_sha256=B, checks=checks)
 
                 def verify_snapshot(self, binding, captured, restored, deadline, proof):
                     proof.recheck()
@@ -679,6 +706,94 @@ class GroupTests(unittest.TestCase):
                 row = copy.deepcopy(self.source_rows[group])
                 row[key] = invalid
                 adapter.validate(adapter.rules, row, self.source_rows)
+
+
+    def archive_fixture(self):
+        self.kindle_archive = True
+        row = next(b for b in self.bundle["selection"]["bindings"] if b["id"]=="kindle-state")
+        row["kindle_disposition"] = "archive-only-v1"
+        Path(row["selectors"][0]["path"]).write_bytes(b"unfinished upload bytes, not a receipt")
+        self.review["selection_sha256"] = self.bundle["approval"]["selection_sha256"] = digest(self.bundle["selection"])
+        next(r for r in self.bundle["approval"]["resources"] if r["id"]=="kindle-state")["binding_sha256"] = digest(row)
+        self.review["approval_sha256"] = digest(self.bundle["approval"])
+        self.bindings = selected._review(self.bundle["inventory"], self.bundle["dependencies"],
+            self.bundle["selection"], self.bundle["approval"], self.review["approval_sha256"])
+
+    def archive_masks(self, root):
+        units = root/"etc/systemd/system"
+        units.mkdir(parents=True)
+        for unit in ("kindle-postbox.service", "kindle-ftp-import.service",
+                     "kindle-ftp-import.timer", "kindle-ftp-import.path"):
+            (units/unit).symlink_to("/dev/null")
+
+    def test_archive_only_preserves_uncertified_bytes_and_requires_masks(self):
+        self.archive_fixture()
+        self.build()
+        with self.hold():
+            self.stage()
+            adapter = self.guards["kindle-replay"][0].__self__
+            facts = adapter.sealed["kindle-replay"]["facts"]
+            self.assertEqual(facts["mode"], "archive-only-v1")
+            self.assertIs(facts["replay_certified"], False)
+            self.assertIs(facts["producer_completion_attested"], False)
+            src = self.base/"stage/kindle-replay/kindle-state/restored/item"
+            self.assertEqual(src.read_bytes(), b"unfinished upload bytes, not a receipt")
+            self.verify_assembly(self.archive_masks)
+
+    def test_archive_missing_mask_refused(self):
+        self.archive_fixture()
+        self.build()
+        with self.hold():
+            self.stage()
+            with self.assertRaises((OSError, ValueError)):
+                self.verify_assembly()
+
+    def test_archive_masks_cannot_be_overridden_and_site_must_preserve_configuration(self):
+        archive = wiring.load("archive_masks", COMPONENTS/"group-adapters.py").KindleArchiveSnapshot
+        root = self.base/"candidate"
+        root.mkdir()
+        self.archive_masks(root)
+        archive.verify_import_disabled(root)
+        override = root/"run/systemd/generator.early"
+        override.mkdir(parents=True)
+        (override/"kindle-postbox.service").write_text("fixture")
+        with self.assertRaises(ValueError):
+            archive.verify_import_disabled(root)
+        (override/"kindle-postbox.service").unlink()
+        unit = root/"etc/systemd/system/kindle-postbox.service"
+        unit.unlink()
+        unit.symlink_to("/other")
+        with self.assertRaises(ValueError):
+            archive.verify_import_disabled(root)
+
+    def test_archive_site_installation_evidence_required(self):
+        self.archive_fixture()
+        self.archive_installation = False
+        self.build()
+        with self.hold():
+            self.stage()
+            with self.assertRaises(ValueError):
+                self.verify_assembly(self.archive_masks)
+
+    def test_archive_production_boundary_and_evidence_required(self):
+        self.archive_fixture()
+        self.archive_boundary = False
+        self.build()
+        with self.assertRaises(ValueError), self.hold():
+            self.fail("unheld archive boundary accepted")
+        self.archive_boundary = True
+        self.capture_fault = "importer_inactive_verified"
+        self.build()
+        with self.assertRaises(ValueError), self.hold():
+            self.stage()
+        self.assertFalse((self.base/"stage/kindle-replay/receipt.json").exists())
+
+    def test_normal_replay_still_requires_authenticated_producer(self):
+        self.capture_fault = "producer_authenticated"
+        self.build()
+        with self.assertRaises(ValueError), self.hold():
+            self.stage()
+        self.assertFalse((self.base/"stage/kindle-replay/receipt.json").exists())
 
     def test_missing_postgres_role_restore_leaves_charging_unsealed(self):
         self.capture_fault = "roles_restored"

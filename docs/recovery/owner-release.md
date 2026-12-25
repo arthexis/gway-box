@@ -91,3 +91,31 @@ After checking the exact base manifest and every overlay destination, assembly r
 ### Reviewed shared pre-push hook
 
 The direct Git layout may explicitly bind `shared_pre_push` with the exact selected account's `.config/git/arthexis/pre-push` path, SHA-256 of its ordinary executable file, and sorted unique worktree selector IDs. Only those worktrees may contain the exact `.git/hooks/pre-push` symlink with that target; no other Git metadata symlink, nested repository, lock or promisor exception is introduced. No hook is executed. The file must retain reviewed owner, mode 0755, single inode link and exact bytes, with descriptor-relative no-follow validation on source, sealed base, assembled tree and actual candidate root. The portable Git seal retains the link text, not host-resolved target content. Missing member links, changed payloads, cross-root symlinks or an excluded hook fail closed. Ordinary Git exception pins remain independent and must match current source evidence.
+
+### Explicit archival Kindle disposition
+
+The authenticated `kindle-state` selection may opt into
+`"kindle_disposition": "archive-only-v1"` for a particular backup.
+It preserves exact selected files and directory trees including partial or
+conflicting uploads, numeric ownership, permissions and content. It is **not**
+a certification of past producer completion or USB delivery and does not
+authorize replay. Without this field, all normal producer receipt,
+upload-completion and replay checks remain mandatory.
+
+An archive-only selection requires exact owner-source selectors, no Kindle
+system-quiescence plan, a separately pinned site owner that explicitly
+implements `kindle_archive_v1`, and repeated `archive_boundary_recheck`
+checks at admission and capture for the actual stable, inactive importer
+and producer boundary. The owner must independently attest the completed
+capture/isolated restore through `verify_archive_snapshot`. No service is
+started or stopped by this alternate capture.
+
+Before assembly can be admitted, and again on any direct candidate,
+the inactive image must contain persistent masks for all four Kindle import
+units (service, legacy service, timer, path); the pinned site independently
+verifies original unit configuration preservation and absence of automatic
+import routes via `verify_archive_installation`. Apply masks only to the
+staged image, never the live source. Keep the original unit configuration
+and any enabled-state evidence in the archive. Re-enabling the importer
+later requires a separate reviewed action. The archive projection explicitly
+records `replay_certified: false` and `producer_completion_attested: false`.

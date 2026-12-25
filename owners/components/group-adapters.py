@@ -275,6 +275,54 @@ class SystemSnapshot:
         guard()
 
 
+class KindleArchiveSnapshot(SystemSnapshot):
+    """Independent byte/metadata recovery; explicitly not an upload or replay proof."""
+
+    fields = {"kindle-state": "archive"}
+    # The inherited individual file bound is intentionally conservative. Large
+    # media in selected directories is handled by the streaming tree copier.
+    IMPORT_UNITS = ("kindle-postbox.service", "kindle-ftp-import.service",
+                    "kindle-ftp-import.timer", "kindle-ftp-import.path")
+
+    def projection(self, deadline, **kwargs):
+        return {**super().projection(deadline, **kwargs),
+                "mode": "archive-only-v1", "replay_certified": False,
+                "producer_completion_attested": False}
+
+    @staticmethod
+    def validate(rules, row, deps):
+        rules.fields(row, ("archive", "ownership", "mode", "replay_certified",
+                           "producer_completion_attested"))
+        rules.hashes(row["archive"], labels=rules.labels["kindle-state"])
+        rules.sha(row["ownership"])
+        require(row["mode"] == "archive-only-v1" and row["replay_certified"] is False
+                and row["producer_completion_attested"] is False)
+
+    @classmethod
+    def verify_import_disabled(cls, root):
+        # Fail closed on a missing mask, intermediate symlink or redirected
+        # mask. Source unit files must be preserved separately by the site;
+        # these masks belong ONLY to the staged/candidate filesystem.
+        import os
+        import stat
+        root = Path(root)
+        require(root.is_absolute() and root.resolve(strict=True) == root)
+        parent = root / "etc/systemd/system"
+        require(parent.resolve(strict=True) == parent)
+        for unit in cls.IMPORT_UNITS:
+            mask = parent / unit
+            require(stat.S_ISLNK(mask.lstat().st_mode) and os.readlink(mask) == "/dev/null")
+        # Nothing in the verified offline image may override the persistent
+        # masks via an existing runtime unit or generator location.
+        for name in ("run/systemd/system", "run/systemd/system.control",
+                     "run/systemd/generator.early", "run/systemd/transient",
+                     "etc/systemd/system.control"):
+            directory = root / name
+            if os.path.lexists(directory):
+                require(directory.resolve(strict=True) == directory)
+                require(all(not os.path.lexists(directory / u) for u in cls.IMPORT_UNITS))
+
+
 HOOKS = {
     "system-rebuild": (),
     "remote-continuation": ("restart_plan", "verify_roundtrip"),
@@ -302,6 +350,11 @@ class Group:
         self.site = site
         self.snapshot = None
         self.bindings = {r["id"]: r for r in bundle["selection"]["bindings"] if r["id"] in self.members}
+        self.archive = (name == "kindle-replay" and
+                        self.bindings.get("kindle-state", {}).get("kindle_disposition") == "archive-only-v1")
+        if self.archive:
+            require(not self.system and set(self.bindings) == {"kindle-state"})
+            self.validate = KindleArchiveSnapshot.validate
         self.explicit = {key for key, row in self.bindings.items()
                          if row["method"] != "sqlite-discovery" and not runtime.selected._native(row)}
         approvals = {r["id"]: r for r in bundle["approval"]["resources"]}
@@ -323,7 +376,10 @@ class Group:
     def check(self):
         require(self.admission is not None)
         self.runtime.supervisor.remaining(self.deadline)
-        return self.runtime._proof(self.admission, self.pins, ADMISSION)
+        proof = self.runtime._proof(self.admission, self.pins, ADMISSION)
+        if self.archive:
+            require(self.admission.archive_boundary_recheck() is True)
+        return proof
 
     @contextmanager
     def hold(self, pins, deadline):
@@ -336,6 +392,11 @@ class Group:
                 self.snapshot = SystemSnapshot(self.runtime, {
                     key: binding for key, binding in self.bindings.items()
                     if key not in SYSTEM_SQLITE})
+            elif self.archive:
+                require(getattr(owner, "kindle_archive_v1", None) is True and
+                        callable(getattr(owner, "archive_boundary_recheck", None)) and
+                        callable(getattr(owner, "verify_archive_installation", None)))
+                self.snapshot = KindleArchiveSnapshot(self.runtime, self.bindings)
             else:
                 require(callable(getattr(owner, "assembled_measurement", None)))
             self.admission = owner
@@ -382,12 +443,15 @@ class Group:
         with self.site["capture_scope"](pins, directory, held, self.deadline) as owner:
             # Missing callbacks must defer before the dispatcher pauses a unit.
             methods = {"source_measurement", "restore_measurement"}
-            if self.snapshot is not None:
+            if self.archive:
+                require(getattr(owner, "kindle_archive_v1", None) is True)
+                methods = {"verify_archive_snapshot", "archive_boundary_recheck"}
+            elif self.snapshot is not None:
                 require(getattr(owner, "system_snapshot_v1", None) is True)
                 methods = {"verify_snapshot"} if self.explicit else set()
             elif self.explicit:
                 methods.add("capture_restore")
-            if self.name != "system-rebuild":
+            if self.name != "system-rebuild" and not self.archive:
                 methods.add("restore_inputs")
             if self.system:
                 methods.add("restoration_recheck")
@@ -399,7 +463,10 @@ class Group:
                     require(group.active is owner)
                     group.check()
                     group.runtime.supervisor.recheck(held)
-                    return group.runtime._proof(owner, pins, ("capture_scope_held",))
+                    proof = group.runtime._proof(owner, pins, ("capture_scope_held",))
+                    if group.archive:
+                        require(owner.archive_boundary_recheck() is True)
+                    return proof
 
                 def restoration_recheck(self, binding):
                     # Independent compensation. No admission, clock or media
@@ -442,7 +509,8 @@ class Group:
                 # The site independently attests the finished round trip. Never
                 # issue our own owner receipt or repeat the capture.
                 guard()
-                receipt = self.active.verify_snapshot(binding, captured, restored, deadline, proof)
+                verify = self.active.verify_archive_snapshot if self.archive else self.active.verify_snapshot
+                receipt = verify(binding, captured, restored, deadline, proof)
             else:
                 receipt = self.active.capture_restore(binding, captured, restored, deadline, proof)
             expected = {"group": self.name, "resource": key, "attempt_sha256": self.attempt,
@@ -458,7 +526,11 @@ class Group:
                 flags.update(("active_store_verified", "schema_handoff_excluded",
                               "compatible_capture_verified", "charging_available"))
             if key == "kindle-state":
-                flags.update(("producer_authenticated", "upload_complete", "triggers_reviewed"))
+                if self.archive:
+                    flags.update(("archive_stable_verified", "importer_inactive_verified",
+                                  "archive_only_verified"))
+                else:
+                    flags.update(("producer_authenticated", "upload_complete", "triggers_reviewed"))
             require(type(receipt["checks"]) is dict and set(receipt["checks"]) == flags and
                     all(value is True for value in receipt["checks"].values()))
             self.runtime.supervisor.remaining(deadline)
@@ -476,7 +548,9 @@ class Group:
     def verify_owner(self, restored, source, recovered):
         """Consume isolated evidence inside the held site lease. Never enqueue."""
         name, api = self.name, self.owner
-        if name == "system-rebuild":
+        if name == "system-rebuild" or self.archive:
+            # Archive evidence is independently measured above; there is no
+            # producer receipt or replay witness to construct or consume.
             return None
 
         def database(key):
@@ -556,7 +630,7 @@ class Group:
         # Keep strict POSIX evidence for source and isolated restore. Only the
         # separately sealed assembly comparison uses FAT semantics.
         self.firmware = (self.snapshot.firmware_labels(self.bundle["plan"]["mappings"])
-                         if self.snapshot is not None else frozenset())
+                         if self.snapshot is not None and not self.archive else frozenset())
         assembly_facts = recovered
         if self.firmware:
             expected_fat = self.projection(self.snapshot.projection(
@@ -615,6 +689,11 @@ class Group:
                                    if self.snapshot is not None else
                                    self.admission.assembled_measurement(outputs, result, deadline))
         require(self.runtime.digest(observed) == self.sealed[self.name]["assembly_sha256"])
+        if self.archive:
+            self.snapshot.verify_import_disabled(volumes["root"])
+            require(self.admission.verify_archive_installation(volumes["root"], deadline) == {
+                "original_unit_configuration_preserved": True,
+                "no_automatic_import_route": True})
         self.check()
         self.runtime.supervisor.remaining(deadline)
         require(self.sqlite == sqlite_payloads(self.runtime, self.bindings, deadline, outputs=outputs))
