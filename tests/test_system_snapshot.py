@@ -158,7 +158,7 @@ class SystemSnapshotTests(unittest.TestCase):
         owner = Mock()
         group = SimpleNamespace(name="system-rebuild", runtime=runtime, bindings=self.bindings,
                                 attempt="a"*64, rules=SimpleNamespace(evidence={key:"b"*64}),
-                                snapshot=self.snapshot, active=owner, deadline=self.deadline,
+                                snapshot=self.snapshot, archive=False, active=owner, deadline=self.deadline,
                                 witness=guard)
         execute = adapters.Group.capture(group, key)
         def run(receipt, index):
