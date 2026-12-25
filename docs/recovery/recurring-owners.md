@@ -87,12 +87,25 @@ The signed service map, legacy revisions and private content digests are
 history. No deployment receipt or new grant is needed for ordinary content
 changes. For each attempt the authenticated site measures executable files,
 observed service fragments and client configuration at their approved paths.
-Box rechecks regular file identity, permissions, ownership, link count and
-source stability. Subsequent observations reuse the digest only under the
+For backup data, Box observes the regular file's numeric owner, group, mode
+and bytes, including group-writable files and imported modules without
+execute bits. It never executes these resources or adjusts their permissions.
+Device, inode, link count and timestamps guard against changes during reads.
+The copy must reproduce the metadata and contents on its own filesystem. Subsequent observations reuse the digest only under the
 same file stamp within the same attempt. Client evidence uses current bytes.
 The assembled verifier checks those bytes and metadata again under the
 verified root, including the actual direct candidate where applicable.
 The shared Git hook is also sealed for the duration of a transfer.
+
+The descriptor walk starts at the verified root for each measurement.
+Absolute links are interpreted inside that root. Box records the exact link
+text, owner, group, mode and logical destination at each hop. Only standard
+merged-/usr aliases, same-name unit links into explicit selections and
+selected user units in included package releases are supported. A package's
+current link can select a sibling releases directory entry with a 12–40
+digit hexadecimal revision. An approved local-system base covers installed
+user packages outside the selected overlays. Exclusions still apply.
+Parent traversal, repeated links and more than four hops are refused.
 
 Keep exact pins for code Box executes, including the private provider and
 privileged bridges. SystemAdapter reviews authorize privileged stop/start
@@ -129,8 +142,14 @@ restoration binding and obtains independent restoration proofs. It cannot
 resume a backup. Historical files confer no execution authority.
 
 For installed-recovery-owner-contract-changed check the reviewed local
-records. For resource-identity-unsafe or resource-unavailable check the
-approved canonical path, parent permissions, account and regular file.
+records. Resource failures can include a suffix such as
+`source-service-2` or `candidate-configuration-5`. The zero-based index
+counts distinct paths in first-observation order across all resource types.
+Use the private provider locally to locate the entry. For resource-link-scope
+inspect alias text, release layout, selection and exclusions. For
+resource-missing or resource-type check the entry and resolved target.
+For resource-identity-unsafe or resource-unavailable check path syntax and
+read access. Keep original permissions intact.
 For resource-changed check writer exclusion. For resource-candidate-mismatch
 retain the failed candidate evidence and investigate the capture and replay.
 For run-authority-expired review the separate erase grant. For
