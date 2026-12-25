@@ -115,3 +115,29 @@ run-evidence-expired or run-evidence-replayed reconcile the attempt and
 wait for another eligible opportunity. For target-not-authorized or
 wrong-target verify enrollment without modifying media. Keep private
 records, digests, code and diagnostics off public issue threads.
+
+## SQLite observations
+
+For a standalone database Box reads at most 64 MiB through a held source
+descriptor, rejects WAL, SHM and rollback journal sidecars, and checks source
+identity and metadata before and after the copy and after the native check.
+SQLite opens only the exact private copy in read-only immutable mode. Box
+requires writable tmpfs at `/dev/shm`, a private directory and at least
+4 MiB free beyond the database size. A failed check never falls back to
+persistent storage or edits the database header.
+
+An installed refusal ends in `-resource-N`. N is the zero-based position in
+the pinned baseline resources array. Use the position locally to identify
+the selector. Keep its path, SQL and contents private.
+
+| SQLite reason | Operator action |
+| --- | --- |
+| snapshot-required | Use the coordinated native snapshot for a live database. Never delete sidecars. |
+| source-changed or source-unavailable | Check source identity, writer exclusion, size and permissions. |
+| tmpfs-unavailable | Verify the tmpfs mount, private access, free space and inodes. |
+| deadline or check-unavailable | Check the observation budget and native SQLite schema support. |
+| integrity-failed | Preserve the source and investigate the native integrity failure on an isolated copy. |
+
+Operational errors leave integrity unknown. A successful standalone check
+provides a content digest and integrity observation only. The owner capture,
+isolated restore, snapshot proof and final candidate checks still apply.
