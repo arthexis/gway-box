@@ -157,6 +157,9 @@ def git_owner(bindings, selected_user):
     if pair is None:
         return None
     account = pwd.getpwnam(selected_user)
+    hook = bindings["worktrees"]["git_layout"].get("shared_pre_push")
+    if hook is not None and hook["path"] != str(Path(account.pw_dir)/".config/git/arthexis/pre-push"):
+        raise Deferred("reviewed shared hook is outside the selected account")
     if pair != [account.pw_uid, account.pw_gid] or os.geteuid() not in (0, account.pw_uid):
         raise Deferred("selected Git account differs")
     return tuple(pair)
@@ -291,11 +294,13 @@ def _git_closure(nodes, inactive, deadline, exclusions=()):
             del stores[path]
 
 
-def git_member(item, path, deadline, owner, *, target=None, delegated=(), review=None, exclusions=()):
+def git_member(item, path, deadline, owner, *, target=None, delegated=(), review=None,
+               exclusions=(), shared_hook_target=None):
     kind = item["kind"]
     if kind != "git-note":
         return supervisor.git_stream(path, deadline, target=target, delegated=delegated,
-            inspect_git=True, owner=owner, review=review, exclusions=exclusions, companion=None if kind == "git-worktree" else kind)
+            inspect_git=True, owner=owner, review=review, exclusions=exclusions,
+            companion=None if kind == "git-worktree" else kind, shared_hook_target=shared_hook_target)
     supervisor.remaining(deadline)
     if path.resolve(strict=True) != path:
         raise Deferred("noncanonical companion file")
@@ -364,6 +369,59 @@ def is_direct(bindings):
     return bindings.get("worktrees", {}).get("git_layout", {}).get("transfer") == "direct-v1"
 
 
+def shared_hook_payload(root, hook, owner, deadline):
+    """Read and verify only the reviewed ordinary file *inside* a given tree."""
+    root = Path(root)
+    logical = Path(hook["path"])
+    if (not root.is_absolute() or root.resolve(strict=True) != root or not logical.is_absolute()
+            or str(logical) != hook["path"] or ".." in logical.parts
+            or logical.parts[-4:] != (".config", "git", "arthexis", "pre-push")
+            or owner is None):
+        raise Deferred("invalid shared hook payload binding")
+    tree = supervisor.tree
+    fds=[]
+    try:
+        fds.append(os.open(root,tree.DIR))
+        device=os.fstat(fds[0]).st_dev
+        parts=logical.relative_to("/").parts
+        for part in parts[:-1]:
+            child=os.open(part,tree.DIR,dir_fd=fds[-1])
+            fds.append(child)
+            info=os.fstat(child)
+            if (root!=Path("/") and info.st_dev!=device) or not stat.S_ISDIR(info.st_mode):
+                raise Deferred("shared hook payload crosses a filesystem")
+        name=parts[-1]
+        before=os.stat(name,dir_fd=fds[-1],follow_symlinks=False)
+        if (not stat.S_ISREG(before.st_mode) or (before.st_uid,before.st_gid)!=owner
+                or stat.S_IMODE(before.st_mode)!=0o755 or before.st_nlink!=1
+                or (root!=Path("/") and before.st_dev!=device) or not 0<before.st_size<=1048576):
+            raise Deferred("shared hook payload metadata differs")
+        h=hashlib.sha256()
+        with os.fdopen(os.open(name,tree.FILE,dir_fd=fds[-1]),"rb") as stream:
+            tree.unchanged(before,os.fstat(stream.fileno()))
+            count=0
+            while True:
+                supervisor.remaining(deadline)
+                chunk=stream.read(65536)
+                if not chunk:
+                    break
+                count+=len(chunk)
+                if count>before.st_size:
+                    raise Deferred("shared hook payload changed")
+                h.update(chunk)
+            tree.unchanged(before,os.fstat(stream.fileno()))
+        tree.unchanged(before,os.stat(name,dir_fd=fds[-1],follow_symlinks=False))
+        if not os.path.samestat(os.fstat(fds[0]),root.lstat()) or any(
+                not os.path.samestat(os.fstat(fds[index+1]),os.stat(part,dir_fd=fds[index],follow_symlinks=False))
+                for index,part in enumerate(parts[:-1])):
+            raise Deferred("shared hook payload path changed")
+        if count!=before.st_size or h.hexdigest()!=hook["sha256"]:
+            raise Deferred("shared hook payload digest differs")
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
 class DirectGit:
     """Stage only seals. Materialize once inside the writer's isolated target."""
     marker = ".gway-direct-v1"
@@ -374,6 +432,10 @@ class DirectGit:
         self.work = bindings["worktrees"]
         self.items = self.work["selectors"]
         self.owner = owner
+        self.hook = self.work["git_layout"].get("shared_pre_push")
+        if self.hook is not None and (owner is None or any(
+                supervisor.overlaps(Path(self.hook["path"]), Path(p)) for p in exclusions)):
+            raise Deferred("shared hook lacks selected owner or is excluded")
         self.exclusions = exclusions
         self.seals = {}
         self.paths = {str(Path(i["path"]).relative_to("/")) for i in self.items}
@@ -382,11 +444,18 @@ class DirectGit:
     def delegated(self, item):
         return selection_module.kindle_delegation(self.bindings, item["path"])
 
+    def hook_target(self, item):
+        return self.hook["path"] if self.hook is not None and item["id"] in self.hook["members"] else None
+
+    def verify_hooks(self, root, deadline):
+        if self.hook is not None:
+            shared_hook_payload(root,self.hook,self.owner,deadline)
+
     def source(self, item, deadline, target=None):
         review = self.work["git_layout"].get("exceptions", {}).get(item["id"], {})
         return git_member(item, Path(item["path"]), deadline, self.owner, target=target,
                           delegated=self.delegated(item), review=review.get("source"),
-                          exclusions=self.exclusions)
+                          exclusions=self.exclusions,shared_hook_target=self.hook_target(item))
 
     @staticmethod
     def seal(stream):
@@ -394,6 +463,8 @@ class DirectGit:
                     bytes=stream.bytes, entries=stream.count)
 
     def stage(self, captured, restored, deadline, check):
+        check()
+        self.verify_hooks(Path("/"),deadline)
         nodes = {}
         for item in self.items:
             check()
@@ -407,6 +478,7 @@ class DirectGit:
                 directory.mkdir(mode=0o700)
                 supervisor.write_receipt(directory, self.marker, seal)
         _git_closure(nodes, self.work["git_layout"]["inactive"], deadline, self.exclusions)
+        self.verify_hooks(Path("/"),deadline)
         check()
 
     def capacity(self):
@@ -415,10 +487,13 @@ class DirectGit:
         return {k: sum(row[k] for row in self.seals.values()) for k in ("bytes", "entries")}
 
     def recheck_sources(self, deadline, check):
+        check()
+        self.verify_hooks(Path("/"),deadline)
         for item in self.items:
             check()
             if self.seal(self.source(item, deadline)) != self.seals[item["id"]]:
                 raise Deferred("Git set changed during direct transfer")
+        self.verify_hooks(Path("/"),deadline)
         check()
 
     def transfer(self, root, binding, deadline, check, manifest):
@@ -470,6 +545,8 @@ class DirectGit:
             os.close(fd)
 
     def verify(self, root, overlays, deadline, check, manifest):
+        check()
+        self.verify_hooks(root,deadline)
         nodes = {}
         tree = self.audit.Tree(root, root)
         for item in self.items:
@@ -478,7 +555,8 @@ class DirectGit:
             target = root / path.relative_to("/")
             review = self.work["git_layout"].get("exceptions", {}).get(label, {})
             actual = git_member(item, target, deadline, self.owner,
-                                delegated=self.delegated(item), review=review.get("restored"))
+                                delegated=self.delegated(item), review=review.get("restored"),
+                                shared_hook_target=self.hook_target(item))
             if actual.portable.hexdigest() != self.seals[label]["portable"]:
                 raise Deferred("direct Git destination mismatch")
             if item["kind"] == "git-worktree":
@@ -493,6 +571,7 @@ class DirectGit:
         for relative, expected in overlays.items():
             if manifest(root / relative) != expected:
                 raise Deferred("delegated restore mismatch")
+        self.verify_hooks(root,deadline)
         self.recheck_sources(deadline, check)
         return {"git_seals_sha256": _digest(self.seals), "git_heads_verified": len(nodes),
                 "direct_git": self.capacity()}

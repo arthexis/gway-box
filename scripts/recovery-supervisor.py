@@ -112,10 +112,18 @@ def recheck(proof):
 
 class GitStream:
     """Stream a reserved tree into a fresh private destination or measure only."""
-    def __init__(self, target=None, *, inspect_git=False, owner=None, companion=None, review=None):
+    def __init__(self, target=None, *, inspect_git=False, owner=None, companion=None, review=None,
+                 shared_hook_target=None):
         self.owner = owner or (os.geteuid(), os.getegid())
         self.companion = companion
         self.review = review
+        if shared_hook_target is not None:
+            hook = Path(shared_hook_target)
+            if (not inspect_git or companion or not hook.is_absolute() or str(hook) != shared_hook_target
+                    or ".." in hook.parts or hook.parts[-4:] != (".config", "git", "arthexis", "pre-push")):
+                raise Deferred("invalid reviewed shared hook")
+        self.shared_hook_target = shared_hook_target
+        self.shared_hook_seen = False
         self.exceptions = []
         self.markers = set()
         self.target = target
@@ -133,6 +141,8 @@ class GitStream:
                 and name.startswith((".git/objects/", ".venv/")))
 
     def verify_review(self):
+        if self.shared_hook_target is not None and not self.shared_hook_seen:
+            raise Deferred("reviewed shared pre-push hook is missing")
         if self.review is not None and digest(canonical_json(sorted(self.exceptions))) != self.review:
             raise Deferred("Git exception evidence changed")
 
@@ -186,7 +196,12 @@ class GitStream:
         if self.companion:
             self.inspect_companion(name, kind)
         elif self.inspect_git:
-            if name.endswith("/.git") or (name.startswith(".git/") and
+            if name == ".git/hooks/pre-push" and self.shared_hook_target is not None:
+                if (kind != "symlink" or row.get("target") != self.shared_hook_target
+                        or (row["uid"], row["gid"]) != self.owner or self.shared_hook_seen):
+                    raise Deferred("reviewed shared pre-push hook differs")
+                self.shared_hook_seen = True
+            elif name.endswith("/.git") or (name.startswith(".git/") and
                     (kind == "symlink" or name.endswith((".promisor", ".lock")))):
                 raise Deferred("unsupported Git metadata")
             if (name in {".git", ".git/HEAD", ".git/commondir", ".git/modules",
@@ -264,7 +279,8 @@ def git_parent(parent):
     return private_directory(parent)
 
 
-def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None, review=None, exclusions=()):
+def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False, owner=None, companion=None,
+               review=None, exclusions=(), shared_hook_target=None):
     remaining(deadline)
     if source.resolve(strict=True) != source:
         raise Deferred("noncanonical Git source")
@@ -273,7 +289,8 @@ def git_stream(source, deadline, *, target=None, delegated=(), inspect_git=False
         if overlaps(source, target):
             raise Deferred("Git staging overlaps source")
         target.mkdir(mode=0o700)
-    stream = GitStream(target, inspect_git=inspect_git, owner=owner, companion=companion, review=review)
+    stream = GitStream(target, inspect_git=inspect_git, owner=owner, companion=companion, review=review,
+                       shared_hook_target=shared_hook_target)
     tree.scan(source, payloads=None, deadline=deadline, max_entries=1_000_000,
               max_bytes=tree.MAX_BYTES, delegated=delegated, sink=stream, exclusions=exclusions)
     stream.verify_review()
