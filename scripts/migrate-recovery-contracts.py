@@ -187,6 +187,32 @@ def migrate_site(raw, recurring=False):
     return raw
 
 
+def review_gates(site):
+    """Private review aid: report positions, never source, literals or paths."""
+    tree = ast.parse(site)
+    result = {k: [] for k in ("disposition", "client", "interpreter", "remaining_clock",
+                              "remaining_literal", "export_comparison")}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            if n.func.attr == "review_scope" and n.args and isinstance(n.args[0], ast.Constant):
+                result[n.args[0].value].append(n.lineno)
+            if n.func.attr == "interpreter_digest":
+                result["interpreter"].append(n.lineno)
+        if isinstance(n, ast.Compare):
+            constants = [x.value for x in ast.walk(n) if isinstance(x, ast.Constant)
+                         and type(x.value) is str]
+            if "valid_until" in constants:
+                result["remaining_clock"].append(n.lineno)
+            if any(re.fullmatch("[0-9a-f]{64}", v) for v in constants):
+                result["remaining_literal"].append(n.lineno)
+        if isinstance(n, ast.FunctionDef) and n.name == "exports":
+            for comparison in ast.walk(n):
+                if isinstance(comparison, ast.Compare) and any(
+                        isinstance(x, ast.Name) and x.id == "sha" for x in ast.walk(comparison)):
+                    result["export_comparison"].append(comparison.lineno)
+    return {k: sorted(set(v)) for k, v in result.items()}
+
+
 def migrate(directory, pin, modes, write=False):
     # The reviewed checkout fixes the component names. Only public checkout
     # modules are compiled. No site or selector can choose a file to execute.
@@ -274,7 +300,7 @@ def migrate(directory, pin, modes, write=False):
     require(len(raw) <= c.installed.LIMIT)
     result = dict(status="draft" if write else "checked", groups=len(groups), resources=len(bindings),
                   dispatch_sha256=c.raw_hash(raw), site_sha256=c.raw_hash(site),
-                  activation_authorized=False, admitted=False)
+                  review_lines=review_gates(site), activation_authorized=False, admitted=False)
     if write:
         # One exclusive publication. The two strings retain exact bytes.
         c.private.write_private(directory/"recurring.draft.json",

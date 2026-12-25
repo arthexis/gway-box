@@ -210,7 +210,15 @@ class RecurringTests(unittest.TestCase):
         need(sha(bridge, guard) == '{B}')
         need(receipt['valid_until'] > time.time())
 """
+        check += """
+    def exports():
+        need(sha(module, guard) == expected)
+"""
         result = migration.migrate_site(prior+check.encode(), recurring=True)
+        lines = migration.review_gates(result)
+        for key in ("interpreter", "remaining_literal", "export_comparison"):
+            self.assertEqual(len(lines[key]), 1)
+        self.assertNotIn(B, str(lines))
         self.assertIn(b"sha(python, guard) == _box_attempt.interpreter_digest(python)", result)
         self.assertIn(f"sha(bridge, guard) == '{B}'".encode(), result)
         self.assertIn(b"receipt['valid_until'] > time.time()", result)

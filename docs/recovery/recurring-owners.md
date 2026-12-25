@@ -218,3 +218,9 @@ For interpreter-unverified check the isolated system interpreter and installed
 package identity. Where the adapter compares a candidate Python image to a
 literal, the reference must instead match the actual running protected
 interpreter. Keep privileged bridges authenticated independently.
+
+The private migration response includes review_lines with one-based positions
+in the draft. Inspect remaining_clock, remaining_literal and export_comparison
+in context before approval. A module selected for privileged execution
+cannot authorize itself by supplying its current bytes. Unknown execution
+guards are retained. The report contains no code, filenames or hash values.

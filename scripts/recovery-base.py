@@ -232,7 +232,7 @@ def _package_closure(source_root, candidate_root, exclusions, guard, deadline):
     package-owned data. The caller also verifies complete boot closure and
     the full candidate's actual payload before writing media.
     """
-    roots=[path(str(p)) for p in exclusions]
+    roots={path(str(p)) for p in exclusions}
     if not roots:
         return True
     info=Path("var/lib/dpkg/info")
@@ -265,7 +265,7 @@ def _package_closure(source_root, candidate_root, exclusions, guard, deadline):
             require(line.startswith(b"/"),"invalid package ownership record")
             value=Path(os.fsdecode(line))
             require(".." not in value.parts and
-                    not any(value==excluded or excluded in value.parents for excluded in roots),
+                    value not in roots and roots.isdisjoint(value.parents),
                     "reviewed disposition intersects package ownership")
     _check(guard,deadline)
     return True

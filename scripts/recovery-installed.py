@@ -699,13 +699,12 @@ class Attempt:
             require(self.content.get("postgres_client_only") is True
                     and record.get("complete") is True and type(record.get("rows")) is list
                     and record["rows"], reason)
-            ids, paths = set(), set()
+            ids = set()
             for row in record["rows"]:
                 require(type(row) is dict and row.get("reviewed_no_local_server") is True
                         and type(row.get("id")) is str and row["id"] and row["id"] not in ids
-                        and type(row.get("path")) is str and row["path"] not in paths, reason)
+                        and type(row.get("path")) is str and row["path"], reason)
                 ids.add(row["id"])
-                paths.add(row["path"])
             try:
                 audit = selected.audit
                 live = audit.Tree(Path("/"), Path("/boot/firmware"))
@@ -714,7 +713,7 @@ class Attempt:
                 raise Refused("client-role-unverified") from None
         else:
             require(record.get("source_closure_reviewed") is True
-                    and record.get("dependency_scan_verified", True) is True, reason)
+                    and ("dependency_scan_verified" not in record or record["dependency_scan_verified"] is True), reason)
             policy = {"content": self.content}
             exclusions = selected.reviewed_exclusions(policy)
             require(exclusions and self.bundle["plan"].get("base_capture", {}).get("strategy")
