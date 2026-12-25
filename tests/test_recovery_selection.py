@@ -43,6 +43,24 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
+    def test_shared_pre_push_is_explicit_direct_and_exact(self):
+        row=self.row("worktrees")
+        row.update(basis={"kind":"owner-source","repository":"fixture/repo","revision":"a"*40},
+                   selectors=[{"path":"/home/fixture/Repos/example","id":"example","kind":"git-worktree"}])
+        layout={"inactive":[],"owner":[1000,1000],"transfer":"direct-v1",
+                "shared_pre_push":{"path":"/home/fixture/.config/git/arthexis/pre-push",
+                                   "sha256":"b"*64,"members":["example"]}}
+        row["git_layout"]=layout
+        self.verify()
+        for change in ({"path":"/home/fixture/.config/git/arthexis/post-commit"},
+                       {"members":["missing"]},{"members":["example","example"]},{"sha256":"invalid"}):
+            old=copy.deepcopy(layout["shared_pre_push"])
+            layout["shared_pre_push"].update(change)
+            with self.assertRaises(ValueError):self.verify()
+            layout["shared_pre_push"]=old
+        del layout["transfer"]
+        with self.assertRaises(ValueError):self.verify()
+
     def test_inventory_graph_drift(self):
         self.inventory["unresolved"].append("additional required review")
         with self.assertRaises(ValueError):

@@ -1,5 +1,6 @@
 """Real Git, disposable directories on separate filesystems, synthetic media custody."""
 import errno
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -93,6 +94,56 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(os.readlink(self.link/"sym"),"extra")
         self.assertEqual(os.getxattr(self.link/"extra","user.test"),b"metadata")
         self.assertEqual((self.link/"extra").stat().st_mode & 0o777,0o751)
+
+    def shared_hook(self):
+        hook=self.base/".config/git/arthexis/pre-push"
+        hook.parent.mkdir(parents=True)
+        hook.write_bytes(b"#!/bin/sh\nexit 99\n")
+        hook.chmod(0o755)
+        link=self.main/".git/hooks/pre-push"
+        link.symlink_to(hook)
+        rule={"path":str(hook),"sha256":hashlib.sha256(hook.read_bytes()).hexdigest(),"members":["main"]}
+        self.work["git_layout"]["shared_pre_push"]=rule
+        self.direct=stage["DirectGit"](self.bindings,self.rows,(os.geteuid(),os.getegid()),())
+        restored_hook=self.root/hook.relative_to("/")
+        restored_hook.parent.mkdir(parents=True)
+        shutil.copy2(hook,restored_hook)
+        return hook,link,restored_hook
+
+    def test_shared_pre_push_link_and_payload_are_preserved_not_executed(self):
+        hook,link,_=self.shared_hook()
+        self.prepare()
+        result=self.write()
+        self.assertEqual(result["git_heads_verified"],2)
+        self.assertEqual(os.readlink(self.dst_root/link.relative_to("/")),str(hook))
+        self.assertEqual((self.dst_root/hook.relative_to("/")).read_bytes(),hook.read_bytes())
+
+    def test_shared_hook_wrong_link_or_unreviewed_metadata_is_rejected(self):
+        hook,link,_=self.shared_hook()
+        link.unlink()
+        link.symlink_to(str(hook)+".elsewhere")
+        with self.assertRaises(ValueError):self.prepare()
+        link.unlink()
+        link.symlink_to(hook)
+        (self.main/".git/hooks/post-commit").symlink_to(hook)
+        with self.assertRaises(ValueError):self.prepare()
+
+    def test_shared_hook_missing_or_changed_is_rejected_in_candidate_root(self):
+        hook,link,restored=self.shared_hook()
+        self.prepare()
+        def damage(root,fw):
+            (root/hook.relative_to("/")).write_bytes(b"changed")
+            return True
+        with self.assertRaises(ValueError):self.write(damage)
+        self.assertRejected()
+
+    def test_shared_hook_payload_cannot_resolve_to_live_host(self):
+        hook,link,restored=self.shared_hook()
+        self.direct.verify_hooks(self.root,self.deadline)
+        restored.unlink()
+        restored.symlink_to(hook)
+        with self.assertRaises((OSError,ValueError)):
+            self.direct.verify_hooks(self.root,self.deadline)
 
     def test_changed_earlier_source(self):
         self.prepare()

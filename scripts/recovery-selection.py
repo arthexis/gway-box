@@ -89,7 +89,8 @@ def validate(data, graph, selection):
                 if layout["transfer"] != "direct-v1":
                     raise ValueError("unknown Git transfer")
                 fields += ("transfer",)
-            inventory.fields(layout, fields + (("exceptions",) if "exceptions" in layout else ()))
+            inventory.fields(layout, fields + (("exceptions",) if "exceptions" in layout else ())
+                             + (("shared_pre_push",) if "shared_pre_push" in layout else ()))
             if "owner" in layout:
                 owner = layout["owner"]
                 if (type(owner) is not list or len(owner) != 2 or
@@ -153,6 +154,21 @@ def validate(data, graph, selection):
                 inventory.fields(review, ("source", "restored"))
                 if any(type(v) is not str or not SHA.fullmatch(v) for v in review.values()):
                     raise ValueError("invalid Git exception evidence")
+        if grouped and "shared_pre_push" in layout:
+            hook = layout["shared_pre_push"]
+            inventory.fields(hook, ("path", "sha256", "members"))
+            trees = {x["id"] for x in selectors if x["kind"] == "git-worktree"}
+            target = absolute_selector(hook["path"])
+            members = hook["members"]
+            if (layout.get("transfer") != "direct-v1" or "owner" not in layout
+                    or target.parts[-4:] != (".config", "git", "arthexis", "pre-push")
+                    or type(hook["sha256"]) is not str or not SHA.fullmatch(hook["sha256"])
+                    or type(members) is not list or not members
+                    or any(type(x) is not str for x in members)
+                    or members != sorted(set(members)) or not set(members) <= trees
+                    or any(target == absolute_selector(x["path"]) or absolute_selector(x["path"]) in target.parents
+                           for x in selectors)):
+                raise ValueError("invalid reviewed shared pre-push hook")
         if set(kinds) & COMPANIONS and not grouped:
             raise ValueError("companions require an explicit Git set")
         if grouped and (basis["kind"] != "owner-source" or "git-worktree" not in kinds

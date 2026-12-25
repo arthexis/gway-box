@@ -286,6 +286,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             raise Deferred("reviewed base content differs")
         card.boot_references(base_root,base_firmware,enrollment)
         selected.verify_boot_closure(base_root, base_firmware, policy)
+        if direct:
+            direct.verify_hooks(base_root,deadline)
         # The authenticated budget must cover simultaneous capture, restored
         # staging, assembled base/overlays and owner temporary peak. Recheck
         # measured capacity after hashing the actual base and before the first
@@ -392,6 +394,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
             raise Deferred("sealed generation evidence unavailable")
         selected.verify_boot_closure(attempt/"assembly/root", attempt/"assembly/firmware", policy)
+        if direct:
+            direct.verify_hooks(attempt/"assembly/root",deadline)
         if exclusions or client:
             tree = selected.audit.Tree(attempt/"assembly/root", attempt/"assembly/firmware")
             if client and not selected.audit.postgres_client(tree)["client_only"]:
