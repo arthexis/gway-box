@@ -453,6 +453,15 @@ def _authorities(bundle,bindings,builder,legacy_check,dispatch_sha256):
     def rootscope(pins):
         with authority["root_scope"](pins) as root:
             class Held:
+                def prepare_archive_base(self, path, deadline, guard):
+                    if legacy_check() is not True:
+                        raise Deferred("legacy backup exclusion unavailable")
+                    prepare = getattr(root, "prepare_archive_base", None)
+                    if not callable(prepare) or prepare(path, deadline, guard) is not True:
+                        raise Deferred("installed archive base preparation unavailable")
+                    self.recheck()
+                    return True
+
                 def recheck(self):
                     if legacy_check() is not True:
                         raise Deferred("legacy backup exclusion unavailable")

@@ -56,13 +56,20 @@ def _trusted_bytes(path, card):
     return data
 
 
+def _machine_digest(machine, generation):
+    require(re.fullmatch(rb"[0-9a-f]{32}\n?", machine) and int(machine, 16) > 0)
+    return hashlib.sha256(machine.strip() if generation else machine).hexdigest()
+
+
 def _identity(bundle, runtime):
     require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and sys.dont_write_bytecode)
     require(socket.gethostname().split(".", 1)[0] == bundle["review"]["box_id"] == "gway-001")
     spec = bundle["custody"]
     machine = _trusted_bytes(Path("/etc/machine-id"), runtime.card)
-    require(re.fullmatch(rb"[0-9a-f]{32}\n?", machine) and int(machine, 16) > 0)
-    require(hashlib.sha256(machine).hexdigest() == spec["machine_id_sha256"])
+    # Generation evidence identifies the logical machine independent of the
+    # conventional trailing newline. Legacy pre-generation reviews retain
+    # their original raw-file pin.
+    require(_machine_digest(machine, "generation_evidence" in bundle["plan"]) == spec["machine_id_sha256"])
     directory = Path("/opt/gway-box")
     manifest = {}
     for name in RECOVERY_RUNTIME_FILES:
@@ -176,6 +183,19 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             media = stack.enter_context(hold_custody(deadline, check))
 
             class Held:
+                def prepare_archive_base(self, path, limit, guard):
+                    require(active and active[0][0] is self and "base_capture" in bundle["plan"]
+                            and Path(path) == Path(bundle["base_root"]) and limit <= deadline)
+                    self.recheck()
+                    require(guard() is True)
+                    group = next((proof for proof, binding in owners
+                                  if binding["group"] == "kindle-replay"), None)
+                    prepare = getattr(group, "prepare_archive_base", None)
+                    require(callable(prepare) and prepare(path, limit, guard) is True)
+                    require(guard() is True)
+                    self.recheck()
+                    return True
+
                 def recheck(self):
                     require(active and active[0][0] is self)
                     check()

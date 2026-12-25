@@ -66,3 +66,13 @@ per-opportunity dispatch/baseline generation and scheduled crash recovery
 require further acceptance before this is considered a fully autonomous
 repeating schedule. No
 physical boot is claimed by offline tests.
+
+A selected Kindle archive-only binding requires the admitted owner to preserve
+the original importer unit/configuration bytes and mask its four importer
+units in the private generated base before the manifest is sealed. This is a
+fixed, pinned owner hook; missing evidence, wrong base path, or lost custody
+defer the transaction. The hook never runs on a normal replay binding or on
+the live system. Existing candidate verification still independently checks
+the saved bytes and disabled import routes. Generation custody uses the same
+normalized machine identifier as generation evidence, including systems
+whose machine-id file ends in a newline; pre-generation raw pins are unchanged.

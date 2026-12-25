@@ -161,6 +161,12 @@ class GroupTests(unittest.TestCase):
                 def archive_boundary_recheck(self):
                     return getattr(outer, "archive_boundary", True)
 
+                def prepare_archive_installation(self, root, deadline, guard):
+                    if getattr(outer, "archive_prepare", False) and guard() is True:
+                        outer.archive_masks(root)
+                        return True
+                    return False
+
                 def verify_archive_installation(self, root, deadline):
                     return {"original_unit_configuration_preserved": True,
                             "no_automatic_import_route": getattr(outer, "archive_installation", True)}
@@ -739,6 +745,24 @@ class GroupTests(unittest.TestCase):
             src = self.base/"stage/kindle-replay/kindle-state/restored/item"
             self.assertEqual(src.read_bytes(), b"unfinished upload bytes, not a receipt")
             self.verify_assembly(self.archive_masks)
+
+    def test_autonomous_archive_preparation_uses_held_owner_and_exact_path(self):
+        self.archive_fixture()
+        target=self.workspace/"private-root"
+        target.mkdir()
+        self.bundle["base_root"]=str(target)
+        self.bundle["plan"]={"base_capture":{}}
+        self.build()
+        name="kindle-replay"
+        pins=principal._owner_pins(self.bundle,name,runtime)
+        with self.guards[name][0](pins,self.deadline) as owner:
+            with self.assertRaises(ValueError):
+                owner.prepare_archive_base(target,self.deadline,lambda:True)
+            self.archive_prepare=True
+            with self.assertRaises(ValueError):
+                owner.prepare_archive_base(self.source,self.deadline,lambda:True)
+            self.assertTrue(owner.prepare_archive_base(target,self.deadline,lambda:True))
+        self.assertTrue((target/"etc/systemd/system/kindle-postbox.service").is_symlink())
 
     def test_archive_missing_mask_refused(self):
         self.archive_fixture()
