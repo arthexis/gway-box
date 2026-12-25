@@ -527,7 +527,11 @@ runnable_per_cpu, blocked_tasks, major_faults_per_second,
 swap_pages_per_second, direct_reclaim_pages_per_second. This is not PSI
 stall time or an equivalent conversion. The admission checks actual
 per-CPU, task, memory paging/reclaim and all visible block counters in
-short monotonic windows, root/staging block identity, available memory,
+short monotonic windows. CPU busy is the tick-weighted aggregate across
+all observed cores; a single busy core does not defer when the aggregate
+remains below the reviewed limit. Per-core I/O wait, runnable/blocked
+tasks, memory and disk limits remain independent. Root/staging block
+identity, available memory,
 topology and resets; unavailable or excessive activity defers. It never
 automatically falls back or mixes PSI thresholds. This does not replace
 owner power, customer-impact, or media evidence.

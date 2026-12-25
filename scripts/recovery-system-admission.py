@@ -256,6 +256,7 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
         raise Deferred("kernel activity topology changed")
     if not 0<elapsed or (elapsed>3 and not continuity_only):
         raise Deferred("kernel activity sample interval unavailable")
+    busy_ticks=total_ticks=0
     for key,old in cpus.items():
         change=[b-a for a,b in zip(old,next_cpus[key])]
         total=sum(change)
@@ -264,10 +265,16 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
         if elapsed>=1 and not continuity_only:
             if not total:
                 raise Deferred("CPU activity sample did not advance")
-            busy=100*(total-change[3]-change[4])/total
+            busy_ticks+=total-change[3]-change[4]
+            total_ticks+=total
             wait=100*change[4]/total
-            if busy>limits["cpu_busy_pct"] or wait>limits["cpu_iowait_pct"]:
-                raise Deferred("CPU activity exceeds reviewed bound")
+            # A core blocked on I/O is still independent pressure.
+            if wait>limits["cpu_iowait_pct"]:
+                raise Deferred("CPU I/O wait exceeds reviewed bound")
+    # Busy time is a whole-node capacity observation, not an individual
+    # core veto. Weight by real counter advancement, not the mean of ratios.
+    if elapsed>=1 and not continuity_only and 100*busy_ticks>limits["cpu_busy_pct"]*total_ticks:
+        raise Deferred("aggregate CPU activity exceeds reviewed bound")
     delta={k:next_vm[k]-v for k,v in vm.items()}
     if any(v<0 for v in delta.values()):
         raise Deferred("memory activity counter reset")
