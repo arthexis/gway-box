@@ -1,7 +1,7 @@
 # Local backup progress and lifecycle cues
 
 Implementation for [Box #95](https://github.com/arthexis/gway-box/issues/95).
-Enabled by default for admitted backup episodes. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
+Enabled by default for authenticated backup attempts. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
 requires [LCD/Sound #138](https://github.com/arthexis/gway-lcd-sound/pull/138).
 Publication is best effort; receiver, mappings, user identity and volatile
 storage are still verified separately before physical acceptance.
@@ -30,8 +30,9 @@ first 32 hex characters). Use the reviewed box ID for both nodes.
 
 | Existing boundary | Action |
 | --- | --- |
-| Preview, claim, preflight, failed reservation, replay, reconciliation | No episode or cue |
-| recovery-coordinator.py, first successful held.recheck() in admit before yielding to staging | Start prepare once, after the durable maintenance reservation and live owner admission |
+| Preview, claim, invalid review, replay, reconciliation | No episode or cue |
+| Authenticated fresh execution before budget and owner checks | Admission screen, no start sound; renew while checking |
+| First successful owner admission | base for autonomous generation, prepare for selected staging; one start sound |
 | recovery-selected-stage.py, staging members | capture, temporarily database around actual database adapters, then restore capture even on exception |
 | Coordinator invokes assemble | assemble |
 | recovery-card-writer.py, actual root and firmware copy loop | copy, including sync |
@@ -98,7 +99,8 @@ Never pass resource names, paths, logs, exception messages or credentials.
 
 | Transition | Severity | sound --source gway-box --event | Default |
 | --- | --- | --- | --- |
-| First active | important | backup-started | busy |
+| Admission | important | none | silent |
+| First admitted active phase | important | backup-started | busy |
 | Phase or periodic refresh | important | none | silent |
 | completed | important | backup-completed | ok |
 | failed or interrupted | error | backup-failed | warning |
@@ -108,8 +110,8 @@ nonblocking pipe. It coalesces samples before publication. The first terminal
 transition discards pending updates and exits. Pipe saturation can drop
 telemetry. The supervisor allows up to 10 seconds after all recovery scopes
 exit for final delivery before returning the unchanged result. Do not
-retry uncertain cues or reconstruct them from receipts. The reservation
-prevents replay across dispatches. A hard kill may lose a cue.
+retry uncertain cues or reconstruct them from receipts. The read-only journal precheck and held reservation
+prevent replay across dispatches. A hard kill may lose a cue.
 
 Use monotonic time, a configurable 10–90 second refresh interval (default
 30), active TTL three intervals and terminal TTL 30 seconds. Coalesce phase
@@ -127,7 +129,7 @@ new persistent diagnostics, journal samples or changes to backup receipts.
 ## Acceptance
 
 Run the coordinator and notices tests with disposable fixtures. Verify the
-companion renderer, TTL, priority and event mappings before physical acceptance.
+companion renderer (LCD Sound #147; deploy receiver first), TTL, priority and event mappings before physical acceptance.
 In a separately authorized maintenance window with no active recovery,
 observe one real backup, compare phases to receipts and confirm rotation
 returns. Do not interrupt a backup to test failure. Set `GWAY_BOX_LCD=0` before the next episode for rollback and let its lease expire.

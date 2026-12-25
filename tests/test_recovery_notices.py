@@ -33,6 +33,33 @@ class NoticeTests(unittest.TestCase):
                 self.assertEqual(docs[0]["expires_in"], 90)
                 self.assertEqual(docs[-1]["expires_in"], 30 if event else 90)
 
+    def test_admission_renews_then_admitted_base_gets_one_start_cue(self):
+        calls, now = [], [100]
+        def wait(r, w, x, timeout):
+            now[0] += timeout
+            return (r if now[0] in (160, 190) and timeout else [], [], [])
+        with patch.object(notices.select, "select", side_effect=wait), patch.object(
+                os, "read", side_effect=[b'["base",null,null]\n', b'["verified",null,null]\n']):
+            notices.serve(0, "gway-001", "a"*32, 30, 100,
+                          lambda *args: calls.append(args), lambda: now[0],
+                          initial_phase="admission")
+        docs = [json.loads(args[2]) for args in calls if args[0] == "lcd"]
+        self.assertEqual([d["subject"]["phase"] for d in docs],
+                         ["admission", "admission", "base", "verified"])
+        self.assertEqual([args[2] for args in calls if args[0] == "sound"],
+                         ["backup-started", "backup-completed"])
+
+    def test_admission_failure_never_plays_start_cue(self):
+        calls = []
+        with patch.object(notices.select, "select", return_value=([0], [], [])), patch.object(
+                os, "read", return_value=b'["failed",null,null]\n'):
+            notices.serve(0, "gway-001", "a"*32, 30, 100,
+                          lambda *args: calls.append(args), lambda: 100,
+                          initial_phase="admission")
+        self.assertEqual([args[2] for args in calls if args[0] == "sound"], ["backup-failed"])
+        self.assertEqual([json.loads(args[2])["subject"]["phase"] for args in calls if args[0] == "lcd"],
+                         ["admission", "failed"])
+
     def test_duplicate_boundaries_and_pipe_pressure(self):
         user = Mock(pw_uid=1001, pw_gid=1001, pw_dir="/home/fixture")
         review = dict(selected_user="fixture", request_id="r"*32, box_id="gway-001")
