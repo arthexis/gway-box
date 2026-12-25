@@ -46,7 +46,9 @@ def compose(data, graph, baseline, amendments):
         for change in inventory.sequence(handoff["changes"]):
             fields = ("resource", "selectors", "reason")
             grouped = isinstance(change, dict) and "git_layout" in change
-            inventory.fields(change, fields + (("git_layout",) if grouped else ()))
+            archive = isinstance(change, dict) and "kindle_disposition" in change
+            inventory.fields(change, fields + (("git_layout",) if grouped else ())
+                             + (("kindle_disposition",) if archive else ()))
             key = inventory.identifier(change["resource"])
             if key in seen or key not in by_id or by_id[key]["owner"] != owner:
                 raise ValueError("duplicate, unknown or foreign owner amendment")
@@ -58,6 +60,10 @@ def compose(data, graph, baseline, amendments):
                 row["git_layout"] = copy.deepcopy(change["git_layout"])
             elif "git_layout" in row:
                 raise ValueError("explicit Git layout review required")
+            if archive:
+                row["kindle_disposition"] = change["kindle_disposition"]
+            elif "kindle_disposition" in row:
+                raise ValueError("explicit Kindle disposition review required")
             row["basis"] = dict(basis)
             row["selectors"] = copy.deepcopy(change["selectors"])
             # Keep all original obligations, even for replaced selectors.

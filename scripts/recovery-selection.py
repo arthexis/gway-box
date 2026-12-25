@@ -81,7 +81,13 @@ def validate(data, graph, selection):
     for row in inventory.sequence(selection["bindings"]):
         fields = ("id", "owner", "method", "basis", "selectors", "unresolved")
         grouped = isinstance(row, dict) and "git_layout" in row
-        inventory.fields(row, fields + (("git_layout",) if grouped else ()))
+        archive = isinstance(row, dict) and "kindle_disposition" in row
+        inventory.fields(row, fields + (("git_layout",) if grouped else ())
+                         + (("kindle_disposition",) if archive else ()))
+        if archive and (row["id"] != "kindle-state" or row["owner"] != "kindle-postbox"
+                        or row["method"] != "owner-contract"
+                        or row["kindle_disposition"] != "archive-only-v1"):
+            raise ValueError("invalid Kindle archival disposition")
         if grouped:
             layout = row["git_layout"]
             fields = ("inactive", "owner") if "owner" in layout else ("inactive",)
@@ -169,6 +175,9 @@ def validate(data, graph, selection):
                     or any(target == absolute_selector(x["path"]) or absolute_selector(x["path"]) in target.parents
                            for x in selectors)):
                 raise ValueError("invalid reviewed shared pre-push hook")
+        if archive and (basis["kind"] != "owner-source" or not selectors
+                        or set(kinds) - {"directory", "file"}):
+            raise ValueError("archive-only requires exact owner-selected files")
         if set(kinds) & COMPANIONS and not grouped:
             raise ValueError("companions require an explicit Git set")
         if grouped and (basis["kind"] != "owner-source" or "git-worktree" not in kinds

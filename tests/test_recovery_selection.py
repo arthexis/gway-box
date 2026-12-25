@@ -61,6 +61,22 @@ class SelectionTests(unittest.TestCase):
         del layout["transfer"]
         with self.assertRaises(ValueError):self.verify()
 
+    def test_kindle_archive_only_explicit_owner_selection(self):
+        row = self.row("kindle-state")
+        row["kindle_disposition"] = "archive-only-v1"
+        with self.assertRaises(ValueError):
+            self.verify()
+        row.update(basis={"kind":"owner-source","repository":"fixture/kindle","revision":"a"*40},
+                   selectors=[{"path":"/home/fixture/kindle/inbox","id":"inbox","kind":"directory"}])
+        self.verify()
+        row["kindle_disposition"] = "replay-unverified"
+        with self.assertRaises(ValueError):
+            self.verify()
+        del row["kindle_disposition"]
+        self.row("remote-jobs")["kindle_disposition"] = "archive-only-v1"
+        with self.assertRaises(ValueError):
+            self.verify()
+
     def test_inventory_graph_drift(self):
         self.inventory["unresolved"].append("additional required review")
         with self.assertRaises(ValueError):
