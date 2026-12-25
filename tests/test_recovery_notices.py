@@ -57,6 +57,41 @@ class NoticeTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["env"]["GWAY_LCD_SOUND_FORCE_LOCAL"], "1")
             self.assertEqual(json.loads(write.call_args.args[1])[0], "failed")
 
+    def test_notices_default_on_and_explicit_opt_out(self):
+        user = Mock(pw_uid=1001, pw_gid=1001, pw_dir="/home/fixture")
+        review = dict(selected_user="fixture", request_id="r"*32, box_id="gway-001")
+        for value, enabled in ((None, True), ("1", True), ("0", False), ("invalid", False)):
+            with self.subTest(value=value), patch.dict(os.environ, {}, clear=True):
+                if value is not None:
+                    os.environ["GWAY_BOX_LCD"] = value
+                with patch.object(notices.pwd, "getpwnam", return_value=user), patch.object(
+                        notices, "_playback_groups", return_value=[]), patch.object(
+                        notices.subprocess, "Popen") as spawn, patch.object(os, "set_blocking"), patch.object(os, "write"):
+                    episode = notices.Episode()
+                    self.assertIsNone(episode.worker)
+                    spawn.assert_not_called()  # No publication before an admitted start.
+                    episode.start(review)
+                    episode.start(review)
+                    self.assertEqual(spawn.call_count, int(enabled))
+                    self.assertEqual(episode.worker is not None, enabled)
+                    if enabled:
+                        self.assertEqual(spawn.call_args.args[0][6], "30")
+                    episode.finish("verified")
+
+    def test_default_notifier_startup_failure_is_nonfatal(self):
+        user = Mock(pw_uid=1001, pw_gid=1001, pw_dir="/home/fixture")
+        review = dict(selected_user="fixture", request_id="r"*32, box_id="gway-001")
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+                notices.pwd, "getpwnam", return_value=user), patch.object(
+                notices, "_playback_groups", return_value=[]), patch.object(
+                notices.subprocess, "Popen", side_effect=FileNotFoundError) as spawn:
+            episode = notices.Episode()
+            episode.start(review)
+            episode.phase("base")
+            episode.finish("verified")
+            spawn.assert_called_once()
+            self.assertIsNone(episode.worker)
+
     def test_only_preexisting_gpio_membership_survives(self):
         with patch.object(notices.grp, "getgrnam", return_value=Mock(gr_gid=993)), patch.object(
                 os, "getgrouplist", return_value=[1000, 27, 993, 44]) as groups:
