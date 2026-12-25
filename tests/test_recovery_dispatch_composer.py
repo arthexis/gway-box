@@ -71,6 +71,24 @@ class ComposeTests(unittest.TestCase):
             path.chmod(0o600)
         return c.raw_hash(raw)
 
+    def test_disposable_target_requires_explicit_null_prior_and_single_reader_policy(self):
+        self.review["custody"].update(prior_mount=None, prior_enrollment=None,
+                                      prior_format="disposable-target-v1")
+        self.review["run"]["prior_generation_sha256"] = None
+        with self.assertRaises(ValueError):
+            c.compose(self.review, self.data, self.now)
+        policy = json.loads(self.data["policy"])
+        policy["storage"].update(generation_strategy="single-reader", preserve_last_good=False)
+        self.data["policy"] = c.runtime.supervisor.canonical_json(policy)
+        self.review["inputs"]["policy"] = c.raw_hash(self.data["policy"])
+        bundle = c.compose(self.review, self.data, self.now)
+        self.assertTrue(bundle["review"]["disposable_target"])
+        self.assertIsNone(bundle["review"]["prior_generation_sha256"])
+        self.assertNotIn("replacement_sha256", bundle["review"])
+        self.review["run"]["prior_generation_sha256"] = A
+        with self.assertRaises(ValueError):
+            c.compose(self.review, self.data, self.now)
+
     def test_single_reader_requires_matching_policy_and_digest(self):
         self.review["custody"].update(prior_mount=None, prior_enrollment=None,
                                       prior_format="single-reader-v1")

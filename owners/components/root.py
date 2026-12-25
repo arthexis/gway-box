@@ -211,7 +211,8 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                             "target_health_verified": True, "all_namespace_mounts_holders_swap_clear": True,
                             "target_capacity_verified": True,
                             "target_empty_preflight_verified": device["prior_device_number"] is not None,
-                            "target_digest_verified": device["prior_device_number"] is None,
+                            "target_digest_verified": device["prior_device_number"] is None and bundle["custody"].get("prior_format") == "single-reader-v1",
+                            "disposable_target_authorized": bundle["custody"].get("prior_format") == "disposable-target-v1",
                             **({"postgres_client_only_verified": True} if client_only else {}),
                             **({"disposition_evidence_verified": True} if dispositions else {})}
 

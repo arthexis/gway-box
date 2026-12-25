@@ -214,7 +214,8 @@ def check_window(run, raw, now):
             and run["selected_user"] != "root")
     for key in ("target_reserve_bytes", "target_reserve_inodes"):
         media.size(run[key])
-    sha(run["prior_generation_sha256"])
+    if run["prior_generation_sha256"] is not None:
+        sha(run["prior_generation_sha256"])
     policy = selected.schedule.policy_module.parse(raw)
     zone, start, end, day = installed.timer.validate_inputs(
         policy, now, run["estimated_seconds"], run["scheduled_date"], False)
@@ -288,7 +289,10 @@ def compose(review, data, now):
     bundle["review"] = {**shared, **run, "request_id": request, "policy_sha256": raw_hash(raw),
                         "assembly_plan_sha256": digest(plan), "owner_runtime_sha256": installed._runtime_pin(bundle),
                         "owner_import_paths_sha256": digest(bundle["owner_import_paths"])}
-    if review["custody"]["prior_format"] == "single-reader-v1":
+    if review["custody"]["prior_format"] == "disposable-target-v1":
+        require(run["prior_generation_sha256"] is None)
+        bundle["review"].update(single_reader=True, disposable_target=True)
+    elif review["custody"]["prior_format"] == "single-reader-v1":
         bundle["review"].update(single_reader=True, replacement_sha256=run["prior_generation_sha256"])
     bindings = installed._validate(bundle, raw, provider, run["mode"])
     check_paths(bundle, bindings)

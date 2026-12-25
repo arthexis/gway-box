@@ -146,14 +146,19 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             "budget","target_reserve_bytes","target_reserve_inodes")
     reuse = "replacement_sha256" in review
     single = review.get("single_reader") is True
+    disposable = review.get("disposable_target") is True
+    if disposable and (not single or reuse or not guarded_mounts or review["prior_generation_sha256"] is not None):
+        raise Deferred("explicit disposable target without prior generation required")
+    if disposable:
+        fields += ("disposable_target",)
     root_flags = ROOT_FLAGS
     if single:
-        if not reuse:
+        if not reuse and not disposable:
             raise Deferred("single reader requires pinned target")
         fields += ("single_reader",)
         root_flags = tuple(k for k in ROOT_FLAGS if k not in
                            ("prior_generation_independent","target_empty_preflight_verified"))
-        root_flags += ("single_reader_authorized","target_digest_verified")
+        root_flags += ("single_reader_authorized", "disposable_target_authorized" if disposable else "target_digest_verified")
     if reuse:
         fields += ("replacement_sha256",)
         selected._sha(review["replacement_sha256"])
@@ -162,8 +167,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     selected.inv.fields(review,fields)
     if digest(review)!=review_sha256 or review["schema_version"]!=1 or type(review["schema_version"]) is not int:
         raise Deferred("exact independently authenticated run review required")
-    for key in ("prior_generation_sha256","owner_runtime_sha256"):
-        selected._sha(review[key])
+    selected._sha(review["owner_runtime_sha256"])
+    if not disposable:
+        selected._sha(review["prior_generation_sha256"])
     owner_import_paths=tuple(Path(p) for p in owner_import_paths)
     if digest([str(p) for p in owner_import_paths])!=review["owner_import_paths_sha256"]:
         raise Deferred("reviewed owner runtime paths differ")
@@ -485,6 +491,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         flags = MEDIA_FLAGS
         if single:
             flags = tuple(k for k in flags if k != "prior_generation_independent") + ("single_reader_authorized",)
+        if disposable:
+            replacement = {"disposable_target": True}
+            media_pins.update(replacement)
+            flags += ("disposable_target_authorized", "post_prepare_capacity_verified")
         if reuse:
             replacement = {"replacement_sha256": review["replacement_sha256"]}
             media_pins.update(replacement)
@@ -518,13 +528,20 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     if direct:
                         _proof(owner, owner_pins, ("remote_agentops_scope_held","operator_deploy_lock_held"))
                     _proof(mounted,media_pins,flags)
-                    held = card.required_flags(single)
+                    held = card.required_flags(single, disposable)
                     return {**media_pins,**dict.fromkeys(held + flags,True)}
 
                 def prepare_replacement(self, pin, check, limit):
                     prepare = getattr(mounted, "prepare_replacement", None)
                     if not reuse or pin != replacement["replacement_sha256"] or not callable(prepare):
                         raise Deferred("media owner cannot prepare replacement")
+                    check()
+                    prepare(pin, check, limit)
+                    check()
+                def prepare_disposable(self, pin, check, limit):
+                    prepare = getattr(mounted, "prepare_disposable", None)
+                    if not disposable or pin != media_pins["enrollment_sha256"] or not callable(prepare):
+                        raise Deferred("media owner cannot prepare disposable target")
                     check()
                     prepare(pin, check, limit)
                     check()

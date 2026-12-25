@@ -126,7 +126,14 @@ def _custody_review(bundle):
     if type(limit) is not int or not 0<limit<=85000:
         raise Deferred("reviewed board temperature limit required")
     media=coordinator.card.media
-    if review["prior_format"] == "single-reader-v1":
+    if review["prior_format"] == "disposable-target-v1":
+        run = bundle["review"]
+        if (review["prior_mount"] is not None or review["prior_enrollment"] is not None
+                or run.get("single_reader") is not True or run.get("disposable_target") is not True
+                or run.get("prior_generation_sha256") is not None or "replacement_sha256" in run):
+            raise Deferred("explicit disposable target without prior generation required")
+        media.normalize_enrollment(bundle["enrollment"])
+    elif review["prior_format"] == "single-reader-v1":
         run = bundle["review"]
         selected._sha(run["prior_generation_sha256"])
         if (review["prior_mount"] is not None or review["prior_enrollment"] is not None
@@ -210,8 +217,9 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             or mode not in ("manual","scheduled")):
         raise Deferred("exact private dispatch required")
     review=bundle["review"]
-    single = bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "single-reader-v1"
-    extra = ("single_reader","replacement_sha256") if single else ()
+    disposable = bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "disposable-target-v1"
+    single = disposable or (bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "single-reader-v1")
+    extra = ("single_reader","disposable_target") if disposable else (("single_reader","replacement_sha256") if single else ())
     selected.inv.fields(review,("schema_version","box_id","request_id","policy_sha256","inventory_sha256",
         "dependencies_sha256","selection_sha256","approval_sha256","assembly_plan_sha256",
         "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256","scheduled_date","mode",
@@ -222,6 +230,8 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             or review.get("owner_runtime_sha256")!=_runtime_pin(bundle)
             or bundle["provider_sha256"]!=hashlib.sha256(provider_raw).hexdigest()):
         raise Deferred("installed dispatch provenance differs")
+    if not disposable:
+        selected._sha(review["prior_generation_sha256"])
     paths=bundle["owner_import_paths"]
     if (type(paths) is not list or not paths or len(paths)>16
             or any(type(p) is not str or not Path(p).is_absolute() for p in paths)
