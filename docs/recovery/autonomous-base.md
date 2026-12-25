@@ -76,3 +76,14 @@ the live system. Existing candidate verification still independently checks
 the saved bytes and disabled import routes. Generation custody uses the same
 normalized machine identifier as generation evidence, including systems
 whose machine-id file ends in a newline; pre-generation raw pins are unchanged.
+
+For an explicitly authorized obsolete root volume, the replacement fingerprint
+also records historical FIFO, socket and device-node inode metadata without
+opening or copying those objects. Only the exact enrolled replacement target
+may be cleared, after the matching fingerprint and replacement intent. The
+new candidate's ordinary manifest remains strict and rejects special objects.
+Custody checks an as-yet nonexistent private autonomous base via its canonical
+same-filesystem staging parent; it does not materialize a base. Reviewed IPC
+omissions are rechecked during capture and at the later custody boundaries.
+A missing task namespace is ignored only for a positively exited task, not
+for living tasks that are unreadable or uncertain.

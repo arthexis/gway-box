@@ -91,6 +91,31 @@ class WriterTests(unittest.TestCase):
         self.proof.prepare_replacement = prepare
         return old, digest
 
+    def test_replacement_specials_are_metadata_only_and_not_new_candidate(self):
+        fifo = self.dst_root / "old-fifo"
+        os.mkfifo(fifo)
+        first = writer.replacement_digest(self.dst_root, self.dst_fw, self.media, time.monotonic()+10)
+        with self.assertRaisesRegex(ValueError, "unsupported staged filesystem object"):
+            writer.manifest(self.dst_root, firmware=False, deadline=time.monotonic()+10)
+        fifo.chmod(0o600)
+        second = writer.replacement_digest(self.dst_root, self.dst_fw, self.media, time.monotonic()+10)
+        self.assertNotEqual(first, second)
+        self.assertTrue(fifo.exists())
+
+    def test_replacement_socket_metadata_never_opened(self):
+        import socket
+        try:
+            sock=socket.socket(socket.AF_UNIX)
+        except PermissionError:
+            self.skipTest("local sandbox disallows sockets")
+        with sock:
+            sockpath = self.dst_root / "old-socket"
+            sock.bind(str(sockpath))
+            first = writer.replacement_digest(self.dst_root, self.dst_fw, self.media, time.monotonic()+10)
+            with self.assertRaisesRegex(ValueError, "unsupported staged filesystem object"):
+                writer.manifest(self.dst_root, firmware=False, deadline=time.monotonic()+10)
+            self.assertEqual(first,writer.replacement_digest(self.dst_root,self.dst_fw,self.media,time.monotonic()+10))
+
     def test_explicit_replacement(self):
         old, digest = self.replacement()
         result = self.run_write(replacement_sha256=digest)

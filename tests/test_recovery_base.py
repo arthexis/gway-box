@@ -168,6 +168,24 @@ class BaseTests(unittest.TestCase):
                 guard=lambda:True,deadline=time.monotonic()+60,capture_pin="a"*64,runner=self.copy_fixture)
         self.assertFalse(self.parent.exists())
 
+    def test_reviewed_ipc_cannot_become_durable_after_initial_scan(self):
+        for initially_present in (False,True):
+            item=self.source/"state/ipc"
+            self.spec["runtime_ipc"]=["/state/ipc"]
+            if initially_present:os.mkfifo(item)
+            def runner(args, guard, deadline):
+                result=self.copy_fixture(args,guard,deadline)
+                if "--dry-run" in args and Path(args[-2])==self.source:
+                    if item.exists():item.unlink()
+                    item.write_bytes(b"durable")
+                return result
+            with self.assertRaisesRegex(ValueError,"runtime IPC became durable"):
+                self.run_base(runner)
+            item.unlink()
+            if self.parent.exists():
+                shutil.rmtree(self.parent)
+                self.parent.with_name(self.parent.name+".capture.json").unlink()
+
     def test_unknown_special_object_not_silently_dropped(self):
         os.mkfifo(self.source/"state/fifo")
         with self.assertRaisesRegex(base.Deferred,"special object"):
