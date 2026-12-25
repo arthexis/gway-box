@@ -25,6 +25,7 @@ def load(name):
 
 card = load("recovery-card-writer")
 generation = load("recovery-generation")
+base_capture = load("recovery-base")
 selected = load("recovery-selected-stage")
 supervisor = selected.supervisor
 inv = supervisor.contract.inventory
@@ -346,8 +347,13 @@ def validate_plan(plan, *, enrollment, request_id):
         raise Deferred("unsupported assembly plan")
     if "base_transfer" in plan and (version!=2 or not consumes_base(plan)):
         raise Deferred("unsupported base handoff")
+    live = "base_capture" in plan
+    if live:
+        if version != 2 or not consumes_base(plan) or plan.get("base_sha256") is not None:
+            raise Deferred("autonomous base requires a consumable v2 plan without a precomputed digest")
+        base_capture.validate(plan["base_capture"])
     inv.fields(plan,PLAN_FIELDS+(("generation_evidence",) if version==2 else ())
-               +(("base_transfer",) if consumes_base(plan) else ()))
+               +(("base_transfer",) if consumes_base(plan) else ())+(("base_capture",) if live else ()))
     if version==1:
         return None
     row=plan["generation_evidence"]
@@ -418,7 +424,7 @@ def verify_generation_source(plan, enrollment, request_id, observation, *, tree=
 
 def assemble(destination, *, stage, execution_sha256, pins, inventory, dependencies, plan,
              plan_sha256, base_root, base_firmware, enrollment, deadline, guard,
-             copy_tree=_copy_tree):
+             copy_tree=_copy_tree, base_seal_sha256=None):
     """Create a private, new boot/root tree; verify every mapped artifact."""
     if digest(plan)!=sha(plan_sha256):
         raise Deferred("assembly plan not authenticated")
@@ -448,7 +454,11 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         raise Deferred("unsafe assembly destination/base")
     base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
           "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
-    if digest(base)!=sha(plan["base_sha256"]):
+    live = "base_capture" in plan
+    if live != (base_seal_sha256 is not None):
+        raise Deferred("autonomous base seal binding unavailable")
+    expected_base = base_seal_sha256 if live else plan["base_sha256"]
+    if digest(base)!=sha(expected_base):
         raise Deferred("immutable base manifest mismatch")
     # Check every overlay path before writing even the private assembly.
     bases={"root":base_root,"firmware":base_firmware}
@@ -547,6 +557,8 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
              "boot_reference_verified":True,"boot_tested":False,"production_last_good":False}
     if handoff is not None:
         outcome["base_handoff_sha256"]=handoff
+    if live:
+        outcome["generated_base_sha256"]=base_seal_sha256
     if prepared is not None:
         outcome["generation_evidence"]=prepared
     return {**outcome,"receipt_sha256":supervisor.write_receipt(destination,"receipt.json",outcome)}

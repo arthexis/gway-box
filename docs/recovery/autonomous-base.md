@@ -1,0 +1,56 @@
+# Installed autonomous base capture (#116)
+
+An installed, root-authenticated v2 assembly plan may opt into an internal
+base-generation phase. Existing prebuilt-base plans remain unchanged. An
+autonomous plan has `base_transfer: "single-use-private-v1"`,
+`base_sha256: null` and the following reviewed `base_capture` object:
+
+```json
+{
+  "schema_version": 1,
+  "strategy": "local-system-v1",
+  "native_sqlite": [],
+  "mutable_files": [],
+  "runtime_ipc": [],
+  "swap": [],
+  "retries": 2,
+  "max_bytes": 53687091200,
+  "max_inodes": 2000000
+}
+```
+
+These illustrative limits and empty lists are not field approval. The
+operator's local policy must classify its actual additional native SQLite
+paths, small mutable file sets, runtime IPC and swap. Selected owner overlay
+paths and reviewed disposable paths are derived from the authenticated
+selection, mapping and policy; extra resource paths are literal and not
+glob expressions. Unexpected special files fail rather than disappear.
+The generator uses a new private base, validates source/target identity
+through the same admitted coordinator, holds the deployment/owner lease,
+and monitors the reviewed resource bounds. It uses a bounded copy and
+checksum reconciliation pass; additional SQLite files are captured with
+stable RAM shadows and verified SQLite backups. No source auxiliary or
+device writes are needed. Mutable files are captured as a stable set.
+
+Only the staged fstab and boot command line are rewritten, using the
+verified source identity and enrolled candidate identity. The actual
+manifest is calculated by the coordinator, recorded in
+`generated-base.json`, and verified again during assembly. The original
+private base is moved into assembly, not copied. The final writer and
+offline candidate verification are unchanged and still mandatory.
+
+The dispatch review uses `base: null` with the same `base_capture`
+object. The review still has an explicit policy, selection, generation
+baseline, enrolled target and schedule. It is not a permission to choose
+arbitrary cards, bypass prior-generation checks, or turn a failed
+generation into a last-good recovery.
+
+This change removes the externally materialized base requirement from the
+installed execution path. Field-specific owner proofs and independently
+reviewed selection/capacity/target policy still need to be configured and
+validated. A failed or interrupted partial base is retained for diagnosis;
+this initial contract does not adopt an arbitrary pre-existing partial
+base. Automated continuation of an interrupted attempt and repeatable
+per-opportunity dispatch/baseline generation require further acceptance
+before this is considered a fully autonomous repeating schedule. No
+physical boot is claimed by offline tests.
