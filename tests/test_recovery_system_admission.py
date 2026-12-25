@@ -190,6 +190,27 @@ class ActivityTests(unittest.TestCase):
         self.advance_hook=lambda:self.cpu.__setitem__(0,self.cpu[0]+1000)
         with self.assertRaises(system.Deferred): self.observe(initial=True)
 
+    def test_cpu_headroom_uses_weighted_aggregate_not_single_core_veto(self):
+        before = ({"cpu0": (0,)*8, "cpu1": (0,)*8}, {}, self.vm.copy(),
+                  {(8, 0, "disk"): (0, 0, 0)})
+        def after(a, b):
+            return ({"cpu0": a, "cpu1": b}, {}, self.vm.copy(),
+                    {(8, 0, "disk"): (0, 0, 0)})
+        # One fully busy core, one idle: 50% aggregate at a 60% limit.
+        system._activity_delta(before, after((100,0,0,0,0,0,0,0),
+                                             (0,0,0,100,0,0,0,0)), 1.05, self.limits)
+        # Unequal sample tick counts: weighted 66.7%, not a mean of 50%.
+        with self.assertRaisesRegex(system.Deferred, "aggregate CPU"):
+            system._activity_delta(before, after((100,0,0,0,0,0,0,0),
+                                                 (0,0,0,50,0,0,0,0)), 1.05, self.limits)
+        with self.assertRaisesRegex(system.Deferred, "aggregate CPU"):
+            system._activity_delta(before, after((95,0,0,5,0,0,0,0),
+                                                 (90,0,0,10,0,0,0,0)), 1.05, self.limits)
+        # Individual I/O wait remains an independent veto.
+        with self.assertRaisesRegex(system.Deferred, "I/O wait"):
+            system._activity_delta(before, after((0,0,0,80,20,0,0,0),
+                                                 (0,0,0,100,0,0,0,0)), 1.05, self.limits)
+
     def test_paging_disk_and_blocked_tasks(self):
         self.advance_hook=lambda:self.vm.__setitem__("pswpout",1)
         with self.assertRaises(system.Deferred): self.observe(initial=True)
