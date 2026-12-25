@@ -1,18 +1,19 @@
 # Local backup progress and lifecycle cues
 
 Implementation for [Box #95](https://github.com/arthexis/gway-box/issues/95).
-Disabled by default. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
+Enabled by default for admitted backup episodes. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
 requires [LCD/Sound #138](https://github.com/arthexis/gway-lcd-sound/pull/138).
-Keep publication disabled until the local receiver, mappings, user identity and
-volatile storage are validated together.
+Publication is best effort; receiver, mappings, user identity and volatile
+storage are still verified separately before physical acceptance.
 
 ## Operator configuration
 
-After the receiver is installed and the updated runtime manifest and owner
-component pins are reviewed, set `GWAY_BOX_LCD=1` in the trusted installed
-runner environment. Optional `GWAY_BOX_LCD_SECONDS` accepts integers from
-10 through 90. An invalid interval disables output. Unset the opt-in to
-disable future episodes. No timer or device is activated by installation.
+Manual and scheduled installed runners publish by default when `GWAY_BOX_LCD`
+is unset. Set `GWAY_BOX_LCD=0` in the trusted runner environment to disable
+future episodes, or `GWAY_BOX_LCD=1` to explicitly enable them. Other values
+continue to suppress publication. Optional `GWAY_BOX_LCD_SECONDS` accepts
+integers from 10 through 90; an invalid interval disables output. Missing
+receivers are non-fatal. No timer or device is activated by installation.
 
 The reviewed non-root selected user needs the installed `~/.local/bin/lcd`
 and `~/.local/bin/sound` routes and a live user runtime under /run/user.
@@ -126,8 +127,7 @@ new persistent diagnostics, journal samples or changes to backup receipts.
 ## Acceptance
 
 Run the coordinator and notices tests with disposable fixtures. Verify the
-companion renderer, TTL, priority and event mappings before enabling output.
+companion renderer, TTL, priority and event mappings before physical acceptance.
 In a separately authorized maintenance window with no active recovery,
 observe one real backup, compare phases to receipts and confirm rotation
-returns. Do not interrupt a backup to test failure. Disable the producer
-first for rollback and let its lease expire.
+returns. Do not interrupt a backup to test failure. Set `GWAY_BOX_LCD=0` before the next episode for rollback and let its lease expire.
