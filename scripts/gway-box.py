@@ -62,6 +62,7 @@ def main(argv=None):
         elif args[1] == "reconcile-installed":
             parser.add_argument("--group", choices=("reports-replay","kindle-replay"), required=True)
         options = parser.parse_args(args[2:])
+        installed = None
         try:
             installed = load_script("recovery-installed.py")
             if args[1] == "installed-timer-plan":
@@ -70,10 +71,14 @@ def main(argv=None):
                 result = installed.reconcile(options.dispatch_sha256, options.group)
             else:
                 result = installed.run(options.dispatch_sha256, options.mode)
-        except Exception:
+        except Exception as exc:
             # Do not send private selection, provider exceptions, paths,
             # device identities or partial authority into the system journal.
-            print(json.dumps({"status":"deferred","reason":"installed-recovery-unavailable-or-unreconciled",
+            reason = "installed-recovery-unavailable-or-unreconciled"
+            if (args[1] == "run-installed" and installed is not None and
+                    isinstance(exc, installed.coordinator.system.AggregateCPUDeferred)):
+                reason = "installed-recovery-aggregate-cpu-pressure"
+            print(json.dumps({"status":"deferred","reason":reason,
                               "admitted":False},sort_keys=True))
             return 3
         print(json.dumps(result,sort_keys=True))

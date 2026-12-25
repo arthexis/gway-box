@@ -43,6 +43,56 @@ class Budget:
                 "resource_pressure_clear":True,"private_staging_storage_verified":True}
 
 
+class InitialCPUWaitTests(unittest.TestCase):
+    def test_transient_aggregate_cpu_waits_for_real_budget_pass(self):
+        from unittest.mock import Mock
+        now = [10.0]
+        def sleep(delay):
+            now[0] += delay
+        passing = {"initial_budget_verified": True}
+        budget = Mock()
+        budget.observe.side_effect = [c.system.AggregateCPUDeferred("busy"),
+                                      c.system.AggregateCPUDeferred("busy"), passing]
+        self.assertIs(c._initial_budget(budget, Path("/fixture"), deadline=180,
+                     window_open=lambda: True, clock=lambda: now[0], sleep=sleep), passing)
+        self.assertEqual(budget.observe.call_count, 3)
+        self.assertEqual(now[0], 14)
+
+    def test_sustained_aggregate_cpu_defers_within_original_deadline(self):
+        from unittest.mock import Mock
+        now = [10.0]
+        def sleep(delay):
+            now[0] += delay
+        budget = Mock()
+        budget.observe.side_effect = c.system.AggregateCPUDeferred("busy")
+        with self.assertRaises(c.system.AggregateCPUDeferred):
+            c._initial_budget(budget, Path("/fixture"), deadline=17,
+                      window_open=lambda: True, clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(budget.observe.call_count, 3)
+        self.assertLess(now[0], 17)
+
+    def test_non_cpu_safety_failure_is_never_retried(self):
+        from unittest.mock import Mock
+        budget = Mock()
+        budget.observe.side_effect = c.system.Deferred("memory")
+        sleep = Mock()
+        with self.assertRaisesRegex(c.system.Deferred, "memory"):
+            c._initial_budget(budget, Path("/fixture"), deadline=100,
+                      window_open=lambda: True, clock=lambda: 1, sleep=sleep)
+        budget.observe.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_closed_window_stops_rechecking(self):
+        from unittest.mock import Mock
+        budget = Mock()
+        budget.observe.side_effect = c.system.AggregateCPUDeferred("busy")
+        gate = Mock(side_effect=[True, False])
+        with self.assertRaisesRegex(c.Deferred, "window ended"):
+            c._initial_budget(budget, Path("/fixture"), deadline=100,
+                      window_open=gate, clock=lambda: 1, sleep=Mock())
+        budget.observe.assert_called_once()
+
+
 class IntegrationTests(unittest.TestCase):
     def setUp(self):
         self.f=staged.SelectedStageTests("test_real_selected_native_and_owner_capture")

@@ -27,6 +27,10 @@ class Deferred(ValueError):
     pass
 
 
+class AggregateCPUDeferred(Deferred):
+    """The reviewed whole-node CPU activity bound was exceeded."""
+
+
 def _read(path):
     try:
         with Path(path).open("rb") as stream:
@@ -274,7 +278,7 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
     # Busy time is a whole-node capacity observation, not an individual
     # core veto. Weight by real counter advancement, not the mean of ratios.
     if elapsed>=1 and not continuity_only and 100*busy_ticks>limits["cpu_busy_pct"]*total_ticks:
-        raise Deferred("aggregate CPU activity exceeds reviewed bound")
+        raise AggregateCPUDeferred("aggregate CPU activity exceeds reviewed bound")
     delta={k:next_vm[k]-v for k,v in vm.items()}
     if any(v<0 for v in delta.values()):
         raise Deferred("memory activity counter reset")

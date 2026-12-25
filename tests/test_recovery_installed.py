@@ -471,6 +471,24 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(run.returncode,3)
         self.assertFalse(json.loads(run.stdout)["admitted"])
 
+    def test_cli_aggregate_cpu_defer_is_specific_without_leaking_exception(self):
+        from contextlib import redirect_stdout
+        import io
+        spec=importlib.util.spec_from_file_location("cli",ROOT/"scripts/gway-box.py")
+        cli=importlib.util.module_from_spec(spec);spec.loader.exec_module(cli)
+        for exc, reason in (
+                (installed.coordinator.system.AggregateCPUDeferred("private detail"),
+                 "installed-recovery-aggregate-cpu-pressure"),
+                (ValueError("private detail"), "installed-recovery-unavailable-or-unreconciled")):
+            output=io.StringIO()
+            with patch.object(cli,"load_script",return_value=installed), patch.object(
+                    installed,"run",side_effect=exc), redirect_stdout(output):
+                assert cli.main(["backup","run-installed","--mode","manual",
+                                 "--dispatch-sha256","a"*64])==3
+            self.assertEqual(json.loads(output.getvalue())["reason"],reason)
+            self.assertNotIn("private detail",output.getvalue())
+
+
 
 class PrivateReadTests(unittest.TestCase):
     def test_owned_private_file_only(self):
