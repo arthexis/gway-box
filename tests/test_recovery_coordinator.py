@@ -261,7 +261,7 @@ class IntegrationTests(unittest.TestCase):
         self.kw.update(base_root=parent/"root",base_firmware=parent/"firmware")
         self.plan.update(base_transfer=c.assembly.BASE_TRANSFER,base_sha256=None,
                          base_capture=dict(schema_version=1,strategy="local-system-v1",
-                             native_sqlite=[],mutable_files=[],runtime_ipc=[],swap=[],
+                             native_sqlite=[],raw_sqlite_archives=[],mutable_files=[],runtime_ipc=[],swap=[],
                              retries=2,max_bytes=32*1024**2,max_inodes=1000))
         self.review["assembly_plan_sha256"]=c.digest(self.plan)
         identity=self.plan["generation_evidence"]["baseline"]["source_identity"]
@@ -282,7 +282,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertNotIn("media-enter",self.events)
             self.assertFalse(parent.exists())
             self.events.append("base-build")
-            kwargs.update(source_root=self.w.root,source_firmware=self.w.firmware,runner=runner)
+            kwargs.update(source_root=self.w.root,source_firmware=self.w.firmware,runner=runner,selected_sqlite=())
             return original(*args,**kwargs)
         return parent,builder
 

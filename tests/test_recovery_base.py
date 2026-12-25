@@ -15,7 +15,7 @@ spec.loader.exec_module(base)
 
 
 def policy(**overrides):
-    return dict(schema_version=1,strategy="local-system-v1",native_sqlite=[],mutable_files=[],
+    return dict(schema_version=1,strategy="local-system-v1",native_sqlite=[],raw_sqlite_archives=[],mutable_files=[],
                 runtime_ipc=[],swap=[],retries=2,max_bytes=32*1024**2,max_inodes=1000,**overrides)
 
 
@@ -86,6 +86,47 @@ class BaseTests(unittest.TestCase):
         self.assertTrue(os.path.samestat((root/"state/ordinary").stat(),(root/"state/hardlink").stat()))
         self.assertEqual((root/"state/cursor").read_bytes(),b"1")
 
+    def test_automatic_sqlite_discovery_and_explicit_archive(self):
+        self.spec["native_sqlite"]=[]
+        archived=self.source/"state/old.sqlite"
+        archived.write_bytes(b"SQLite format 3"+bytes([0])+b"historical damaged bytes")
+        self.spec["raw_sqlite_archives"]=["/state/old.sqlite"]
+        self.run_base()
+        root=self.parent/"root"
+        with sqlite3.connect(root/"state/active.sqlite") as conn:
+            self.assertEqual(conn.execute("SELECT value FROM data").fetchone(),(42,))
+        self.assertEqual((root/"state/old.sqlite").read_bytes(),archived.read_bytes())
+
+    def test_selected_sqlite_sidecars_not_flat_copied(self):
+        self.spec["native_sqlite"]=[]
+        (self.source/"state/active.sqlite-wal").write_bytes(b"live sidecar")
+        result=base.build(self.spec,root=self.parent/"root",firmware=self.parent/"firmware",
+                source_root=self.source,source_firmware=self.fw,exclusions=[],
+                mappings=[{"volume":"root","destination":"state/active.sqlite"}],
+                selected_sqlite=["/state/active.sqlite"],enrollment=self.enrollment,
+                source_identity=self.identity,guard=lambda:True,deadline=time.monotonic()+60,
+                capture_pin="a"*64,runner=self.copy_fixture)
+        self.assertEqual(result["status"],"base-generated")
+        self.assertFalse((self.parent/"root/state/active.sqlite").exists())
+        self.assertFalse((self.parent/"root/state/active.sqlite-wal").exists())
+        self.assertTrue((self.source/"state/active.sqlite-wal").exists())
+
+    def test_package_disposition_closure_uses_actual_candidate(self):
+        src=self.source/"var/lib/dpkg"
+        (src/"info").mkdir(parents=True)
+        (src/"status").write_bytes(b"Package: fixture\n")
+        (src/"info/fixture.list").write_text("/usr/bin/fixture\n")
+        candidate=self.top/"candidate"
+        shutil.copytree(self.source,candidate)
+        def check(excluded):
+            return base.verify_package_closure(self.source,candidate,[Path(excluded)],lambda:True,time.monotonic()+10)
+        self.assertTrue(check("/var/cache/disposable"))
+        with self.assertRaisesRegex(base.Deferred,"intersects package"):
+            check("/usr/bin/fixture")
+        (candidate/"var/lib/dpkg/status").write_bytes(b"different")
+        with self.assertRaisesRegex(base.Deferred,"status differs"):
+            check("/var/cache/disposable")
+
     def test_static_drift_retries_and_fails_closed(self):
         def unstable(args,guard,deadline):
             self.commands.append(args)
@@ -116,6 +157,15 @@ class BaseTests(unittest.TestCase):
     def test_custody_failure_precedes_base(self):
         with self.assertRaisesRegex(base.Deferred,"custody"):
             self.run_base(guard=lambda:False)
+        self.assertFalse(self.parent.exists())
+
+    def test_retained_symlink_cannot_depend_on_disposable(self):
+        (self.source/"state/link").symlink_to("/disposable/something")
+        with self.assertRaisesRegex(base.Deferred,"depends on an excluded"):
+            base.build(self.spec,root=self.parent/"root",firmware=self.parent/"firmware",
+                source_root=self.source,source_firmware=self.fw,exclusions=[Path("/disposable")],
+                mappings=[],enrollment=self.enrollment,source_identity=self.identity,
+                guard=lambda:True,deadline=time.monotonic()+60,capture_pin="a"*64,runner=self.copy_fixture)
         self.assertFalse(self.parent.exists())
 
     def test_unknown_special_object_not_silently_dropped(self):

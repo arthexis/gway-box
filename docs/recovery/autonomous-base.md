@@ -10,6 +10,7 @@ autonomous plan has `base_transfer: "single-use-private-v1"`,
   "schema_version": 1,
   "strategy": "local-system-v1",
   "native_sqlite": [],
+  "raw_sqlite_archives": [],
   "mutable_files": [],
   "runtime_ipc": [],
   "swap": [],
@@ -20,8 +21,12 @@ autonomous plan has `base_transfer: "single-use-private-v1"`,
 ```
 
 These illustrative limits and empty lists are not field approval. The
-operator's local policy must classify its actual additional native SQLite
-paths, small mutable file sets, runtime IPC and swap. Selected owner overlay
+operator's local policy may explicitly declare additional native SQLite
+paths, byte-preserved historical SQLite archives, small mutable file sets,
+runtime IPC and swap. A base traversal detects healthy SQLite headers in
+otherwise ordinary files, including filenames without a database extension;
+new databases are captured natively. Selected database sidecars are omitted
+with the database overlay rather than copied as stale auxiliary state. Selected owner overlay
 paths and reviewed disposable paths are derived from the authenticated
 selection, mapping and policy; extra resource paths are literal and not
 glob expressions. Unexpected special files fail rather than disappear.
@@ -37,7 +42,11 @@ verified source identity and enrolled candidate identity. The actual
 manifest is calculated by the coordinator, recorded in
 `generated-base.json`, and verified again during assembly. The original
 private base is moved into assembly, not copied. The final writer and
-offline candidate verification are unchanged and still mandatory.
+offline candidate verification are unchanged and still mandatory. When the
+policy excludes reviewed disposable paths, the generated assembled candidate
+rechecks exact dpkg status and package ownership lists and rejects an
+excluded package-owned path or retained symlink that depends on it. This
+is actual staged closure, not an externally predicted base hash.
 
 The dispatch review uses `base: null` with the same `base_capture`
 object. The review still has an explicit policy, selection, generation

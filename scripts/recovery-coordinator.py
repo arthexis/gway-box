@@ -316,11 +316,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 return (measured.get("initial_budget_verified") is True
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
+            selected_sqlite=tuple(row["path"] for binding in bindings.values() for row in binding["selectors"]
+                                  if row["kind"]=="sqlite" or (binding["id"]=="csms" and row["id"]=="active-store"))
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
-                capture_pin=review_sha256)
+                capture_pin=review_sha256,selected_sqlite=selected_sqlite)
             assembly.private_base_parent(base_root,base_firmware,workspace)
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
               "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
@@ -445,6 +447,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
             raise Deferred("sealed generation evidence unavailable")
         selected.verify_boot_closure(attempt/"assembly/root", attempt/"assembly/firmware", policy)
+        if autonomous and exclusions:
+            if assembly.base_capture.verify_package_closure(Path("/"),attempt/"assembly/root",
+                    exclusions,unmounted,deadline) is not True:
+                raise Deferred("generated candidate disposition closure unavailable")
         if direct:
             direct.verify_hooks(attempt/"assembly/root",deadline)
         if exclusions or client:

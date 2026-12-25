@@ -41,19 +41,19 @@ def path(value):
 
 def validate(spec):
     require(type(spec) is dict and set(spec) == {
-        "schema_version", "strategy", "native_sqlite", "mutable_files",
+        "schema_version", "strategy", "native_sqlite", "raw_sqlite_archives", "mutable_files",
         "runtime_ipc", "swap", "retries", "max_bytes", "max_inodes"},
         "exact base capture policy required")
     require(type(spec["schema_version"]) is int and spec["schema_version"] == 1
             and spec["strategy"] == "local-system-v1", "unsupported base capture strategy")
-    for name in ("native_sqlite", "mutable_files", "runtime_ipc", "swap"):
+    for name in ("native_sqlite", "raw_sqlite_archives", "mutable_files", "runtime_ipc", "swap"):
         rows = spec[name]
         require(type(rows) is list and len(rows) <= MAX_ITEMS
                 and all(type(p) is str for p in rows) and len(rows) == len(set(rows)),
                 "invalid base capture resource list")
         for row in rows:
             path(row)
-    rows = [path(p) for name in ("native_sqlite", "mutable_files", "runtime_ipc", "swap") for p in spec[name]]
+    rows = [path(p) for name in ("native_sqlite", "raw_sqlite_archives", "mutable_files", "runtime_ipc", "swap") for p in spec[name]]
     require(len(rows)<=MAX_ITEMS and sum(len(os.fsencode(p)) for p in rows)<=512*1024 and len(rows) == len(set(rows)) and not any(
         a != b and a in b.parents for a in rows for b in rows),
         "overlapping typed base capture resources")
@@ -203,6 +203,52 @@ def _rewrite_boot(root, firmware, enrollment, source_identity):
     cmdline.write_text(re.sub(r"(?<!\S)root=\S+", "root=PARTUUID="+ext["partuuid"], command, count=1))
 
 
+def verify_package_closure(source_root, candidate_root, exclusions, guard, deadline):
+    """Revalidate actual dpkg list ownership and candidate package inventory.
+
+    Independent from any predicted base digest. A disposition may not erase
+    package-owned data. The caller also verifies complete boot closure and
+    the full candidate's actual payload before writing media.
+    """
+    source_root,candidate_root=map(Path,(source_root,candidate_root))
+    roots=[path(str(p)) for p in exclusions]
+    if not roots:
+        return True
+    info=Path("var/lib/dpkg/info")
+    src=source_root/info;dst=candidate_root/info
+    require(src.resolve(strict=True)==src and dst.resolve(strict=True)==dst,
+            "package ownership closure unavailable")
+    source_names=sorted(p.name for p in src.glob("*.list"))
+    require(source_names and len(source_names)<=100_000
+            and source_names==sorted(p.name for p in dst.glob("*.list")),
+            "candidate package file-list inventory differs")
+    def read(p):
+        require(p.resolve(strict=True)==p and p.is_file() and not p.is_symlink()
+                and p.stat().st_size<=16*1024**2,"package ownership manifest unavailable")
+        before=_stamp(p)
+        with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME),"rb") as f:
+            data=f.read(16*1024**2+1)
+        require(len(data)<=16*1024**2 and _stamp(p)==before,"package ownership manifest changed")
+        return data
+    require(read(source_root/"var/lib/dpkg/status")==read(candidate_root/"var/lib/dpkg/status"),
+            "candidate package status differs")
+    last=0.0
+    for name in source_names:
+        require(time.monotonic()<deadline,"package ownership closure deadline exceeded")
+        if time.monotonic()-last>=5:
+            _check(guard,deadline);last=time.monotonic()
+        raw=read(src/name)
+        require(raw==read(dst/name),"candidate package file-list differs")
+        for line in raw.splitlines():
+            require(line.startswith(b"/"),"invalid package ownership record")
+            value=Path(os.fsdecode(line))
+            require(".." not in value.parts and
+                    not any(value==excluded or excluded in value.parents for excluded in roots),
+                    "reviewed disposition intersects package ownership")
+    _check(guard,deadline)
+    return True
+
+
 def _checkpoint(root, firmware, pin):
     """Read a sealed ownership record, never adopt arbitrary existing trees."""
     root,firmware=map(Path,(root,firmware))
@@ -298,7 +344,7 @@ def _remove_partial_file(root,dst):
 
 
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
-          enrollment, source_identity, guard, deadline, capture_pin, runner=_rsync):
+          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync):
     """Build privately during one admitted run; return only after stable copy.
 
     An existing partial is accepted only with the exact plan/inode checkpoint.
@@ -316,6 +362,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
                 "canonical source filesystem required")
     root_excluded={str(Path(p).relative_to("/")) for p in exclusions}
+    disposables={Path(p) for p in root_excluded}
     firmware_excluded=set()
     # Overlay destinations are known from the authenticated assembly mapping.
     for row in mappings:
@@ -323,13 +370,19 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         require(not relative.is_absolute() and relative!=Path(".") and ".." not in relative.parts,
                 "unsafe base overlay")
         (root_excluded if row["volume"]=="root" else firmware_excluded).add(str(relative))
-    typed=[path(p).relative_to("/") for name in ("native_sqlite","mutable_files","runtime_ipc","swap") for p in spec[name]]
+    typed=[path(p).relative_to("/") for name in ("native_sqlite","raw_sqlite_archives","mutable_files","runtime_ipc","swap") for p in spec[name]]
     require(not any(t==Path(e) or Path(e) in t.parents or t in Path(e).parents
                     for t in typed for e in root_excluded), "typed base resource overlaps reviewed exclusion/overlay")
     root_excluded.update(str(path(p).relative_to("/")) for name in ("native_sqlite","mutable_files","runtime_ipc","swap")
                          for p in spec[name])
+    sidecars=("-wal","-shm","-journal")
+    for p in selected_sqlite:
+        db=path(p).relative_to("/")
+        require(any(db==Path(e) or Path(e) in db.parents for e in root_excluded),
+                "selected SQLite database is not omitted by reviewed base mapping")
+        root_excluded.update(str(db)+suffix for suffix in sidecars)
     for p in spec["native_sqlite"]:
-        root_excluded.update(str(path(p+s).relative_to("/")) for s in ("-wal","-shm","-journal"))
+        root_excluded.update(str(path(p+s).relative_to("/")) for s in sidecars)
     # Keep ordinary directories as mount points; omit only their contents.
     for p in RUNTIME_DIRS:
         if p not in ("boot/firmware",):
@@ -347,6 +400,25 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         item=source_root/path(p).relative_to("/")
         require(item.is_file() and not item.is_symlink() and item.stat().st_size>0,
                 "reviewed swap file differs")
+    native={path(p).relative_to("/") for p in spec["native_sqlite"]}
+    archive={path(p).relative_to("/") for p in spec["raw_sqlite_archives"]}
+    def sqlite_header(item, info):
+        # SQLite pages are at least 512 bytes and power-of-two sized.
+        # Also check familiar extensions for malformed/zero-page files.
+        # Avoid opening every tiny ordinary file while still recognizing
+        # database payloads with arbitrary names.
+        if info.st_size<16 or (info.st_size%512 and item.suffix.lower() not in (".db",".sqlite",".sqlite3")):
+            return False
+        fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC)
+        with os.fdopen(fd,"rb") as stream:
+            require(os.path.samestat(os.fstat(stream.fileno()),info),"base source identity changed")
+            return stream.read(16)==b"SQLite format 3\0"
+    def verify_link(item,relative):
+        target=os.readlink(item)
+        # Lexical source namespace: never follow the live link.
+        value=Path(os.path.normpath("/"+str(relative.parent/target).lstrip("/"))).relative_to("/")
+        require(not any(value==p or p in value.parents for p in disposables),
+                "retained symlink depends on an excluded disposition")
     def scan_specials(src):
         dev=src.stat().st_dev
         exact={Path(p) for p in root_excluded if not p.endswith("/*")}
@@ -361,13 +433,24 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             relative=Path(directory).relative_to(src)
             dirs[:]=[name for name in dirs if relative/name not in exact
                      and relative/name not in contents and (Path(directory)/name).lstat().st_dev==dev]
+            for name in dirs:
+                item=Path(directory)/name
+                if item.is_symlink():verify_link(item,relative/name)
             for name in files:
                 rel=relative/name
                 if rel in exact:continue
-                info=(Path(directory)/name).lstat()
+                item=Path(directory)/name
+                info=item.lstat()
                 require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
                         "unclassified special object in base capture")
+                if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
+                if stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info):
+                    native.add(rel)
+                    require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
     scan_specials(source_root)
+    for rel in native:
+        root_excluded.add(str(rel))
+        root_excluded.update(str(rel)+suffix for suffix in sidecars)
     _check(guard, deadline)
     resumed=_make_pair(root,firmware,capture_pin)
     fs=os.statvfs(parent)
@@ -388,6 +471,24 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                 return
         raise Deferred("base source did not stabilize within reviewed retry bound")
     copy(source_root,root,root_excluded,False)
+    # Reconcile the actual static payload: a new database introduced after
+    # discovery must not slip through as an ordinary flat copy.
+    known=set(native)
+    scan_specials(root)
+    added=native-known
+    if added:
+        for rel in added:
+            live=source_root/rel
+            info=live.lstat()
+            require(stat.S_ISREG(info.st_mode) and sqlite_header(live,info),
+                    "base SQLite inventory changed during copy")
+            for suffix in ("",*sidecars):
+                _remove_partial_file(root,Path(str(root/rel)+suffix))
+                root_excluded.add(str(rel)+suffix)
+        copy(source_root,root,root_excluded,False)
+        known=set(native)
+        scan_specials(root)
+        require(native==known,"base SQLite inventory did not stabilize")
     copy(source_firmware,firmware,firmware_excluded,True)
     for rel in RUNTIME_DIRS:
         target=root/rel
@@ -409,8 +510,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if resumed:_remove_partial_file(root,dst)
         _copy_file(p,dst,guard,deadline)
     require(all(_stamp(p)==s for p,s in prior.items()), "mutable base set changed")
-    for p in spec["native_sqlite"]:
-        rel=path(p).relative_to("/")
+    for rel in sorted(native):
         if resumed:
             for suffix in ("","-wal","-shm","-journal"):_remove_partial_file(root,Path(str(root/rel)+suffix))
         _sqlite(source_root/rel,root/rel,guard,deadline)
