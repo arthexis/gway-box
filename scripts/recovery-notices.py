@@ -30,7 +30,7 @@ def _playback_groups(name, primary):
 
 
 class Episode:
-    """One instance per transaction. Only the admitted attempt may open a pipe."""
+    """One instance per transaction. Only a reviewed attempt may open a pipe."""
 
     def __init__(self):
         self.worker = None
@@ -39,10 +39,11 @@ class Episode:
         self.done = self.total = None
         self.next_sample = 0
 
-    def start(self, review):
+    def start(self, review, *, initial_phase="prepare"):
         if self.started or self.closed:
             return
         self.started = True
+        self.phase_name = initial_phase
         if os.environ.get("GWAY_BOX_LCD", "1") != "1":
             return
         try:
@@ -53,7 +54,7 @@ class Episode:
             episode = hashlib.sha256(("backup:" + review["request_id"]).encode()).hexdigest()[:32]
             self.worker = subprocess.Popen(
                 ["/usr/bin/python3", "-I", "-B", __file__, review["box_id"], episode,
-                 str(interval), str(time.monotonic())],
+                 str(interval), str(time.monotonic()), initial_phase],
                 user=user.pw_uid, group=user.pw_gid, cwd="/",
                 extra_groups=_playback_groups(review["selected_user"], user.pw_gid),
                 env={"PATH": "/usr/bin:/bin", "HOME": user.pw_dir,
@@ -140,13 +141,14 @@ def publish(node, episode, interval, elapsed, sample, send=local, *, start=False
         send("sound", "--event", "backup-" + event, "--source", "gway-box")
 
 
-def serve(fd, node, episode, interval, began, send=local, clock=time.monotonic):
+def serve(fd, node, episode, interval, began, send=local, clock=time.monotonic, initial_phase="prepare"):
     """Coalesce samples. EOF without a terminal transition lets the lease expire."""
     def emit(sample, start=False):
         publish(node, episode, interval, max(0, int(clock()-began)), sample, send, start=start)
 
-    sample = ("prepare", None, None)
-    emit(sample, start=True)
+    sample = (initial_phase, None, None)
+    started = initial_phase != "admission"
+    emit(sample, start=started)
     last_phase = sample[0]
     last = clock()
     pending = b""
@@ -163,11 +165,13 @@ def serve(fd, node, episode, interval, began, send=local, clock=time.monotonic):
                     emit(sample)
                     return
             continue
-        emit(sample)
+        new_start = not started and sample[0] != "admission"
+        emit(sample, start=new_start)
+        started = started or new_start
         last_phase, last = sample[0], clock()
 
 
 if __name__ == "__main__":
     if os.getuid() == 0:
         sys.exit(1)
-    serve(0, sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4]))
+    serve(0, sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), initial_phase=sys.argv[5] if len(sys.argv)>5 else "prepare")

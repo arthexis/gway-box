@@ -254,12 +254,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     # Keep the existing owner lease through a bounded compensation grace.
     # Work checks still use only the original deadline/window.
     restoration_deadline=deadline+RESTORATION_SECONDS
+    ledger=journal.Journal(state)
+    ledger.require_available(request)  # Read-only: never announce a replay.
+    episode.start(review, initial_phase="admission")
     budget=budget_factory(**review["budget"])
     initial=budget.observe(workspace,initial=True)
     if any(initial.get(k) is not True for k in ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")):
         raise Deferred("initial staging capacity not verified")
     workspace_binding=initial["staging_binding"]
-    ledger=journal.Journal(state)
     # All follow-up checks use frozen exact values, not caller-owned dictionaries.
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
@@ -318,7 +320,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 deadline=restoration_deadline))
             _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
             ledger.require_available(request)
-            episode.start(review)
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
@@ -434,7 +435,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 active.append(held)
                 try:
                     held.recheck()
-                    episode.start(review)
+                    episode.phase("prepare")
                     yield held
                     held.recheck()
                 finally:
