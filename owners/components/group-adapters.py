@@ -742,8 +742,8 @@ class Group:
                 "sqlite_sets": sets, **({"reconcile": self.reconcile} if self.system else {})}
 
 
-def build_authorities(bundle, *, runtime, profiles, site):
-    """Construct callbacks without consulting a service, file, or database."""
+def validate_profiles(bundle, *, runtime, profiles):
+    """Validate supported variants before invoking any private site builder."""
     require(set(profiles) == GROUPS and bundle["review"]["box_id"] == "gway-001")
     inventory = bundle["inventory"]
     runtime.supervisor.contract.order_groups(inventory, bundle["dependencies"])
@@ -786,6 +786,12 @@ def build_authorities(bundle, *, runtime, profiles, site):
         for hook in HOOKS[name]:
             require(callable(getattr(owner, hook, None)))
         checked[name] = members, requires, validate, owner
+    return checked
+
+
+def build_authorities(bundle, *, runtime, profiles, site):
+    """Construct callbacks without consulting a service, file, or database."""
+    checked = validate_profiles(bundle, runtime=runtime, profiles=profiles)
     sealed = {}
     return {name: Group(runtime, bundle, name, profile,
                         site(copy.deepcopy(bundle), group=name), sealed).callbacks()

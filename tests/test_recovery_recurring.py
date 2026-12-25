@@ -1,0 +1,352 @@
+"""Synthetic v21 -> installed daily/manual admission. No hardware or service calls."""
+from datetime import datetime, timedelta
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import test_recovery_dispatch_composer as fixtures
+
+migration = fixtures.c.load("migrate-recovery-contracts")
+c = migration.c
+installed = c.installed
+encode = c.runtime.supervisor.canonical_json
+A, B = fixtures.A, fixtures.B
+
+
+def site_source():
+    ordinary = """
+    def verify_services():
+        need(sha(f, lambda: None) == expected['sha256'])
+    def recheck():
+        need(time.time() < cfg['valid_until'] and time.time() >= cfg['valid_from'])
+        need(receipt['valid_until'] > time.time())
+"""
+    archive = """
+    def cfg():
+        need(value['valid_from'] <= time.time() < value['valid_until'])
+    def archive_boundary_recheck(self):
+        need(self.active and config['valid_from'] <= time.time() < config['valid_until'])
+"""
+    return "".join(f"def _box_group_{i}(bundle, *, group):"+(ordinary if i < 8 else archive)
+                   for i in range(9)).encode()
+
+
+class RecurringTests(unittest.TestCase):
+    def setUp(self):
+        fixture = fixtures.ComposeTests("test_offline_one_shot_is_dispatch_compatible_and_exclusive")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.directory = fixture.directory
+        self.now = fixture.now.replace(hour=18)
+        data = fixture.data
+        self.policy = data["policy"]
+        self.site = site_source()
+        fixture.review["site_sha256"] = c.raw_hash(self.site)
+        approval = json.loads(data["approval"])
+        members = {r["id"]: r["members"] for r in c.source_inputs()[0]["groups"]}
+        resources = {}
+        for row in approval["resources"]:
+            resources[row["id"]] = dict(binding=row["binding_sha256"])
+            row["owner_evidence_sha256"] = c.digest(resources[row["id"]])
+        self.expected = dict(sha256=A, path="/fixture/demo", manager="system", allowed=["active"])
+        self.contracts = {}
+        for row in approval["groups"]:
+            name = row["id"]
+            cfg = dict(group=name, selection=approval["selection_sha256"], valid_from=1, valid_until=2,
+                       resources={k: resources[k] for k in members[name]}, services={"demo": self.expected})
+            self.contracts[name] = cfg
+            self.save(name+".json", encode(cfg))
+            row["owner_restore_evidence_sha256"] = c.digest(cfg)
+        data["approval"] = encode(approval)
+        fixture.review["inputs"]["approval"] = c.raw_hash(data["approval"])
+        self.bundle = c.compose(fixture.review, data, fixture.now)
+        self.save("dispatch.json", encode(self.bundle))
+        self.save("site.py", self.site)
+        self.save("policy.json", self.policy)
+        self.old = c.digest(self.bundle)
+        self.modes = ["scheduled", "manual"]
+        result = migration.migrate(self.directory, self.old, self.modes, True)
+        self.pin = result["dispatch_sha256"]
+        pair = json.loads((self.directory/"recurring.draft.json").read_bytes())
+        self.raw = pair["recovery-dispatch.json"].encode()
+        self.document = json.loads(self.raw)
+        self.record = dict(schema_version=1, dispatch_sha256=self.pin, enabled=True,
+                           erase_enrollment_sha256=self.bundle["review"]["enrollment_sha256"],
+                           modes=self.modes, valid_from=1, valid_until=4102444800, revisions={})
+        self.read = patch.object(installed, "_read", side_effect=self.inputs)
+        self.read.start()
+        self.addCleanup(self.read.stop)
+
+    def inputs(self, path, **kwargs):
+        if path == installed.AUTHORIZATION:
+            return encode(self.record)
+        if path == installed.DISPATCH:
+            return self.raw
+        if path == installed.POLICY:
+            return self.policy
+        if path == installed.PROVIDER:
+            return c.source_inputs()[2]
+        raise AssertionError(path)
+
+    def save(self, name, raw):
+        path = self.directory/name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    def attempt(self):
+        return installed.Attempt(self.document, self.pin, "manual")
+
+    def test_preserve_private_history_and_reject_drift(self):
+        self.assertEqual(self.pin, migration.migrate(self.directory, self.old, self.modes)["dispatch_sha256"])
+        self.assertEqual(self.document["template"]["approval"], self.bundle["approval"])
+        self.assertEqual((self.directory/"site.py").read_bytes(), self.site)
+        self.assertEqual(migration.migrate_site(self.site).count(b"receipt['valid_until']"), 8)
+        with self.assertRaises(FileExistsError):
+            migration.migrate(self.directory, self.old, self.modes, True)
+        with self.assertRaises(ValueError):
+            migration.migrate_site(self.site.replace(b"time.time()", b"0", 1))
+        self.save("system-rebuild.json", b"{}")
+        with self.assertRaises(ValueError):
+            migration.migrate(self.directory, self.old, self.modes)
+
+    def test_installed_cycles_and_cleanup(self):
+        seen = []
+        def build(bundle, bindings, loader, check, pin):
+            attempt = loader
+            self.assertTrue(check())
+            for name, cfg in self.contracts.items():
+                self.assertTrue(attempt.contract(name, cfg))
+            seen.append(attempt)
+            return {}
+
+        with patch.object(installed.os, "getresuid", return_value=(0,0,0)), \
+             patch.object(installed, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))), \
+             patch.object(installed.socket, "gethostname", return_value=c.BOX), \
+             patch.object(installed, "_component_bytes"), patch.object(installed, "_remember"), \
+             patch.object(installed, "OPPORTUNITIES", self.directory), \
+             patch.object(installed, "_provider", side_effect=lambda raw, attempt: attempt), \
+             patch.object(installed, "_authorities", side_effect=build), \
+             patch.object(installed.systemd, "verify_legacy_inactive", return_value=True), \
+             patch.object(installed, "datetime", wraps=datetime) as clock, \
+             patch.object(c.runtime, "execute_recovery", side_effect=lambda **kw: kw["review"]):
+            requests = set()
+            for day, mode in enumerate(["scheduled", "manual", "scheduled", "manual"]):
+                clock.now.return_value = self.now + timedelta(days=day)
+                result = installed.run(self.pin, mode)
+                self.assertEqual(result["scheduled_date"], clock.now.return_value.date().isoformat())
+                requests.add(result["request_id"])
+                with self.assertRaisesRegex(ValueError, "replayed"):
+                    seen[-1].check()
+                if mode == "scheduled":
+                    with self.assertRaises(FileExistsError):
+                        installed.run(self.pin, mode)
+            self.assertEqual(len(requests), 4)
+            self.assertEqual(len(seen), 4)
+
+    def test_expiry_revocation_replay_and_wrong_medium(self):
+        attempt = self.attempt()
+        attempt.derive(self.policy, self.now)
+        with self.assertRaisesRegex(ValueError, "replayed"):
+            attempt.derive(self.policy, self.now)
+        with patch.object(installed.time, "monotonic", return_value=attempt.deadline):
+            with self.assertRaisesRegex(ValueError, "evidence-expired"):
+                attempt.check()
+        for key, value, code in [("enabled",False,"revoked"), ("valid_until",2,"authority-expired"),
+                                 ("erase_enrollment_sha256",A,"target-not-authorized"),
+                                 ("dispatch_sha256",A,"authority-invalid")]:
+            with patch.dict(self.record, {key:value}), self.assertRaisesRegex(ValueError,code):
+                attempt.check()
+
+    def test_deploy_requires_exact_owner_record_and_new_attempt(self):
+        name = "system-rebuild"
+        attempt = self.attempt()
+        attempt.derive(self.policy, self.now)
+        key = c.digest([name, "demo", self.expected])
+        with self.assertRaisesRegex(ValueError, "revision-unapproved"):
+            attempt.service(name, "demo", self.expected, B)
+        self.record["revisions"][key] = B
+        with self.assertRaisesRegex(ValueError, "authority-changed"):
+            attempt.check()
+        current = self.attempt()
+        current.derive(self.policy, self.now)
+        self.assertTrue(current.service(name, "demo", self.expected, B))
+        with self.assertRaisesRegex(ValueError, "revision-unapproved"):
+            current.service(name, "demo", self.expected, A)
+        with self.assertRaisesRegex(ValueError, "service-record-invalid"):
+            current.service(name, "other", self.expected, B)
+        self.record["revisions"][A] = B
+        with self.assertRaisesRegex(ValueError, "service-record-invalid"):
+            self.attempt()
+
+    def test_diagnostics_are_closed(self):
+        self.assertTrue(installed.public_reason(installed.Refused("owner-policy-revoked")).endswith("revoked"))
+        self.assertNotIn("private", installed.public_reason(installed.Refused("private")))
+        self.assertTrue(installed.public_reason(ValueError("no unique enrolled card")).endswith("wrong-target"))
+
+    def test_history_rejects_changed_scope_and_base_checkpoint_reuse(self):
+        template = self.document["template"]
+        template["plan"]["base_capture"] = {}
+        template.update(base_root="/stage/base-once-approved/root",
+                        base_firmware="/stage/base-once-approved/firmware")
+        paths = set()
+        for _ in range(2):
+            attempt = self.attempt()
+            bundle = attempt.derive(self.policy, self.now)
+            request = bundle["review"]["request_id"]
+            paths.add(bundle["base_root"])
+            self.assertEqual(bundle["base_root"], "/stage/base-once-approved-"+request+"/root")
+            saved = dict(dispatch_sha256=self.pin, authority_sha256=c.digest(self.record), bundle=bundle)
+            self.assertEqual(installed.verify_history(self.document, saved, self.pin, request), bundle)
+            bundle["base_root"] = template["base_root"]
+            with self.assertRaisesRegex(ValueError, "owner-contract-changed"):
+                installed.verify_history(self.document, saved, self.pin, request)
+        self.assertEqual(len(paths), 2)
+
+    def test_reobserve_exact_baseline_and_refuse_unknown(self):
+        audit = c.runtime.assembly.generation.audit
+        spec = dict(schema_version=1, source_node=c.BOX, scope="partial", generation="0"*32,
+                    resources=[dict(id="helper", owner="gway-box", category="backup-tools",
+                        stage="next-backup", kind="file-hash", selector={"path":"helper"}, disposition="required")])
+        identity = dict(machine_sha256=A, root_uuid="old-root", boot_uuid="old-boot",
+                        root_partuuid="old-root-part", boot_partuuid="old-boot-part")
+        (self.directory/"helper").write_text("synthetic")
+        tree = audit.Tree(self.directory, self.directory)
+        baseline = audit.capture(spec, tree, identity=identity, deadline=float("inf"))
+        evidence = dict(baseline=baseline)
+        (self.directory/"helper").write_text("new")
+        with patch.object(audit, "Tree", return_value=tree):
+            installed.refresh_baseline(evidence, "1"*32, float("inf"))
+            self.assertEqual(evidence["baseline"]["generation"], "1"*32)
+            self.assertNotEqual(evidence["baseline"]["resources"], baseline["resources"])
+            self.assertEqual(evidence["baseline_sha256"], audit.digest(evidence["baseline"]))
+            (self.directory/"helper").unlink()
+            with self.assertRaisesRegex(ValueError, "baseline-unavailable"):
+                installed.refresh_baseline(evidence, "2"*32, float("inf"))
+
+    def test_migrate_private_profile_and_pending_generation(self):
+        # Two native system databases and explicit charging client-only mode.
+        f = fixtures.groups.GroupTests("test_nine_groups_real_selected_stage_and_assembly_checks")
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.add_system_sqlite()
+        f.set_client_only_charging()
+        bundle = self.bundle
+        review, plan = bundle["review"], bundle["plan"]
+        policy = json.loads(f.policy)
+        policy["content"]["postgres_client_only"] = True
+        self.policy = encode(policy)
+        review["policy_sha256"] = c.raw_hash(self.policy)
+        self.save("policy.json", self.policy)
+        for field in ("inventory", "dependencies", "selection", "approval"):
+            bundle[field] = f.bundle[field]
+        # Graph ordering is private but the edges must match every real adapter.
+        bundle["dependencies"]["groups"].reverse()
+        bundle["selection"]["dependencies_sha256"] = c.digest(bundle["dependencies"])
+        approval = bundle["approval"]
+        approval["selection_sha256"] = c.digest(bundle["selection"])
+        groups = {row["id"]: row["members"] for row in bundle["inventory"]["groups"]}
+        resources = {}
+        for row in approval["resources"]:
+            resources[row["id"]] = dict(binding=row["binding_sha256"])
+            row["owner_evidence_sha256"] = c.digest(resources[row["id"]])
+        for row in approval["groups"]:
+            name = row["id"]
+            cfg = dict(group=name, selection=approval["selection_sha256"], valid_from=1, valid_until=2,
+                       resources={k: resources[k] for k in groups[name]})
+            self.save(name+".json", encode(cfg))
+            row["owner_restore_evidence_sha256"] = c.digest(cfg)
+        for field in ("inventory", "dependencies", "selection", "approval"):
+            review[field+"_sha256"] = plan[field+"_sha256"] = c.digest(bundle[field])
+        projection = review["budget"]["capacity_projection"]
+        projection["metadata_bytes"] = 250000
+        projection["resources"] = {k: projection["resources"]["csms"] for k in resources}
+        plan["mappings"] = f.bundle["plan"]["mappings"]
+        spec = dict(schema_version=1, source_node=c.BOX, generation=review["request_id"],
+                    scope="partial", resources=[])
+        rows = spec["resources"]
+        for mapping in plan["mappings"]:
+            binding = f.bindings[mapping["resource"]]
+            if binding["method"] in ("sqlite", "sqlite-discovery"):
+                selector = binding["selectors"][0]
+                path = selector["path"].lstrip("/")
+                mapping.update(source=selector["id"], destination=path)
+                rows.append(dict(id=binding["id"], owner=binding["owner"], category="databases",
+                                 stage="offline", kind="sqlite", selector={"path":path}, disposition="required"))
+        while len(rows) < 128:
+            key = "worktree-"+str(len(rows))
+            rows.append(dict(id=key, owner="fixture", category="worktrees", stage="offline",
+                             kind="git-head", selector={"path":key}, disposition="required"))
+        for i in range(87):
+            key = "observed-"+str(i)
+            (self.directory/key).write_text("fresh")
+            rows.append(dict(id=key, owner="fixture", category="backup-tools", stage="offline",
+                             kind="file-hash", selector={"path":key}, disposition="required"))
+        for i in range(12):
+            key = "excluded-"+str(i)
+            rows.append(dict(id=key, owner="fixture", category="excluded", stage="offline",
+                             kind="exclusion", selector={"path":key, "reason":"generated"}, disposition="excluded"))
+        baseline = dict(spec, spec_sha256=c.media.digest(spec), source_identity=dict(machine_sha256=A,
+            root_uuid="old-root", boot_uuid="old-boot", root_partuuid="old-root-part", boot_partuuid="old-boot-part"),
+            resources=[dict(row, expected=None if i < 128 else {"old":True}) for i,row in enumerate(rows)])
+        old_manifest = {p: A for p in c.package.RECOVERY_RUNTIME_FILES}
+        bundle["custody"]["runtime_manifest_sha256"] = c.media.digest(old_manifest)
+        review["owner_runtime_sha256"] = installed._runtime_pin(bundle)
+        plan.update(schema_version=2, generation_evidence=dict(baseline=baseline,
+            baseline_sha256=c.media.digest(baseline), runtime_manifest=old_manifest,
+            runtime_manifest_sha256=c.media.digest(old_manifest), parent_marker=None, parent_marker_sha256=None))
+        review["assembly_plan_sha256"] = c.digest(plan)
+        directory = self.directory/"review"
+        directory.mkdir(mode=0o700)
+        for path in self.directory.iterdir():
+            if path.name in {"site.py","policy.json"} | {name+".json" for name in groups}:
+                self.save("review/"+path.name, path.read_bytes())
+        self.save("review/dispatch.json", encode(bundle))
+        with patch.object(c,"source_inputs",side_effect=AssertionError):
+            result = migration.migrate(directory, c.digest(bundle), self.modes, True)
+        self.assertEqual((result["resources"], result["groups"]), (24, 9))
+        pair = json.loads((directory/"recurring.draft.json").read_bytes())
+        self.raw = pair["recovery-dispatch.json"].encode()
+        self.pin = self.record["dispatch_sha256"] = c.raw_hash(self.raw)
+        self.document = json.loads(self.raw)
+        template = self.document["template"]
+        for field in ("inventory", "dependencies", "selection", "approval"):
+            self.assertEqual(template[field], bundle[field])
+        manifest = template["plan"]["generation_evidence"]["runtime_manifest"]
+        self.assertEqual(len(manifest), 34)
+        self.assertEqual(c.media.digest(manifest), template["custody"]["runtime_manifest_sha256"])
+        self.assertNotEqual(manifest, old_manifest)
+        audit = c.runtime.assembly.generation.audit
+        tree = audit.Tree(self.directory, self.directory)
+        with patch.object(audit, "Tree", return_value=tree):
+            for day in (0, 1):
+                current = self.attempt().derive(self.policy, self.now+timedelta(days=day))
+                installed._validate(current, self.policy, c.source_inputs()[2], "manual")
+                data = current["plan"]["generation_evidence"]["baseline"]["resources"]
+                self.assertEqual([r["expected"] for r in data[:128]], [None]*128)
+                self.assertEqual(sum(r["disposition"]=="required" and bool(r["expected"]) for r in data), 87)
+                self.assertEqual(sum(r["disposition"]=="excluded" for r in data), 12)
+                self.assertNotIn("old", data[128]["expected"])
+            (self.directory/"observed-0").unlink()
+            with self.assertRaisesRegex(ValueError, "baseline-unavailable"):
+                self.attempt().derive(self.policy, self.now)
+        for row in bundle["inventory"]["resources"]:
+            if row["id"] == "lcd-event-history":
+                row["owner"] = "unsupported"
+        self.save("review/dispatch.json", encode(bundle))
+        with self.assertRaisesRegex(ValueError, "group evidence"):
+            migration.migrate(directory, c.digest(bundle), self.modes)
+
+    def test_migration_rejects_unsupported_dependency_and_new_resource(self):
+        import copy
+        for change in ("edge", "member"):
+            bundle = copy.deepcopy(self.bundle)
+            if change == "edge":
+                next(g for g in bundle["dependencies"]["groups"] if g["id"]=="artifact-recovery")["requires"].pop()
+            else:
+                resource = dict(bundle["inventory"]["resources"][0], id="extra")
+                bundle["inventory"]["resources"].append(resource)
+                bundle["inventory"]["groups"][0]["members"].append("extra")
+            self.save("dispatch.json", encode(bundle))
+            with self.assertRaisesRegex(ValueError, "group evidence"):
+                migration.migrate(self.directory, c.digest(bundle), self.modes)

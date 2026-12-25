@@ -45,27 +45,35 @@ def raw_hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def source_bytes(name):
+    path = ROOT / name
+    require(path.resolve(strict=True) == path and path.is_file())
+    with path.open("rb") as stream:
+        data = stream.read(installed.LIMIT + 1)
+    require(0 < len(data) <= installed.LIMIT)
+    return data
+
+
+def runtime_inputs(groups):
+    """Read reviewed checkout components once for both pins and validation."""
+    names = ["root", "media", "group-adapters", *("group-" + key for key in groups)]
+    parts = {name: source_bytes("owners/components/" + name + ".py") for name in names}
+    provider = source_bytes("owners/recovery-provider.py")
+    manifest = {name: raw_hash(source_bytes(name)) for name in package.RECOVERY_RUNTIME_FILES}
+    pins = dict(runtime_manifest_sha256=raw_hash(media.canonical(manifest)),
+                provider_sha256=raw_hash(provider),
+                public_components={name: raw_hash(raw) for name, raw in parts.items()})
+    return provider, pins, parts, manifest
+
+
 def source_inputs():
     """Commit to the checkout's public source without executing provider code."""
-    def read(name):
-        path = ROOT / name
-        require(path.resolve(strict=True) == path and path.is_file())
-        with path.open("rb") as stream:
-            data = stream.read(installed.LIMIT + 1)
-        require(0 < len(data) <= installed.LIMIT)
-        return data
-
-    inv, graph = (installed._parse(read("docs/recovery/gway-001." + kind + ".json"))
+    inv, graph = (installed._parse(source_bytes("docs/recovery/gway-001." + kind + ".json"))
                   for kind in ("resources", "dependencies"))
     order = runtime.supervisor.contract.order_groups(inv, graph)
     require(inv["box_id"] == BOX and len(order) == 9 and len(inv["resources"]) == 23)
-    names = ["root", "media", "group-adapters", *("group-" + key for key in order)]
-    parts = {name: raw_hash(read("owners/components/" + name + ".py")) for name in names}
-    provider = read("owners/recovery-provider.py")
-    manifest = {name: raw_hash(read(name)) for name in package.RECOVERY_RUNTIME_FILES}
-    pins = dict(inventory_sha256=digest(inv), dependencies_sha256=digest(graph),
-                runtime_manifest_sha256=raw_hash(media.canonical(manifest)),
-                provider_sha256=raw_hash(provider), public_components=parts)
+    provider, pins, _, _ = runtime_inputs(order)
+    pins.update(inventory_sha256=digest(inv), dependencies_sha256=digest(graph))
     return inv, graph, provider, pins
 
 
