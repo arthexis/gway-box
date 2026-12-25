@@ -412,6 +412,20 @@ class Group:
     def recheck(self):
         return self.check()
 
+    def prepare_archive_base(self, root, deadline, guard):
+        require(self.archive and self.admission is not None
+                and "base_capture" in self.bundle["plan"]
+                and Path(root) == Path(self.bundle["base_root"]))
+        deadline = min(deadline, self.deadline)
+        self.check()
+        prepare = getattr(self.admission, "prepare_archive_installation", None)
+        require(callable(prepare) and guard() is True
+                and prepare(root, deadline, guard) is True)
+        require(guard() is True)
+        self.check()
+        self.snapshot.verify_import_disabled(root)
+        return True
+
     def verify_dispositions(self, rows, deadline):
         # This proof is independently measured by the pinned system site
         # authority. A digest in the policy alone is not evidence of a

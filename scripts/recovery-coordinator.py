@@ -59,6 +59,18 @@ def _proof(held, pins, flags):
     return value
 
 
+def _prepare_archive_base(root, bindings, base_root, deadline, guard):
+    # Only a reviewed archive-only Kindle binding can invoke this fixed
+    # owner callback; no configuration-selected code or arbitrary command.
+    if bindings.get("kindle-state", {}).get("kindle_disposition") != "archive-only-v1":
+        return
+    prepare = getattr(root, "prepare_archive_base", None)
+    if not callable(prepare) or guard() is not True or prepare(base_root, deadline, guard) is not True:
+        raise Deferred("autonomous archive base preparation unavailable")
+    if guard() is not True:
+        raise Deferred("archive base custody unavailable")
+
+
 def _observe(deadline):
     result = subprocess.run(
         ["/usr/bin/lsblk", "--json", "--bytes", "--tree", "--output",
@@ -324,6 +336,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
                 capture_pin=review_sha256,selected_sqlite=selected_sqlite)
             assembly.private_base_parent(base_root,base_firmware,workspace)
+            _prepare_archive_base(root,bindings,base_root,deadline,base_guard)
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
               "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
         base_seal=digest(base)

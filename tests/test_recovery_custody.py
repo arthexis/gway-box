@@ -37,6 +37,14 @@ class GuardTests(unittest.TestCase):
         self.review = self.bundle["review"]
         self.custody = self.bundle["custody"]
 
+    def test_generation_machine_id_normalization_matches_audit(self):
+        raw = b"0123456789abcdef0123456789abcdef"
+        self.assertEqual(root._machine_digest(raw + b"\n", True), hashlib.sha256(raw).hexdigest())
+        self.assertEqual(root._machine_digest(raw, True), hashlib.sha256(raw).hexdigest())
+        self.assertEqual(root._machine_digest(raw + b"\n", False), hashlib.sha256(raw + b"\n").hexdigest())
+        with self.assertRaises(ValueError):
+            root._machine_digest(raw + b"\nextra", True)
+
     def test_review_binds_per_volume_capacity_and_blocks_prior_alias(self):
         dispatch.installed._custody_review(self.bundle)
         digest = dispatch.installed._runtime_pin(self.bundle)

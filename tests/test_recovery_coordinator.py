@@ -299,6 +299,21 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue((attempt/"generated-base.json").is_file())
         self.assertTrue((attempt/"base-handoff-intent.json").is_file())
 
+    def test_archive_base_callback_is_only_for_reviewed_archive(self):
+        from types import SimpleNamespace
+        root, path, deadline = SimpleNamespace(), self.workspace/"base", time.monotonic()+30
+        c._prepare_archive_base(root, {}, path, deadline, lambda: True)
+        binding={"kindle-state":{"kindle_disposition":"archive-only-v1"}}
+        with self.assertRaisesRegex(ValueError, "archive base preparation"):
+            c._prepare_archive_base(root,binding,path,deadline,lambda:True)
+        observed=[]
+        root.prepare_archive_base=lambda p,d,g: observed.append((p,d,g())) is None
+        c._prepare_archive_base(root,binding,path,deadline,lambda:True)
+        self.assertEqual(observed,[(path,deadline,True)])
+        with self.assertRaisesRegex(ValueError, "archive base preparation"):
+            c._prepare_archive_base(root,binding,path,deadline,lambda:False)
+        self.assertEqual(len(observed),1)
+
     def test_autonomous_wrong_target_never_generates_or_writes(self):
         _,builder=self.enable_autonomous_base()
         self.observation["blockdevices"][-1]["serial"]="other"
