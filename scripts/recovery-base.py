@@ -217,24 +217,31 @@ def _rewrite_boot(root, firmware, enrollment, source_identity):
     cmdline.write_text(re.sub(r"(?<!\S)root=\S+", "root=PARTUUID="+ext["partuuid"], command, count=1))
 
 
+def verify_source_closure(source_root, exclusions, guard, deadline):
+    return _package_closure(Path(source_root), None, exclusions, guard, deadline)
+
+
 def verify_package_closure(source_root, candidate_root, exclusions, guard, deadline):
+    return _package_closure(Path(source_root), Path(candidate_root), exclusions, guard, deadline)
+
+
+def _package_closure(source_root, candidate_root, exclusions, guard, deadline):
     """Revalidate actual dpkg list ownership and candidate package inventory.
 
     Independent from any predicted base digest. A disposition may not erase
     package-owned data. The caller also verifies complete boot closure and
     the full candidate's actual payload before writing media.
     """
-    source_root,candidate_root=map(Path,(source_root,candidate_root))
-    roots=[path(str(p)) for p in exclusions]
+    roots={path(str(p)) for p in exclusions}
     if not roots:
         return True
     info=Path("var/lib/dpkg/info")
-    src=source_root/info;dst=candidate_root/info
-    require(src.resolve(strict=True)==src and dst.resolve(strict=True)==dst,
+    src=source_root/info;dst=candidate_root/info if candidate_root else None
+    require(src.resolve(strict=True)==src and (dst is None or dst.resolve(strict=True)==dst),
             "package ownership closure unavailable")
     source_names=sorted(p.name for p in src.glob("*.list"))
     require(source_names and len(source_names)<=100_000
-            and source_names==sorted(p.name for p in dst.glob("*.list")),
+            and (dst is None or source_names==sorted(p.name for p in dst.glob("*.list"))),
             "candidate package file-list inventory differs")
     def read(p):
         require(p.resolve(strict=True)==p and p.is_file() and not p.is_symlink()
@@ -244,7 +251,8 @@ def verify_package_closure(source_root, candidate_root, exclusions, guard, deadl
             data=f.read(16*1024**2+1)
         require(len(data)<=16*1024**2 and _stamp(p)==before,"package ownership manifest changed")
         return data
-    require(read(source_root/"var/lib/dpkg/status")==read(candidate_root/"var/lib/dpkg/status"),
+    status=read(source_root/"var/lib/dpkg/status")
+    require(dst is None or status==read(candidate_root/"var/lib/dpkg/status"),
             "candidate package status differs")
     last=0.0
     for name in source_names:
@@ -252,12 +260,12 @@ def verify_package_closure(source_root, candidate_root, exclusions, guard, deadl
         if time.monotonic()-last>=5:
             _check(guard,deadline);last=time.monotonic()
         raw=read(src/name)
-        require(raw==read(dst/name),"candidate package file-list differs")
+        require(dst is None or raw==read(dst/name),"candidate package file-list differs")
         for line in raw.splitlines():
             require(line.startswith(b"/"),"invalid package ownership record")
             value=Path(os.fsdecode(line))
             require(".." not in value.parts and
-                    not any(value==excluded or excluded in value.parents for excluded in roots),
+                    value not in roots and roots.isdisjoint(value.parents),
                     "reviewed disposition intersects package ownership")
     _check(guard,deadline)
     return True

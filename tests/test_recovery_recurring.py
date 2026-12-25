@@ -201,6 +201,102 @@ class RecurringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             migration.migrate(self.directory, pin, self.modes)
 
+    def test_isolated_export_pack_is_attempt_local(self):
+        source = b"""
+def exports():
+    need(cfg['executables'][str(module/'ocpp_csms/export_contract.py')] == sha(module/'ocpp_csms/export_contract.py',guard))
+    need(hashlib.file_digest(pack,'sha256').hexdigest()==cfg['csms_package_sha256'])
+    argv = ['/usr/bin/bwrap','--unshare-all','--clearenv','--uid','65534','--gid','65534','--cap-drop','ALL']
+"""
+        self.assertIn(b"_box_attempt.export_snapshot", migration.durable_scopes(source))
+        with self.assertRaises(ValueError):
+            migration.durable_scopes(source.replace(b"65534", b"0"))
+        for current, other in ((A,B), (B,A)):
+            attempt = self.attempt()
+            attempt.derive(self.policy, self.now)
+            module = Path("/fixture")
+            attempt.observed[module/"ocpp_csms/export_contract.py"] = current
+            self.assertTrue(attempt.export_snapshot(module, current))
+            with self.assertRaisesRegex(ValueError, "resource-changed"):
+                attempt.export_snapshot(module, other)
+
+    def test_candidate_interpreter_uses_running_authority_only(self):
+        prior = migration.migrate_site(self.site)
+        check = f"""
+    def offline(root, guard):
+        python = root/'usr/bin/python3.11'
+        need(sha(python, guard) == '{A}')
+        need(sha(bridge, guard) == '{B}')
+        need(receipt['valid_until'] > time.time())
+"""
+        check += """
+    def exports():
+        need(sha(module, guard) == expected)
+"""
+        result = migration.migrate_site(prior+check.encode(), recurring=True)
+        lines = migration.review_gates(result)
+        for key in ("interpreter", "remaining_literal", "export_comparison"):
+            self.assertEqual(len(lines[key]), 1)
+        self.assertNotIn(B, str(lines))
+        self.assertIn(b"sha(python, guard) == _box_attempt.interpreter_digest(python)", result)
+        self.assertIn(f"sha(bridge, guard) == '{B}'".encode(), result)
+        self.assertIn(b"receipt['valid_until'] > time.time()", result)
+        attempt = self.attempt()
+        attempt.derive(self.policy, self.now)
+        with self.assertRaisesRegex(ValueError, "interpreter-unverified"):
+            attempt.interpreter_digest(Path("/fake/other"))
+
+    def test_durable_measured_site_across_days(self):
+        prior = migration.migrate_site(self.site).replace(b"    def verify_services():", b"""
+    def disposition_proof(item):
+        need(item['source_closure_reviewed'] is True and item['valid_until'] > time.time())
+        need(item['dependency_scan_verified'] is True)
+    def verify_services():""").replace(b"        rows = []", b"""
+        record = cfg['client_only_consumers']
+        need(record['complete'] is True and record['valid_until'] > time.time() and record['rows'])
+        rows = []""").replace(b"return validate_identity,", b"return disposition_proof,")
+        migrated = migration.migrate_site(prior, recurring=True)
+        self.assertEqual(migrated.count(b"_box_attempt.review_scope("), 16)
+        self.assertEqual(migrated.count(b"receipt['valid_until'] > time.time()"), 8)
+        with self.assertRaises(ValueError):
+            migration.migrate_site(prior.replace(b" > time.time()", b" > 0", 1), recurring=True)
+        consumers = dict(valid_until=2, complete=True, rows=[
+            dict(id="app", path="/config", reviewed_no_local_server=True)])
+        reviewed = dict(source_closure_reviewed=True, offline_closure_verified=False,
+                        valid_until=2, dependency_scan_verified=True)
+        rows = [dict(path=f"/home/u{i}/"+suffix, reason=reason, evidence_sha256=A)
+                for i in range(4) for suffix, reason in installed.selected.HOME_SUFFIXES.items()]
+        base = installed.coordinator.assembly.base_capture
+        audit = installed.selected.audit
+        with patch.object(base, "verify_source_closure", return_value=True) as scan, \
+             patch.object(audit, "Tree"), patch.object(audit, "postgres_client",
+             return_value={"client_only": True}) as role:
+            for day in (0, 1, 30):
+                attempt = self.attempt()
+                attempt.derive(self.policy, self.now+timedelta(days=day))
+                attempt.content.update(dispositions=rows, postgres_client_only=True)
+                attempt.bundle["plan"]["base_capture"] = {"strategy":"local-system-v1"}
+                env = dict(_box_attempt=attempt, need=self.assertTrue, P=Path,
+                           cfg={"client_only_consumers":consumers}, candidate=None)
+                exec(migrated, env)
+                disposition, _, client = env["_box_group_0"]({}, group="fixture")
+                for row in rows:
+                    disposition(dict(reviewed, **row))
+                with patch.object(attempt, "resource", return_value=str(day)):
+                    self.assertEqual(client(None, None, lambda: None), [["app", str(day)]])
+            self.assertEqual(scan.call_count, 3)
+            with self.assertRaisesRegex(ValueError, "disposition-review-invalid"):
+                disposition(dict(reviewed, revoked=True))
+            with self.assertRaisesRegex(ValueError, "disposition-review-invalid"):
+                disposition(dict(reviewed, dependency_scan_verified=False))
+            role.return_value = {"client_only":False}
+            with self.assertRaisesRegex(ValueError, "client-role-unverified") as error:
+                client(None, None, lambda: None)
+            self.assertEqual(installed.public_reason(error.exception), "installed-recovery-client-role-unverified")
+            attempt.closed = True
+            with self.assertRaisesRegex(ValueError, "replayed"):
+                disposition(reviewed)
+
     def test_upgrade_measured_client_proof_uses_anchored_reader(self):
         old = self.site
         for _, before, after in migration.RULES:

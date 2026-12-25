@@ -120,6 +120,11 @@ class BaseTests(unittest.TestCase):
         shutil.copytree(self.source,candidate)
         def check(excluded):
             return base.verify_package_closure(self.source,candidate,[Path(excluded)],lambda:True,time.monotonic()+10)
+        self.assertTrue(base.verify_source_closure(self.source, [Path("/var/cache/disposable")],
+                                                   lambda: True, time.monotonic()+10))
+        with self.assertRaisesRegex(base.Deferred, "intersects package"):
+            base.verify_source_closure(self.source, [Path("/usr/bin/fixture")],
+                                       lambda: True, time.monotonic()+10)
         self.assertTrue(check("/var/cache/disposable"))
         with self.assertRaisesRegex(base.Deferred,"intersects package"):
             check("/usr/bin/fixture")
