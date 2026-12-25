@@ -43,7 +43,7 @@ class Episode:
         if self.started or self.closed:
             return
         self.started = True
-        if os.environ.get("GWAY_BOX_LCD") != "1":
+        if os.environ.get("GWAY_BOX_LCD", "1") != "1":
             return
         try:
             interval = int(os.environ.get("GWAY_BOX_LCD_SECONDS", "30"))
