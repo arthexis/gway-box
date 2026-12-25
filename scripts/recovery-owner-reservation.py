@@ -16,6 +16,7 @@ import pwd
 import re
 import secrets
 import sqlite3
+import sys
 import stat
 import time
 
@@ -25,6 +26,45 @@ REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 
 class Deferred(ValueError):
     """An existing owner scope, state or proof could not be held."""
+
+
+# A closed vocabulary shared by the private receipt and the socket.
+GROUP = "remote-agentops"
+PHASES = frozenset({"prepare", "acquire", "verify", "held", "release"})
+REASONS = frozenset({"identity", "operator-busy", "gate-busy", "ledger", "executor-units",
+    "typed-broker", "legacy-dispatchers", "remote-unready", "module-unavailable",
+    "owner-busy", "owner-evidence", "scope-lost", "deadline", "uncertain", "unavailable"})
+
+
+def diagnosis(exc, phase):
+    reason = getattr(exc, "owner_reason", None)
+    if type(reason) is not str or reason not in REASONS:
+        if isinstance(exc, ImportError):
+            reason = "module-unavailable"
+        elif isinstance(exc, BlockingIOError):
+            reason = "owner-busy"
+        elif isinstance(exc, TimeoutError):
+            reason = "deadline"
+        elif type(exc) is Deferred and exc.args == ("operator deployment lock busy",):
+            reason = "operator-busy"
+        elif type(exc) is Deferred and exc.args == ("Remote admission gate busy",):
+            reason = "gate-busy"
+        elif isinstance(exc, ValueError):
+            reason = "owner-evidence"
+        else:
+            reason = "unavailable"
+    return dict(group=GROUP, phase=phase, reason=reason)
+
+
+def remote_reason(status):
+    # A second observation can explain refusal but never authorizes entry.
+    checks = status.get("checks", {})
+    if checks.get("ledger") is not True:
+        return "ledger"
+    for key in ("executor_units", "typed_broker", "legacy_dispatchers"):
+        if checks.get(key) is False:
+            return key.replace("_", "-")
+    return "remote-unready"
 
 
 def _load_local(name):
@@ -165,9 +205,9 @@ def _hold(*, state_fd, state_check, operator_check, jobs, owner_scope,
 
         check_active()
 
-        def finish(outcome):
+        def finish(outcome, detail=None):
             check_active()
-            _write_new(state_fd, terminal, {**intent, "finished_ns": time.time_ns(),
+            _write_new(state_fd, terminal, {**intent, **(detail or {}), "finished_ns": time.time_ns(),
                                             "outcome": outcome, "backup_admitted": False})
             check_active()
             os.unlink("active.json", dir_fd=state_fd)
@@ -187,15 +227,17 @@ def _hold(*, state_fd, state_check, operator_check, jobs, owner_scope,
         # marker. A definite false means no gate was acquired by this caller.
         acquired = jobs.try_freeze_idle_for_maintenance(token)
         if acquired is False:
-            finish("deferred-owner-busy")
+            finish("deferred-owner-busy", dict(group=GROUP, phase="acquire", reason="gate-busy"))
             raise Deferred("Remote admission gate busy")
         if acquired is not True:
             raise Deferred("Remote gate acquisition unknown")
         entered = False
         released = False
         scope = None
+        phase = "acquire"
         try:
             with owner_scope(token) as proof:
+                phase = "verify"
                 def check():
                     check_active()
                     if jobs.maintenance_gate_idle(token) is not True:
@@ -217,13 +259,15 @@ def _hold(*, state_fd, state_check, operator_check, jobs, owner_scope,
                     released = True
                 finally:
                     scope._close()
-        except BaseException:
+        except BaseException as exc:
             if not entered:
                 # No stage was called. It is safe to thaw our exact idle
                 # gate if all local bindings still pass; no owner effects
                 # were started by the caller. Any uncertainty remains held.
                 release()
-                finish("deferred-owner-scope")
+                detail = diagnosis(exc, phase)
+                finish("deferred-owner-scope", detail)
+                exc.owner_phase = phase
             raise
         if not released:
             raise Deferred("owner release not established")
@@ -257,6 +301,14 @@ def hold_selected_owner(*, request_id, policy_sha256, selection_sha256):
     state_path = home / ".local/state/gway-box-owner-reservation"
     operator_path = home / ".local/state/gway-remote"
     owner_root = home / ".local/share/gway-agent-ops"
+    def selected_release():
+        paths = [Path(p) for p in sys.path if Path(p).is_relative_to(owner_root/"releases")]
+        if paths:
+            current = (owner_root/"current").resolve(strict=True)
+            expected = current/"lib"/("python%d.%d" % sys.version_info[:2])/"site-packages"
+            if paths != [expected] or current.parent != owner_root/"releases":
+                raise ImportError("selected owner release changed")
+        return True
     ledger = identity.state_dir(user) / "jobs.sqlite3"
     # The live adapter must never initialize a missing owner ledger.
     info = ledger.lstat()
@@ -303,11 +355,18 @@ def hold_selected_owner(*, request_id, policy_sha256, selection_sha256):
                     st = operator_path.lstat()
                     return (operator_path.resolve(strict=True) == operator_path
                             and stat.S_ISDIR(st.st_mode)
-                            and (st.st_dev, st.st_ino) == operator_original and check_operator())
+                            and (st.st_dev, st.st_ino) == operator_original and check_operator() and selected_release())
+                @contextmanager
                 def scope(token):
-                    return gate.owner_scope_fixture(token, jobs=jobs,
-                                  dispatch_root=owner_root / "dispatch",
-                                  background_root=owner_root / "background")
+                    try:
+                        with gate.owner_scope_fixture(token, jobs=jobs,
+                                dispatch_root=owner_root / "dispatch",
+                                background_root=owner_root / "background") as proof:
+                            yield proof
+                    except ValueError as exc:
+                        if exc.args in (("managed Remote scope not ready",), ("managed Remote scope changed",)):
+                            exc.owner_reason = remote_reason(gate.maintenance_scope_status(token, jobs=jobs))
+                        raise
                 with _hold(state_fd=state_fd, state_check=state_check,
                            operator_check=operator_check, jobs=jobs, owner_scope=scope,
                            request_id=request_id, policy_sha256=policy_sha256,

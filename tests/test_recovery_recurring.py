@@ -201,6 +201,23 @@ class RecurringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             migration.migrate(self.directory, pin, self.modes)
 
+    def test_refresh_matches_only_exact_prior_bridge_guards(self):
+        key = "scripts/recovery-owner-bridge.py"
+        site = "".join(f"def _box_group_{i}():\n    need(sha(bridge,lambda:None)=='{A}')\n"
+                       for i in range(8)).encode()+b"def _box_group_8(): pass\n"
+        updated = migration.refresh_bridge(site, {key:A}, {key:B})
+        self.assertEqual(updated, site.replace(A.encode(), B.encode()))
+        for invalid in (site.replace(A.encode(), B.encode(), 1), site+A.encode(),
+                        site.replace(b"bridge", b"other", 1)):
+            with self.assertRaises(ValueError):
+                migration.refresh_bridge(invalid, {key:A}, {key:B})
+
+    def test_owner_codes_never_forward_raw_errors(self):
+        error = installed.coordinator.bridge.OwnerFailure
+        self.assertEqual(installed.public_reason(error("acquire", "typed-broker")),
+                         "installed-recovery-remote-agentops-acquire-typed-broker")
+        self.assertNotIn("private", installed.public_reason(error("acquire", "/private")))
+
     def test_isolated_export_pack_is_attempt_local(self):
         source = b"""
 def exports():

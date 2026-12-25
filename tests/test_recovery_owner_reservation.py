@@ -142,6 +142,17 @@ class ReservationTests(unittest.TestCase):
         self.assertEqual(self.jobs.thaws, 1)
         self.assertFalse((self.state / "active.json").exists())
 
+        receipt = json.loads((self.state / ("receipt-" + self.request + ".json")).read_text())
+        self.assertEqual((receipt["group"], receipt["phase"], receipt["reason"]),
+                         ("remote-agentops", "acquire", "owner-busy"))
+
+    def test_remote_refusals_stay_closed(self):
+        checks = dict(ledger=True, executor_units=True, typed_broker=False, legacy_dispatchers=True)
+        self.assertEqual(reservation.remote_reason(dict(checks=checks)), "typed-broker")
+        self.assertEqual(reservation.remote_reason(dict(checks={})), "ledger")
+        checks["typed_broker"] = True
+        self.assertEqual(reservation.remote_reason(dict(checks=checks)), "remote-unready")
+
     def test_exception_after_stage_entry_retains_marker_and_gate(self):
         with self.assertRaises(RuntimeError):
             with self.hold():
