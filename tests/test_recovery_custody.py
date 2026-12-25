@@ -233,6 +233,34 @@ class GuardTests(unittest.TestCase):
             media._check_capacity(runtime, self.bundle, paths, projection, owner)
         self.assertEqual(previous.read_bytes(), b"changed")
 
+    def test_disposable_capacity_does_not_walk_or_hash_old_content(self):
+        paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
+        old = paths["root"]/"unrelated"
+        old.write_bytes(b"not a previous backup")
+        self.custody.update(prior_format="disposable-target-v1", prior_mount=None, prior_enrollment=None)
+        self.review.update(disposable_target=True, single_reader=True, prior_generation_sha256=None)
+        dispatch.installed._custody_review(self.bundle)
+        owner = SimpleNamespace(disposable=True)
+        with patch.object(runtime.card,"replacement_digest",side_effect=AssertionError("old hash forbidden")), patch.object(media,"_volume",side_effect=AssertionError("old walk forbidden")):
+            media._check_capacity(runtime,self.bundle,paths,self.custody["target_projection"],owner)
+        self.assertTrue(old.exists())
+        self.review["prior_generation_sha256"] = "f"*64
+        with self.assertRaises(ValueError):
+            dispatch.installed._custody_review(self.bundle)
+
+    def test_disposable_clear_removes_entries_without_opening_files(self):
+        path = self.fixture.w.dst_root
+        old = path/"old"
+        old.write_bytes(b"old")
+        fifo=path/"fifo"
+        os.mkfifo(fifo)
+        (path/"lost+found").mkdir()
+        (path/"lost+found"/"orphan").write_bytes(b"discardable")
+        number=media._number(path.stat().st_dev)
+        media._volume(path,number,lambda:None,remove=True,allow_special=True,disposable=True)
+        self.assertEqual(list(path.iterdir()),[path/"lost+found"])
+        self.assertFalse(any((path/"lost+found").iterdir()))
+
     def test_occupied_and_too_small_candidate(self):
         paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
         projection = self.custody["target_projection"]

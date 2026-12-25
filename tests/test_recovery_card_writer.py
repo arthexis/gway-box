@@ -157,6 +157,68 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_write()
 
+    def disposable(self):
+        self.pins["prior_generation_sha256"] = None
+        self.witness.update(prior_generation_sha256=None, prior_device_number=None,
+                            disposable_target=True, disposable_target_authorized=True,
+                            single_reader_authorized=True, post_prepare_capacity_verified=True)
+        old = self.dst_root / "obsolete"
+        old.write_bytes(b"irrelevant former data")
+        def prepare(pin, check, deadline):
+            self.assertEqual(pin, self.pins["enrollment_sha256"])
+            self.assertTrue((self.state / ("candidate-" + self.pins["request_id"]) / "intent.json").is_file())
+            check()
+            old.unlink(missing_ok=True)
+        self.proof.prepare_disposable = prepare
+        return old
+
+    def write_disposable(self):
+        return writer._write_candidate(self.state,self.root,self.firmware,self.dst_root,self.dst_fw,
+                    enrollment=self.media,pins=self.pins,
+                    partition_device_numbers=("8:1","8:2"),protected_device_numbers=("179:2","8:9"),
+                    prior_devno=None,proof=self.proof,timeout=20,reserve_bytes=1,reserve_inodes=1,
+                    mount_rows=lambda:[],copy=self.copy,sync=self.sync,single_reader=True,disposable_target=True)
+
+    def test_disposable_no_prior_no_old_content_hash(self):
+        old = self.disposable()
+        with patch.object(writer,"replacement_digest",side_effect=AssertionError("old content hash forbidden")):
+            outcome = self.write_disposable()
+        self.assertFalse(old.exists())
+        self.assertTrue(outcome["disposable_target"])
+        self.assertIsNone(outcome["prior_generation_sha256"])
+        self.assertFalse(outcome["prior_generation_preserved"])
+        self.assertEqual(outcome["status"],"candidate-filesystems-verified")
+
+    def test_disposable_missing_authority_no_write(self):
+        old = self.disposable()
+        self.witness["disposable_target_authorized"] = False
+        with self.assertRaises(writer.Deferred):
+            self.write_disposable()
+        self.assertTrue(old.exists())
+        self.assertFalse(self.effects)
+        self.assertFalse(any(self.state.iterdir()))
+
+    def test_disposable_wrong_target_no_write(self):
+        old = self.disposable()
+        self.witness["partition_device_numbers"] = ("8:7","8:8")
+        with self.assertRaises(writer.Deferred):
+            self.write_disposable()
+        self.assertTrue(old.exists())
+        self.assertFalse(self.effects)
+
+    def test_disposable_interrupted_clear_retains_intent_no_replay(self):
+        old = self.disposable()
+        def fail(*args):
+            old.unlink()
+            raise OSError("interrupted")
+        self.proof.prepare_disposable = fail
+        with self.assertRaises(OSError):
+            self.write_disposable()
+        self.assertFalse(self.effects)
+        self.assertFalse((self.state/("candidate-"+self.pins["request_id"])/"receipt.json").exists())
+        with self.assertRaises(FileExistsError):
+            self.write_disposable()
+
     def test_existing_target_preserved(self):
         old=self.dst_root/"old-good"
         old.write_text("previous")

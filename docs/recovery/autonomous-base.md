@@ -87,3 +87,25 @@ same-filesystem staging parent; it does not materialize a base. Reviewed IPC
 omissions are rechecked during capture and at the later custody boundaries.
 A missing task namespace is ignored only for a positively exited task, not
 for living tasks that are unreadable or uncertain.
+
+### Explicit disposable target (no prior backup required)
+
+A complete independent backup must be possible on first use, or after a former
+backup is lost. The reviewed instance may set custody `prior_format` to
+`disposable-target-v1`, with null `prior_mount` and `prior_enrollment`,
+single-reader policy (no previous-generation preservation), and a null
+`prior_generation_sha256`. The composer binds `disposable_target: true` to the
+exact run and enrollment. Other modes retain their existing prior/replacement
+proof requirements. No prior hash is fabricated and no prior is preserved or
+promoted in this mode.
+
+The target identity, device/partition numbers, protected boot disks, disk
+sequence, all mount namespaces, health checks, capacity, and operator
+authorization are checked in the held boundary. Capacity is assessed without
+opening, hashing or traversing old files. Only after the durable writer intent
+may the held owner clear the explicitly disposable volume, using no-follow
+directory-relative unlink operations; actual empty capacity is then verified
+before copying. New-candidate byte and metadata manifests, owner recovery
+checks, offline verification and lack of physical boot evidence are unchanged.
+An interrupted clear or write retains the intent and will not be retried
+automatically.

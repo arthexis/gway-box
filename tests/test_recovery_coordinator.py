@@ -181,6 +181,12 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(pin, pins["replacement_sha256"])
                 (self.w.dst_root/"previous").unlink()
             proof.prepare_replacement = prepare
+        if guard is not None and pins.get("disposable_target") is True:
+            def prepare(pin, check, limit):
+                check()
+                self.assertEqual(pin, pins["enrollment_sha256"])
+                (self.w.dst_root / "previous").unlink(missing_ok=True)
+            proof.prepare_disposable = prepare
         yield proof
         self.events.append("media-exit")
 
@@ -432,6 +438,27 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(outcome["offline_fs_check_verified"])
         self.assertFalse(old.exists())
         self.assertEqual(inode, same.stat().st_ino)
+
+    def test_disposable_target_no_prior_offline_receipt(self):
+        self.prior = None
+        self.kw["guarded_mounts"] = True
+        self.root_flags.update(prior_generation_independent=False, single_reader_authorized=True,
+                               disposable_target_authorized=True, target_empty_preflight_verified=False)
+        self.media_flags.update(prior_generation_independent=False, single_reader_authorized=True,
+                                disposable_target_authorized=True, post_prepare_capacity_verified=True)
+        old = self.w.dst_root/"previous"
+        old.write_bytes(b"obsolete")
+        policy = c.selected.schedule.policy_module.parse(self.kw["policy_raw"])
+        policy["storage"].update(generation_strategy="single-reader", preserve_last_good=False)
+        raw = self.kw["policy_raw"] = c.supervisor.canonical_json(policy)
+        self.review.update(single_reader=True, disposable_target=True, prior_generation_sha256=None,
+                           policy_sha256=hashlib.sha256(raw).hexdigest())
+        with patch.object(c.card,"replacement_digest",side_effect=AssertionError("old content hash forbidden")):
+            outcome = self.run_fixture()
+        self.assertTrue(outcome["disposable_target"])
+        self.assertFalse(outcome["prior_generation_preserved"])
+        self.assertTrue(outcome["offline_fs_check_verified"])
+        self.assertFalse(old.exists())
 
     def test_guarded_replacement(self):
         (self.w.dst_root/"previous").write_bytes(b"fixture")

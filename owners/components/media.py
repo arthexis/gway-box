@@ -266,7 +266,7 @@ def _unmount(path):
         raise OSError(ctypes.get_errno(), "normal candidate unmount failed")
 
 
-def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None, allow_special=False):
+def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None, allow_special=False, disposable=False):
     """Account for allocated regular files or clear a held, reviewed volume."""
     if seen is None:
         seen = set()
@@ -282,9 +282,12 @@ def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None, allow
             try:
                 require(os.path.samestat(entry, os.fstat(child)))
                 if root and name == "lost+found":
-                    require(not os.listdir(child))
+                    if disposable and remove:
+                        _walk_volume(child, device, check, remove=True, root=False, seen=seen, allow_special=allow_special, disposable=True)
+                    else:
+                        require(not os.listdir(child))
                     continue
-                allocated += _walk_volume(child, device, check, remove=remove, root=False, seen=seen, allow_special=allow_special)
+                allocated += _walk_volume(child, device, check, remove=remove, root=False, seen=seen, allow_special=allow_special, disposable=disposable)
             finally:
                 os.close(child)
             if remove:
@@ -303,19 +306,31 @@ def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None, allow
     return allocated
 
 
-def _volume(path, number, check, *, remove=False, allow_special=False):
+def _volume(path, number, check, *, remove=False, allow_special=False, disposable=False):
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:
         device = os.fstat(fd).st_dev
         require(_number(device) == number)
         check()
-        return _walk_volume(fd, device, check, remove=remove, allow_special=allow_special)
+        return _walk_volume(fd, device, check, remove=remove, allow_special=allow_special, disposable=disposable)
     finally:
         os.close(fd)
 
 
 def _check_capacity(runtime, bundle, paths, projection, owner=None):
     review = bundle["review"]
+    if review.get("disposable_target") is True:
+        require(owner is not None and owner.disposable and review["prior_generation_sha256"] is None)
+        # No old-tree scan: use filesystem capacity conservatively, then
+        # recheck actual empty capacity after the authenticated intent and clear.
+        for volume, path in paths.items():
+            fs = os.statvfs(path)
+            size = projection[volume]
+            require(fs.f_frsize > 0 and (fs.f_blocks - (fs.f_bfree - fs.f_bavail)) * fs.f_frsize
+                    >= size["bytes"] + size["entries"] * fs.f_frsize + review["target_reserve_bytes"])
+            if volume == "root":
+                require(fs.f_files >= size["entries"] + review["target_reserve_inodes"])
+        return
     if "replacement_sha256" in review:
         require(owner is not None and owner.single == (review["replacement_sha256"] == review["prior_generation_sha256"]))
         require(runtime.card.replacement_digest(paths["root"], paths["firmware"], owner.enrollment,
@@ -376,8 +391,13 @@ class Custody:
         self.runtime, self.bundle = runtime, bundle
         self.deadline, self.guard = deadline, guard
         self.enrollment = runtime.card.media.normalize_enrollment(bundle["enrollment"])
-        self.single = bundle["custody"]["prior_format"] == "single-reader-v1"
-        if self.single:
+        self.disposable = bundle["custody"]["prior_format"] == "disposable-target-v1"
+        self.single = self.disposable or bundle["custody"]["prior_format"] == "single-reader-v1"
+        if self.disposable:
+            require(bundle["review"].get("single_reader") is True and bundle["review"].get("disposable_target") is True
+                    and bundle["review"]["prior_generation_sha256"] is None
+                    and "replacement_sha256" not in bundle["review"])
+        elif self.single:
             require(bundle["review"].get("single_reader") is True and
                     bundle["review"].get("replacement_sha256") == bundle["review"]["prior_generation_sha256"])
         self.prior = None if self.single else Path(bundle["custody"]["prior_mount"])
@@ -425,6 +445,8 @@ class Custody:
         self.binding = {**self.devices, **{k: self.bundle["review"][k] for k in keys},
                         "execution_sha256": result["execution_sha256"],
                         "assembly_sha256": result["assembly_sha256"]}
+        if self.disposable:
+            self.binding["disposable_target"] = True
         if "replacement_sha256" in self.bundle["review"]:
             self.binding["replacement_sha256"] = self.bundle["review"]["replacement_sha256"]
         self.actual = observed
@@ -591,13 +613,25 @@ class Mounted:
             _volume(path, number, check, remove=True, allow_special=(path == self.target_root))
             check()
 
+    def prepare_disposable(self, pin, check, deadline):
+        owner = self.custodian
+        require(owner.disposable and not self.started and pin == owner.binding["enrollment_sha256"]
+                and owner.binding["disposable_target"] is True)
+        self.recheck()
+        owner.runtime.supervisor.remaining(deadline)
+        self.started = True
+        for path, number in zip((self.target_firmware, self.target_root), owner.parts):
+            check()
+            _volume(path, number, check, remove=True, allow_special=(path == self.target_root), disposable=True)
+            check()
+
     def recheck(self):
         owner = self.custodian
         require(self.live and set(owner.allowed) == set(owner.parts) and
                 all(row[2] == "rw" for row in owner.allowed.values()))
         owner.recheck()
         reuse = "replacement_sha256" in owner.binding
-        return {**owner.binding, "replacement_authorized": reuse, "post_prepare_capacity_verified": reuse, "owner_media_scope_held": True, "isolated_mount_namespace_held": True,
+        return {**owner.binding, "replacement_authorized": reuse, "post_prepare_capacity_verified": reuse or owner.disposable, "disposable_target_authorized": owner.disposable, "owner_media_scope_held": True, "isolated_mount_namespace_held": True,
                 "all_namespace_mounts_holders_swap_clear": True, "target_health_verified": True,
                 "prior_generation_independent": not owner.single, "single_reader_authorized": owner.single,
                 "board_power_health_clear": True}

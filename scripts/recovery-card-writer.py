@@ -419,22 +419,25 @@ def replacement_digest(root, firmware, enrollment, deadline):
     return supervisor.digest(supervisor.canonical_json(observed))
 
 
-def required_flags(single):
+def required_flags(single, disposable=False):
     if not single:
         return HELD
-    return tuple(k for k in HELD if k != "prior_generation_independent") + ("single_reader_authorized",)
+    return tuple(k for k in HELD if k != "prior_generation_independent") + ("single_reader_authorized",) + (("disposable_target_authorized",) if disposable else ())
 
 
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, progress=None, direct=None, verify_direct=None):
+                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, disposable_target=False, progress=None, direct=None, verify_direct=None):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
         raise ValueError("exact attempt binding required")
+    if type(disposable_target) is not bool or (disposable_target and (not single_reader or replacement_sha256 is not None or pins["prior_generation_sha256"] is not None)):
+        raise Deferred("explicit disposable target without prior generation required")
     for key in BINDINGS[1:]:
-        _sha(pins[key])
+        if not (disposable_target and key == "prior_generation_sha256"):
+            _sha(pins[key])
     pins = dict(pins)
     partition_device_numbers = tuple(partition_device_numbers)
     protected_device_numbers = tuple(protected_device_numbers)
@@ -443,7 +446,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         raise Deferred("media enrollment pin mismatch")
     if type(single_reader) is not bool or single_reader != (prior_devno is None):
         raise Deferred("inconsistent prior device mode")
-    if single_reader and replacement_sha256 is None:
+    if single_reader and replacement_sha256 is None and not disposable_target:
         raise Deferred("single-reader target pin missing")
     if (type(timeout) is not int or not 0 < timeout <= 86400
             or any(type(x) is not int or x <= 0 for x in (reserve_bytes, reserve_inodes))
@@ -484,8 +487,12 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 or witness.get("partition_device_numbers") != expected_devs
                 or witness.get("protected_device_numbers") != tuple(protected_device_numbers)
                 or witness.get("prior_device_number") != prior_devno
-                or any(witness.get(k) is not True for k in required_flags(single_reader))):
+                or any(witness.get(k) is not True for k in required_flags(single_reader, disposable_target))):
             raise Deferred("held complete media authority unavailable")
+        if disposable_target and (witness.get("disposable_target") is not True
+                or witness.get("post_prepare_capacity_verified") is not True
+                or "prior_generation_sha256" not in witness):
+            raise Deferred("explicit disposable target authority missing")
         if reuse and (witness.get("replacement_sha256") != replacement_sha256
                       or witness.get("replacement_authorized") is not True
                       or witness.get("post_prepare_capacity_verified") is not True):
@@ -530,7 +537,12 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 + reserve_bytes > fs.f_blocks * fs.f_frsize):
             raise Deferred("direct Git exceeds target capacity")
         direct.recheck_sources(deadline, check)
-    if reuse:
+    if disposable_target:
+        prepare = getattr(proof, "prepare_disposable", None)
+        if not callable(prepare):
+            raise Deferred("reviewed disposable preparation unavailable")
+        intent = {"disposable_target": True, "single_reader": True, "prior_generation_preserved": False}
+    elif reuse:
         prepare = getattr(proof, "prepare_replacement", None)
         if not single_reader and not callable(prepare):
             raise Deferred("reviewed media preparation unavailable")
@@ -549,12 +561,12 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     journal.mkdir(mode=0o700)
     supervisor.tree.sync_dir(state)
     supervisor.write_receipt(journal, "intent.json", {"schema_version": 1, **pins, **intent,
-                              "operation": "single-reader-update" if single_reader else "independent-prepared-media-candidate"})
+                              "operation": "disposable-target-candidate" if disposable_target else ("single-reader-update" if single_reader else "independent-prepared-media-candidate")})
     check()
-    if reuse and not single_reader:
+    if disposable_target or (reuse and not single_reader):
         # Only the independently installed media owner may prepare the held
         # mounts. Never accept a command, path or callable from a policy.
-        prepare(replacement_sha256, check, deadline)
+        prepare(pins["enrollment_sha256"] if disposable_target else replacement_sha256, check, deadline)
         check()
         for volume in (target_root, target_firmware):
             sync(volume)
@@ -565,12 +577,12 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         progress.phase("copy")
     for source, target, is_firmware in ((root, target_root, False), (firmware, target_firmware, True)):
         check()
-        if not single_reader:
+        if not single_reader or disposable_target:
             _empty(target, firmware=is_firmware)
         source_info = fat_info if is_firmware else root_info
         source_binding = (source_info.st_dev, source_info.st_ino)
         copy(source, target, is_firmware, supervisor.remaining(deadline),
-             source_binding, bindings[0 if is_firmware else 1], **({"incremental": True} if single_reader else {}))
+             source_binding, bindings[0 if is_firmware else 1], **({"incremental": True} if single_reader and not disposable_target else {}))
         check()
         sync(target)
         check()
