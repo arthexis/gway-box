@@ -6,6 +6,7 @@ to assembly without a second payload copy. No block device operations here.
 """
 from contextlib import closing
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -202,20 +203,115 @@ def _rewrite_boot(root, firmware, enrollment, source_identity):
     cmdline.write_text(re.sub(r"(?<!\S)root=\S+", "root=PARTUUID="+ext["partuuid"], command, count=1))
 
 
+def _checkpoint(root, firmware, pin):
+    """Read a sealed ownership record, never adopt arbitrary existing trees."""
+    root,firmware=map(Path,(root,firmware))
+    parent=root.parent
+    require(type(pin) is str and re.fullmatch(r"[0-9a-f]{64}",pin)
+            and root==parent/"root" and firmware==parent/"firmware"
+            and parent.name.startswith("base-once-")
+            and parent.parent.resolve(strict=True)==parent.parent,
+            "base checkpoint binding unavailable")
+    checkpoint=parent.with_name(parent.name+".capture.json")
+    holder=parent.parent.lstat()
+    require(stat.S_ISDIR(holder.st_mode) and holder.st_uid==os.geteuid()
+            and not holder.st_mode&0o077,"private base checkpoint parent required")
+    if not os.path.lexists(parent):
+        require(not os.path.lexists(checkpoint),"base checkpoint exists without its pair")
+        return checkpoint,None
+    require(parent.resolve(strict=True)==parent and parent.is_dir()
+            and {p.name for p in parent.iterdir()}=={"root","firmware"},
+            "unsafe existing base pair")
+    info=checkpoint.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+            and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1 and 0<info.st_size<=4096,
+            "base checkpoint is not private")
+    with os.fdopen(os.open(checkpoint,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC),"rb") as f:
+        require(os.path.samestat(os.fstat(f.fileno()),info),"base checkpoint changed")
+        row=json.load(f)
+    expected={"schema_version":1,"capture_authority_sha256":pin,
+              "parent":list((parent.stat().st_dev,parent.stat().st_ino)),
+              "root":list((root.stat().st_dev,root.stat().st_ino)),
+              "firmware":list((firmware.stat().st_dev,firmware.stat().st_ino))}
+    require(row==expected,"base checkpoint does not belong to approved plan")
+    for item in (parent,root,firmware):
+        st=item.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid()
+                and item.resolve(strict=True)==item and st.st_dev==holder.st_dev,
+                "base pair identity changed")
+    return checkpoint,row
+
+
+def partial_allocation(root,firmware,pin):
+    """Bounded accounting of already allocated private bytes and inodes."""
+    checkpoint, row=_checkpoint(root,firmware,pin)
+    if row is None:
+        return 0,0
+    seen=set();bytes_=entries=0
+    def error(exc):raise Deferred("private base accounting unavailable") from exc
+    for volume in (Path(root),Path(firmware)):
+        dev=volume.stat().st_dev
+        for directory,dirs,files in os.walk(volume,topdown=True,followlinks=False,onerror=error):
+            for p in (Path(directory),*(Path(directory)/n for n in files),
+                      *(Path(directory)/n for n in dirs if (Path(directory)/n).is_symlink())):
+                st=p.lstat();key=(st.st_dev,st.st_ino)
+                require(st.st_dev==dev and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)),
+                        "private base contains unsupported object")
+                linked=stat.S_ISREG(st.st_mode) and st.st_nlink>1
+                if not linked or key not in seen:
+                    if linked:seen.add(key)
+                    bytes_+=st.st_blocks*512;entries+=1
+                    require(entries<=8_000_000,"private base accounting entry bound exceeded")
+    return bytes_,entries
+
+
+def _make_pair(root,firmware,pin):
+    checkpoint,row=_checkpoint(root,firmware,pin)
+    if row is not None:
+        return True
+    parent=root.parent
+    parent.mkdir(mode=0o700)
+    root.mkdir(mode=0o700)
+    firmware.mkdir(mode=0o700)
+    row={"schema_version":1,"capture_authority_sha256":pin,
+         "parent":[parent.stat().st_dev,parent.stat().st_ino],
+         "root":[root.stat().st_dev,root.stat().st_ino],
+         "firmware":[firmware.stat().st_dev,firmware.stat().st_ino]}
+    fd=os.open(checkpoint,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    with os.fdopen(fd,"w") as out:
+        json.dump(row,out,sort_keys=True);out.flush();os.fsync(out.fileno())
+    holder=os.open(parent.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(holder)
+    finally:os.close(holder)
+    return False
+
+
+def _remove_partial_file(root,dst):
+    """Only discard exact generated private typed copies, never live data."""
+    require(root in dst.parents and dst.parent.resolve(strict=True)==dst.parent,
+            "unsafe private typed destination")
+    if os.path.lexists(dst):
+        st=dst.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_dev==root.stat().st_dev,
+                "private typed destination changed")
+        dst.unlink()
+
+
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
-          enrollment, source_identity, guard, deadline, runner=_rsync):
+          enrollment, source_identity, guard, deadline, capture_pin, runner=_rsync):
     """Build privately during one admitted run; return only after stable copy.
 
-    Existing private partial trees are never accepted automatically. No
-    unreviewed broad exclusions, media access or production files are written.
+    An existing partial is accepted only with the exact plan/inode checkpoint.
+    No unreviewed broad exclusions, media access or production files are written.
     """
     validate(spec)
     root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
     parent=root.parent
     require(root==parent/"root" and firmware==parent/"firmware"
-            and parent.name.startswith("base-once-") and parent.parent.resolve(strict=True)==parent.parent
-            and not os.path.lexists(parent), "new private base pair required")
-    require(not os.path.lexists(root) and not os.path.lexists(firmware), "base already exists")
+            and parent.name.startswith("base-once-") and parent.parent.resolve(strict=True)==parent.parent,
+            "private base pair required")
+    used_bytes,used_inodes=partial_allocation(root,firmware,capture_pin)
+    require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
     for src in (source_root,source_firmware):
         require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
                 "canonical source filesystem required")
@@ -273,20 +369,18 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                         "unclassified special object in base capture")
     scan_specials(source_root)
     _check(guard, deadline)
-    parent.mkdir(mode=0o700)
-    root.mkdir(mode=0o700)
-    firmware.mkdir(mode=0o700)
+    resumed=_make_pair(root,firmware,capture_pin)
     fs=os.statvfs(parent)
-    require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"] and fs.f_favail>=spec["max_inodes"],
+    require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]-used_bytes and fs.f_favail>=spec["max_inodes"]-used_inodes,
             "base allocation below reviewed bound")
     def copy(src,dst,omits,fat):
         filters=[]
         for p in sorted(omits):
             filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
         opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
-        for _ in range(spec["retries"]):
+        for retry in range(spec["retries"]):
             _check(guard,deadline)
-            code,_=runner([*opts,"--delete",str(src)+"/",str(dst)+"/"],guard,deadline)
+            code,_=runner([*opts,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
             require(code in (0,24), "base copy failed")
             code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes",
                                  str(src)+"/",str(dst)+"/"],guard,deadline)
@@ -311,11 +405,15 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     mutable=[source_root/path(p).relative_to("/") for p in spec["mutable_files"]]
     prior={p:_stamp(p) for p in mutable}
     for p in mutable:
-        _copy_file(p,root/p.relative_to(source_root),guard,deadline)
+        dst=root/p.relative_to(source_root)
+        if resumed:_remove_partial_file(root,dst)
+        _copy_file(p,dst,guard,deadline)
     require(all(_stamp(p)==s for p,s in prior.items()), "mutable base set changed")
     for p in spec["native_sqlite"]:
         rel=path(p).relative_to("/")
+        if resumed:
+            for suffix in ("","-wal","-shm","-journal"):_remove_partial_file(root,Path(str(root/rel)+suffix))
         _sqlite(source_root/rel,root/rel,guard,deadline)
     _rewrite_boot(root,firmware,enrollment,source_identity)
     _check(guard,deadline)
-    return {"status":"base-generated","source_untouched":True,"media_written":False}
+    return {"status":"base-generated","resumed":resumed,"source_untouched":True,"media_written":False}

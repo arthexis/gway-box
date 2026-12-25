@@ -62,7 +62,7 @@ class BaseTests(unittest.TestCase):
         return base.build(self.spec,root=self.parent/"root",firmware=self.parent/"firmware",
                 source_root=self.source,source_firmware=self.fw,exclusions=[],mappings=[],
                 enrollment=self.enrollment,source_identity=self.identity,guard=guard,
-                deadline=time.monotonic()+60,runner=runner or self.copy_fixture)
+                deadline=time.monotonic()+60,capture_pin="a"*64,runner=runner or self.copy_fixture)
 
     def test_generated_base_from_fresh_destination(self):
         result=self.run_base()
@@ -93,6 +93,25 @@ class BaseTests(unittest.TestCase):
         with self.assertRaisesRegex(base.Deferred,"did not stabilize"):
             self.run_base(unstable)
         self.assertEqual(sum("--dry-run" in a for a in self.commands),2)
+
+    def test_restart_reuses_only_pinned_private_pair(self):
+        def interrupted(args,guard,deadline):
+            if "--dry-run" in args:return 0,1
+            return self.copy_fixture(args,guard,deadline)
+        with self.assertRaises(base.Deferred):
+            self.run_base(interrupted)
+        identity=(self.parent/"root").stat().st_ino
+        with self.assertRaisesRegex(base.Deferred,"approved plan"):
+            base.partial_allocation(self.parent/"root",self.parent/"firmware","b"*64)
+        result=self.run_base()
+        self.assertTrue(result["resumed"])
+        self.assertEqual((self.parent/"root").stat().st_ino,identity)
+
+    def test_unowned_partial_rejected(self):
+        self.parent.mkdir()
+        (self.parent/"root").mkdir();(self.parent/"firmware").mkdir()
+        with self.assertRaises((ValueError,OSError)):
+            self.run_base()
 
     def test_custody_failure_precedes_base(self):
         with self.assertRaisesRegex(base.Deferred,"custody"):

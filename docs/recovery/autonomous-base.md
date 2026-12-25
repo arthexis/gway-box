@@ -48,9 +48,12 @@ generation into a last-good recovery.
 This change removes the externally materialized base requirement from the
 installed execution path. Field-specific owner proofs and independently
 reviewed selection/capacity/target policy still need to be configured and
-validated. A failed or interrupted partial base is retained for diagnosis;
-this initial contract does not adopt an arbitrary pre-existing partial
-base. Automated continuation of an interrupted attempt and repeatable
-per-opportunity dispatch/baseline generation require further acceptance
-before this is considered a fully autonomous repeating schedule. No
+validated. A failed or interrupted partial base is retained privately. Re-executing the
+exact same approved manual request before any reservation/effect can resume
+its own inode-bound base checkpoint with a checksum reconciliation pass;
+a different review or unowned partial is rejected. Existing ledger entries
+and scheduled opportunity claims are never replayed. Repeatable
+per-opportunity dispatch/baseline generation and scheduled crash recovery
+require further acceptance before this is considered a fully autonomous
+repeating schedule. No
 physical boot is claimed by offline tests.

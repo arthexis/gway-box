@@ -228,10 +228,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     if autonomous:
         parent=base_root.parent
         if (base_root!=parent/"root" or base_firmware!=parent/"firmware"
-                or not parent.name.startswith("base-once-") or os.path.lexists(parent)
+                or not parent.name.startswith("base-once-")
                 or supervisor.overlaps(parent, workspace) or supervisor.overlaps(parent, state)
                 or supervisor.private_directory(parent.parent).stat().st_dev!=workspace.stat().st_dev):
-            raise Deferred("autonomous base requires a fresh disjoint private location")
+            raise Deferred("autonomous base requires a disjoint private location")
     deadline=time.monotonic()+estimate
     # Keep the existing owner lease through a bounded compensation grace.
     # Work checks still use only the original deadline/window.
@@ -297,25 +297,30 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
                 deadline=restoration_deadline))
             _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+            ledger.require_available(request)
             episode.start(review)
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
+            partial_bytes,partial_inodes=assembly.base_capture.partial_allocation(base_root,base_firmware,review_sha256)
+            if partial_bytes>spec["max_bytes"] or partial_inodes>spec["max_inodes"]:
+                raise Deferred("private partial base exceeds reviewed capacity")
             free=os.statvfs(workspace)
-            if (free.f_bavail*free.f_frsize<spec["max_bytes"]+budget.required_bytes+budget.reserve_bytes
-                    or free.f_favail<spec["max_inodes"]+budget.required_inodes+budget.reserve_inodes):
+            if (free.f_bavail*free.f_frsize<spec["max_bytes"]-partial_bytes+budget.required_bytes+budget.reserve_bytes
+                    or free.f_favail<spec["max_inodes"]-partial_inodes+budget.required_inodes+budget.reserve_inodes):
                 raise Deferred("autonomous base and selected staging capacity unavailable")
             def base_guard():
                 unmounted()
                 measured=budget.observe(workspace,binding=workspace_binding,initial=True)
                 current=os.statvfs(workspace)
                 return (measured.get("initial_budget_verified") is True
-                        and max(0,free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
-                        and max(0,free.f_ffree-current.f_ffree)<=spec["max_inodes"])
-            assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
+                        and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
+                        and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
+            base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
-                source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline)
+                source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
+                capture_pin=review_sha256)
             assembly.private_base_parent(base_root,base_firmware,workspace)
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
               "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
@@ -354,7 +359,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if autonomous:
             supervisor.write_receipt(attempt,"generated-base.json",{"status":"base-generated-verified",
                 "plan_sha256":review["assembly_plan_sha256"],"base_sha256":base_seal,
-                "base":base,"media_written":False})
+                "base":base,"resumed":base_result["resumed"],"media_written":False})
         pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
         peaks = {}
         start = os.statvfs(attempt)

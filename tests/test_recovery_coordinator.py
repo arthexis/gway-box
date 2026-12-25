@@ -308,6 +308,15 @@ class IntegrationTests(unittest.TestCase):
             build.assert_not_called()
         self.assertNotIn("write",self.events)
 
+    def test_autonomous_existing_reservation_never_generates(self):
+        _,builder=self.enable_autonomous_base()
+        c.journal.Journal(self.w.state).reserve("e"*32,"maintenance")
+        with patch.object(c.assembly.base_capture,"build",side_effect=builder) as build:
+            with self.assertRaisesRegex(ValueError,"busy or unreconciled"):
+                self.run_fixture()
+            build.assert_not_called()
+        self.assertNotIn("write",self.events)
+
     def test_autonomous_generation_failure_never_writes(self):
         _,_=self.enable_autonomous_base()
         with patch.object(c.assembly.base_capture,"build",side_effect=ValueError("base fixture failure")):
