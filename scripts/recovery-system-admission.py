@@ -413,8 +413,15 @@ class ResourceBudget:
             entries+=row["temporary_inodes"]
         return payload,entries
 
-    def verify_projection(self, bindings, base, staging, *, statvfs=os.statvfs):
-        """Bind reviewed capture/restore peaks to actual base allocation."""
+    def verify_projection(self, bindings, base, staging, *, statvfs=os.statvfs, consume_base=False):
+        """Bind reviewed capture/restore peaks to actual base allocation.
+
+        Only a caller with an authenticated single-use base plan and a
+        verified same-filesystem handoff may omit the additional base copy.
+        The existing base occupies storage before this free-space check.
+        """
+        if type(consume_base) is not bool:
+            raise Deferred("invalid base staging strategy")
         payload,entries=self.validate_projection(bindings)
         if set(base)!={"root","firmware"}:
             raise Deferred("base capacity evidence unavailable")
@@ -422,8 +429,9 @@ class ResourceBudget:
             if (type(part) is not dict or type(part.get("bytes")) is not int or part["bytes"]<0
                     or type(part.get("entries")) is not int or part["entries"]<=0):
                 raise Deferred("base capacity evidence unavailable")
-            payload+=part["bytes"]
-            entries+=part["entries"]
+            if not consume_base:
+                payload+=part["bytes"]
+                entries+=part["entries"]
         fs=statvfs(staging)
         if fs.f_frsize<=0:
             raise Deferred("staging allocation unit unavailable")

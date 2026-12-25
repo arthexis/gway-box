@@ -220,6 +220,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     paths=(state,workspace,base_root,base_firmware)
     if any(supervisor.overlaps(a,b) for i,a in enumerate(paths) for b in paths[i+1:]):
         raise Deferred("recovery path overlap")
+    consume_base=assembly.consumes_base(plan)
+    if consume_base:
+        assembly.private_base_parent(base_root,base_firmware,workspace)
     deadline=time.monotonic()+estimate
     # Keep the existing owner lease through a bounded compensation grace.
     # Work checks still use only the original deadline/window.
@@ -287,7 +290,11 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         # staging, assembled base/overlays and owner temporary peak. Recheck
         # measured capacity after hashing the actual base and before the first
         # reservation/group effect.
-        projection=budget.verify_projection(bindings,base,workspace)
+        if consume_base:
+            assembly.private_base_parent(base_root,base_firmware,workspace)
+            projection=budget.verify_projection(bindings,base,workspace,consume_base=True)
+        else:
+            projection=budget.verify_projection(bindings,base,workspace)
         measured=budget.observe(workspace,binding=workspace_binding,initial=True)
         if (projection.get("projection_verified") is not True
                 or any(measured.get(k) is not True for k in ("initial_budget_verified",

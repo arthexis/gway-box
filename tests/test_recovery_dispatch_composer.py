@@ -151,6 +151,17 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(bundle["plan"]["generation_evidence"]["baseline"]["generation"],request)
         self.assertEqual(bundle["review"]["assembly_plan_sha256"],c.digest(bundle["plan"]))
         self.assertFalse(c.installed._timer_plan(bundle,self.data["policy"],A,self.now)["activation_authorized"])
+        old_paths=dict(self.review["paths"])
+        self.review["paths"].update(base_root="/fixture/base-once-reviewed/root",
+                                    base_firmware="/fixture/base-once-reviewed/firmware")
+        self.review["base_transfer"]=c.runtime.assembly.BASE_TRANSFER
+        moved=c.compose(self.review,self.data,self.now)
+        self.assertEqual(moved["plan"]["base_transfer"],c.runtime.assembly.BASE_TRANSFER)
+        self.assertEqual(moved["review"]["assembly_plan_sha256"],c.digest(moved["plan"]))
+        self.review["paths"]["base_firmware"]="/fixture/different/firmware"
+        with self.assertRaises(ValueError):c.compose(self.review,self.data,self.now)
+        self.review["paths"]=old_paths
+        del self.review["base_transfer"]
         fault=next(row for row in self.review["mappings"] if row["resource"]=="remote-fault-history")
         original=fault["destination"]
         fault["destination"]="var/lib/wrong-fault-store.sqlite3"
