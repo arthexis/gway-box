@@ -390,26 +390,164 @@ def git_head(tree,selector):
         raise Unknown("alternate Git object source requires owner proof")
     raise FileNotFoundError("selected Git HEAD object unavailable")
 
-def sqlite_check(tree,p,deadline):
-    # Never open a live pathname with SQLite: even mode=ro may create SHM.
-    # Inspect a bounded in-memory copy, refusing any journal/WAL evidence.
-    if any(tree.exists(p+s) for s in ("-wal","-shm","-journal")):
-        raise Unknown("live database requires independently captured snapshot")
-    data=tree.read(p,MAX_READ)
-    if any(tree.exists(p+s) for s in ("-wal","-shm","-journal")):
-        raise Unknown("database changed")
+# SQLite may create auxiliaries even on read-only connections. Only the
+# private copy is ever opened by SQLite. No fallback to a persistent volume.
+SQLITE_SCRATCH = Path("/dev/shm")
+SQLITE_RESERVE = 4 * 1024 * 1024
+SQLITE_REASONS = {
+    "sqlite-snapshot-required": "Use the coordinated owner snapshot for an active SQLite database.",
+    "sqlite-source-changed": "Recheck standalone identity and writer exclusion.",
+    "sqlite-source-unavailable": "Check the reviewed regular file, access and size bound.",
+    "sqlite-tmpfs-unavailable": "Check private writable tmpfs capacity and permissions.",
+    "sqlite-deadline": "Review the observation time budget and resource pressure.",
+    "sqlite-check-unavailable": "Check native SQLite availability and schema support.",
+}
+REMEDIATION.update(SQLITE_REASONS)
+
+
+class SQLiteUnknown(Unknown):
+    """Only fixed reason codes, never private SQLite diagnostics."""
+
+
+def _sqlite_time(deadline):
+    if not time.monotonic() < deadline:
+        raise SQLiteUnknown("sqlite-deadline")
+
+
+def _tmpfs(fd):
+    # Linux fstatfs returns the filesystem magic in its first native word.
+    # Use a generously sized aligned buffer, including on 32-bit systems.
+    info = (ctypes.c_long * 64)()
+    return ctypes.CDLL(None).fstatfs(fd, ctypes.byref(info)) == 0 and info[0] == 0x01021994
+
+
+@contextmanager
+def _sqlite_directory(size):
     try:
-        with closing(sqlite3.connect(":memory:")) as db:
-            db.deserialize(data)
+        with _private_tmpfs(size) as directory:
+            yield directory
+    except (OSError, AttributeError):
+        raise SQLiteUnknown("sqlite-tmpfs-unavailable") from None
+
+
+@contextmanager
+def _private_tmpfs(size):
+    root = SQLITE_SCRATCH
+    denied = "sqlite-tmpfs-unavailable"
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise SQLiteUnknown(denied)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        parent = os.fstat(fd)
+        space = os.fstatvfs(fd)
+        if (not _tmpfs(fd) or parent.st_uid not in (0, os.geteuid())
+                or (parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX)
+                or space.f_flag & os.ST_RDONLY
+                or space.f_frsize * space.f_bavail < size + SQLITE_RESERVE
+                or (space.f_files and space.f_favail < 3)):
+            raise SQLiteUnknown(denied)
+        with tempfile.TemporaryDirectory(dir=root, prefix="box-sqlite-") as name:
+            directory = Path(name)
+            info = directory.lstat()
+            if (not os.path.samestat(root.lstat(), parent) or info.st_dev != parent.st_dev
+                    or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise SQLiteUnknown(denied)
+            yield directory
+    finally:
+        os.close(fd)
+
+
+def _quick_check(path, deadline):
+    _sqlite_time(deadline)
+    try:
+        # immutable is valid only for this closed, standalone private copy.
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1",
+                                     uri=True, timeout=0)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
-            db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
-            ok=db.execute("PRAGMA quick_check").fetchmany(2)==[("ok",)]
-    except AttributeError: raise Unknown("in-memory SQLite support unavailable")
-    except sqlite3.Error as e:
-        if time.monotonic()>deadline: raise Unknown("integrity deadline") from e
-        return {"integrity":"failed"}
-    return {"integrity":"ok" if ok else "failed","content_sha256":hashlib.sha256(data).hexdigest()}
+            db.execute("PRAGMA temp_store=MEMORY")
+            rows = db.execute("PRAGMA quick_check(1)").fetchmany(2)
+    except sqlite3.Error as exc:
+        _sqlite_time(deadline)
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return False
+        raise SQLiteUnknown("sqlite-check-unavailable") from None
+    _sqlite_time(deadline)
+    if not rows:
+        raise SQLiteUnknown("sqlite-check-unavailable")
+    return rows == [("ok",)]
+
+
+def _sqlite_source(tree, p, deadline):
+    """Keep the original inode open and re-resolve its complete selector."""
+    _sqlite_time(deadline)
+    with tree.parent(p) as (parent, name, dev):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOATIME
+        fd = os.open(name, flags, dir_fd=parent)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_dev != dev
+                    or not 0 < before.st_size <= MAX_READ):
+                raise SQLiteUnknown("sqlite-source-unavailable")
+
+            def stable():
+                _sqlite_time(deadline)
+                if any(tree.exists(p+s) for s in ("-wal", "-shm", "-journal")):
+                    raise SQLiteUnknown("sqlite-snapshot-required")
+                try:
+                    with tree.parent(p) as (current, leaf, _):
+                        named = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+                except OSError:
+                    raise SQLiteUnknown("sqlite-source-changed") from None
+                if stamp(named) != stamp(before) or stamp(os.fstat(fd)) != stamp(before):
+                    raise SQLiteUnknown("sqlite-source-changed")
+
+            stable()
+            digest = hashlib.sha256()
+            with _sqlite_directory(before.st_size) as directory:
+                copy = directory / "standalone.db"
+                out = os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(out, "wb") as stream:
+                    left = before.st_size
+                    while left:
+                        _sqlite_time(deadline)
+                        try:
+                            block = os.read(fd, min(left, 1024*1024))
+                        except OSError:
+                            raise SQLiteUnknown("sqlite-source-unavailable") from None
+                        if not block:
+                            raise SQLiteUnknown("sqlite-source-changed")
+                        stream.write(block)
+                        digest.update(block)
+                        left -= len(block)
+                stable()
+                info = copy.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_size != before.st_size or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise SQLiteUnknown("sqlite-tmpfs-unavailable")
+                sealed = stamp(info)
+                ok = _quick_check(copy, deadline)
+                if stamp(copy.lstat()) != sealed:
+                    raise SQLiteUnknown("sqlite-check-unavailable")
+            stable()
+            _sqlite_time(deadline)
+            return {"integrity": "ok" if ok else "failed", "content_sha256": digest.hexdigest()}
+        finally:
+            os.close(fd)
+
+
+def sqlite_check(tree, p, deadline):
+    try:
+        return _sqlite_source(tree, p, deadline)
+    except (SQLiteUnknown, FileNotFoundError):
+        raise
+    except (OSError, ValueError, AttributeError, MemoryError):
+        raise SQLiteUnknown("sqlite-source-unavailable") from None
+
 
 def unit_probe(row,deadline):
     s=row["selector"]; remaining=deadline-time.monotonic()
@@ -516,6 +654,7 @@ def inspect_row(tree,row,proof,deadline,live,probe):
             return outcome(row,"verified","owner-proof")
         return outcome(row,"unknown","evidence-missing")
     try: found=observe(tree,row,deadline,live,probe)
+    except SQLiteUnknown as exc: return outcome(row,"unknown",str(exc))
     except FileNotFoundError: return outcome(row,"missing-failure","not-present")
     except (OSError,ValueError,KeyError,subprocess.SubprocessError): return outcome(row,"unknown","unsafe-or-unavailable")
     if k=="postgres-client" and (found != {"client_only": True} or found != expected):

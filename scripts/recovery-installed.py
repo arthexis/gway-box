@@ -716,6 +716,13 @@ def verify_history(envelope, saved, pin, request):
     return bundle
 
 
+class SQLiteBaselineRefused(Refused):
+    def __init__(self, index, reason):
+        super().__init__("baseline-unavailable")
+        self.index = index
+        self.reason = reason
+
+
 def refresh_baseline(evidence, request, deadline):
     audit = coordinator.assembly.generation.audit
     old = audit.validate_baseline(evidence["baseline"])
@@ -729,7 +736,9 @@ def refresh_baseline(evidence, request, deadline):
     limit = min(deadline, time.monotonic()+60)
     pending = {"sqlite", "git-head", "owner-evidence", "unit", "timer"}
     rows = []
-    for row in old["resources"]:
+    for index, row in enumerate(old["resources"]):
+        if row["kind"] == "sqlite" and time.monotonic() >= limit:
+            raise SQLiteBaselineRefused(index, "sqlite-deadline")
         require(time.monotonic() < limit, "baseline-unavailable")
         if row["expected"] is None and row["kind"] in pending:
             rows.append(dict(row))
@@ -739,8 +748,20 @@ def refresh_baseline(evidence, request, deadline):
                 value = {"proof": row["selector"]["proof"]}
             else:
                 value = audit.observe(tree, row, limit, live=True)
+        except audit.SQLiteUnknown as exc:
+            raise SQLiteBaselineRefused(index, str(exc)) from None
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            if row["kind"] == "sqlite":
+                raise SQLiteBaselineRefused(index, "sqlite-source-unavailable") from None
             raise Refused("baseline-unavailable") from None
+        if row["kind"] == "sqlite":
+            if time.monotonic() >= limit:
+                raise SQLiteBaselineRefused(index, "sqlite-deadline")
+            result = value.get("integrity") if type(value) is dict else None
+            if result == "failed":
+                raise SQLiteBaselineRefused(index, "sqlite-integrity-failed")
+            if result != "ok":
+                raise SQLiteBaselineRefused(index, "sqlite-check-unavailable")
         require(type(value) is dict and value.get("integrity") != "failed"
                 and time.monotonic() < limit, "baseline-unavailable")
         if row["kind"] in ("unit", "timer"):
@@ -938,7 +959,14 @@ def plan(pin):
     return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
 
 def public_reason(exc):
-    # Only fixed codes cross the private provider boundary.
+    # Only fixed codes and a zero-based position in the pinned review
+    # cross the private provider boundary. Never emit the selector or ID.
+    if type(exc) is SQLiteBaselineRefused:
+        audit = coordinator.assembly.generation.audit
+        if (type(exc.index) is int and 0 <= exc.index < audit.MAX_RESOURCES
+                and type(exc.reason) is str
+                and (exc.reason in audit.SQLITE_REASONS or exc.reason == "sqlite-integrity-failed")):
+            return f"installed-recovery-{exc.reason}-resource-{exc.index}"
     if isinstance(exc, Refused) and len(exc.args)==1 and type(exc.args[0]) is str:
         if exc.args[0] in REASONS:
             return "installed-recovery-"+exc.args[0]
