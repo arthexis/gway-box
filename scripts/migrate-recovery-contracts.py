@@ -49,12 +49,26 @@ def migrate_site(raw, recurring=False):
     module = ast.parse(raw)
     reserved = {n for n in ast.walk(module) if isinstance(n, ast.Name)
                 and n.id in ("_box_attempt", "_box_consumer")}
+    # #137 sites already measure current content. Upgrade their remaining
+    # client proof path checks without reintroducing host-side resolution.
+    measured = recurring and any(isinstance(n, ast.Attribute) and n.attr == "resource"
+        and isinstance(n.value, ast.Name) and n.value.id == "_box_attempt" for n in ast.walk(module))
     rules = [(fn, new if recurring else old, new)
              for fn, old, new in RULES if fn != "verify_services"]
     for fn, old, new in RESOURCE_RULES:
-        if recurring and fn == "verify_services":
+        if measured:
+            old = new
+        elif recurring and fn == "verify_services":
             old = RULES[1][2]
+        if fn == "client_only_proof" and new.startswith("_box_attempt.candidate("):
+            new = "_box_attempt.verify_resource(candidate, source, guard)"
         rules.append((fn, old, new))
+    rules.extend((
+        ("client_only_proof", "source.is_absolute() and source.resolve(strict=True) == source and source.is_file()",
+         "source.is_absolute()"),
+        ("client_only_proof", "restored.resolve(strict=True) == restored and restored.is_file()",
+         "restored == candidate/source.relative_to('/')"),
+    ))
     lines = raw.splitlines(keepends=True)
     offsets = [0]
     for line in lines:
@@ -66,17 +80,18 @@ def migrate_site(raw, recurring=False):
     for builder in groups:
         counts = []
         for function, old, new in rules:
-            pattern = ast.dump(ast.parse(old, mode="eval").body)
+            expression = ast.parse(old).body[0]
+            pattern = ast.dump(expression.value if isinstance(expression, ast.Expr) else expression)
             matches = [node for fn in ast.walk(builder)
                        if isinstance(fn, ast.FunctionDef) and fn.name == function
-                       for node in ast.walk(fn) if isinstance(node, (ast.Call, ast.Compare, ast.BoolOp))
+                       for node in ast.walk(fn) if isinstance(node, (ast.Call, ast.Compare, ast.BoolOp, ast.Assign))
                        and ast.dump(node) == pattern]
             counts.append(len(matches))
             for node in matches:
                 reserved.difference_update(ast.walk(node))
                 edits.append((offsets[node.lineno-1]+node.col_offset,
                               offsets[node.end_lineno-1]+node.end_col_offset, new.encode()))
-        require(counts in ([1, 0, 0] + [1]*6, [0, 1, 1] + [0]*6))
+        require(counts in ([1, 0, 0] + [1]*8, [1, 0, 0] + [1]*6 + [0, 0], [0, 1, 1] + [0]*8))
         ordinary += counts[0]
     require(ordinary == 8 and not reserved)
     for start, end, replacement in sorted(edits, reverse=True):

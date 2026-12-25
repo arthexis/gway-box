@@ -21,15 +21,17 @@ def site_source():
     def validate_identity():
         for name, x in cfg['executables'].items():
             p = P(name)
-            need(p.resolve(strict=True)==p and p.is_file() and sha(p, lambda: None) == x)
+            need(p.resolve(strict=True) == p and p.is_file() and sha(p, lambda: None) == x)
     def client_only_proof(phase, prior, guard):
         rows = []
         for item in cfg['client_only_consumers']['rows']:
             need(set(item) == {'id','path','sha256','reviewed_no_local_server'})
             source = P(item['path'])
+            need(source.is_absolute() and source.resolve(strict=True)==source and source.is_file())
             need(sha(source, guard) == item['sha256'])
             if candidate is not None:
                 restored = candidate/source.relative_to('/')
+                need(restored.resolve(strict=True)==restored and restored.is_file())
                 need(sha(restored, guard) == item['sha256'])
             rows.append([item['id'], item['sha256']])
         return rows
@@ -199,6 +201,18 @@ class RecurringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             migration.migrate(self.directory, pin, self.modes)
 
+    def test_upgrade_measured_client_proof_uses_anchored_reader(self):
+        old = self.site
+        for _, before, after in migration.RULES:
+            if before.startswith("need("):
+                old = old.replace(before.encode(), after.encode())
+        for _, before, after in migration.RESOURCE_RULES:
+            old = old.replace(before.encode(), after.encode())
+        upgraded = migration.migrate_site(old, recurring=True)
+        self.assertEqual(upgraded, migration.migrate_site(self.site))
+        self.assertNotIn(b".resolve(", upgraded)
+        self.assertNotIn(b"sha(restored", upgraded)
+
     def test_current_content_across_runs_and_candidate_integrity(self):
         live = self.directory/"live"
         candidate = self.directory/"candidate"
@@ -243,13 +257,233 @@ class RecurringTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity-unsafe"):
             attempt.resource(Path("../unsafe"), "service")
         (live/"tool").chmod(0o777)
-        with self.assertRaisesRegex(ValueError, "identity-unsafe"):
+        with self.assertRaisesRegex(ValueError, "resource-changed"):
             attempt.resource(paths[0], "executable")
         (live/"tool").unlink()
         (live/"tool").symlink_to(live/"conf")
-        with self.assertRaisesRegex(ValueError, "identity-unsafe") as error:
+        with self.assertRaisesRegex(ValueError, "changed") as error:
             attempt.resource(paths[0], "executable")
-        self.assertEqual(installed.public_reason(error.exception), "installed-recovery-resource-identity-unsafe")
+        self.assertEqual(installed.public_reason(error.exception),
+                         "installed-recovery-resource-changed-source-executable-0")
+
+    def resource_fixture(self):
+        attempt = self.attempt()
+        attempt.derive(self.policy, self.now)
+        attempt.bundle["plan"]["base_capture"] = dict(strategy="local-system-v1",
+            native_sqlite=[], mutable_files=[], raw_sqlite_archives=[], runtime_ipc=[], swap=[])
+        attempt.bundle["plan"]["mappings"] = []
+        attempt.bundle["selection"]["bindings"] = []
+        live = self.directory/"live"
+        live.mkdir()
+        unit = Path("/home/fixture/.config/systemd/user/demo.service")
+        package = Path("/home/fixture/.local/share/demo")
+        release = package/"releases/0123456789ab"
+        suffix = Path("scripts/deploy/systemd/user")/unit.name
+        paths = [
+            ("/lib/systemd/system/network.service", "service", 0o644),
+            ("/lib/systemd/system/login.service", "service", 0o644),
+            (str(unit), "service", 0o644),
+            ("/etc/systemd/system/worker.service", "service", 0o664),
+            ("/etc/app/mail", "configuration", 0o640),
+            ("/etc/reports/settings", "configuration", 0o660),
+            ("/home/fixture/venv/module.py", "executable", 0o644),
+        ]
+        (live/"lib").symlink_to("usr/lib")
+        for name, _, mode in paths:
+            relative = Path(name).relative_to("/")
+            target = live/relative
+            if name == str(unit):
+                target.parent.mkdir(parents=True)
+                target.symlink_to(package/"current"/suffix)
+                pointer = live/package.relative_to("/")/"current"
+                pointer.parent.mkdir(parents=True)
+                pointer.symlink_to(release)
+                target = live/release.relative_to("/")/suffix
+            if name.startswith("/lib/"):
+                target = live/"usr"/relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(name.encode())
+            target.chmod(mode)
+        (live/"etc/app").chmod(0o775)
+        measure = attempt.measure
+
+        def measured(root, *args):
+            return measure(live if root == Path("/") else root, *args)
+        attempt.measure = measured
+        return attempt, live, paths, unit, package, release/suffix
+
+    def test_seven_resource_shapes_assembled_and_direct(self):
+        attempt, live, paths, unit, package, target = self.resource_fixture()
+        before = {p: installed.coordinator.card._stamp(p.lstat()) for p in live.rglob("*")}
+        for name, kind, mode in paths:
+            path = Path(name)
+            self.assertEqual(attempt.resource(path, kind), c.raw_hash(name.encode()))
+            info = (live/(target if path == unit else path).relative_to("/")).stat()
+            self.assertEqual(attempt.observed[path][3][2:], (0o100000 | mode, info.st_uid, info.st_gid))
+        self.assertEqual(len(attempt.observed[unit][3][1]), 2)
+        assembly = self.directory/"assembly"
+        direct = self.directory/"direct"
+        shutil.copytree(live, assembly/"root", symlinks=True)
+        shutil.copytree(live, direct, symlinks=True)
+        # Exercise the installed wrapper after the existing custody verifier.
+        raw = b"def build_authorities(*args): return {'assembled_verifier': lambda d, r: True}"
+        with patch.object(installed, "_component_bytes", return_value={
+                k: raw for k in ("site", "media", "root", "group-adapters")}):
+            verify = installed._provider(raw, attempt=attempt)(attempt.bundle)["assembled_verifier"]
+        for directory, status in ((assembly, "assembled-selected-candidate"), (direct, "direct-candidate")):
+            self.assertTrue(verify(directory, dict(status=status)))
+        self.assertEqual(before, {p: installed.coordinator.card._stamp(p.lstat()) for p in before})
+        (assembly/"root/etc/reports/settings").chmod(0o640)
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch") as error:
+            verify(assembly, dict(status="assembled-selected-candidate"))
+        self.assertEqual(installed.public_reason(error.exception),
+                         "installed-recovery-resource-candidate-mismatch-candidate-configuration-5")
+        restored = direct/target.relative_to("/")
+        restored.write_bytes(b"bad bytes")
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+            verify(direct, dict(status="direct-candidate"))
+        restored.write_bytes(str(unit).encode())
+        # Same bytes and final path, different pointer text.
+        pointer = direct/package.relative_to("/")/"current"
+        pointer.unlink()
+        pointer.symlink_to("releases/0123456789ab")
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+            verify(direct, dict(status="direct-candidate"))
+        pointer.unlink()
+        pointer.symlink_to("/home/fixture/.local/share/demo/releases/0123456789ab")
+        restored.unlink()
+        with self.assertRaisesRegex(ValueError, "resource-missing"):
+            verify(direct, dict(status="direct-candidate"))
+
+    def test_current_numeric_ownership_is_preserved_without_chown(self):
+        attempt, live, paths, *_ = self.resource_fixture()
+        candidate = self.directory/"candidate"
+        shutil.copytree(live, candidate, symlinks=True)
+        system = installed.os
+        original_stat, original_fstat = system.stat, system.fstat
+        owners = {}
+        for name, pair in (("etc/app/mail", (1234, 45)), ("etc/reports/settings", (0, 67))):
+            for root in (live, candidate):
+                owners[(root/name).stat().st_ino] = pair
+
+        def adjusted(info):
+            if info.st_ino not in owners:
+                return info
+            values = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+            values["st_uid"], values["st_gid"] = owners[info.st_ino]
+            return SimpleNamespace(**values)
+
+        with patch.object(system, "stat", lambda *a, **kw: adjusted(original_stat(*a, **kw))), \
+             patch.object(system, "fstat", lambda fd: adjusted(original_fstat(fd))):
+            for name, kind, _ in paths[4:6]:
+                attempt.resource(Path(name), kind)
+            self.assertTrue(attempt.verify_resources(candidate))
+            for wrong in ((0, 45), (1234, 67)):
+                owners[(candidate/"etc/app/mail").stat().st_ino] = wrong
+                with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+                    attempt.verify_resources(candidate)
+
+    def test_refuse_alias_escape_exclusion_and_link_race(self):
+        attempt, live, paths, unit, package, target = self.resource_fixture()
+        alias = live/"lib"
+        alias.unlink()
+        alias.symlink_to("/run/state")
+        with self.assertRaisesRegex(ValueError, "link-scope"):
+            attempt.resource(Path(paths[0][0]), "service")
+        attempt.content["exclude"].append(str(target.parent)+"/***")
+        with self.assertRaisesRegex(ValueError, "link-scope"):
+            attempt.resource(unit, "service")
+        attempt.content["exclude"].pop()
+        pointer = live/package.relative_to("/")/"current"
+        pointer.unlink()
+        pointer.symlink_to("../../../../../../etc")
+        with self.assertRaisesRegex(ValueError, "link-scope"):
+            attempt.resource(unit, "service")
+        pointer.unlink()
+        pointer.symlink_to("releases/0123456789ab")
+        ticks = []
+        def exchange():
+            ticks.append(1)
+            if len(ticks) == 2:
+                pointer.unlink()
+                pointer.symlink_to("releases/0123456789ab")
+        with self.assertRaisesRegex(ValueError, "resource-changed"):
+            attempt.resource(unit, "service", exchange)
+        self.assertFalse(attempt.observed)
+        attempt.resource(unit, "service")
+        candidate = self.directory/"direct"
+        shutil.copytree(live, candidate, symlinks=True)
+        link = candidate/unit.relative_to("/")
+        link.unlink()
+        link.symlink_to(live/target.relative_to("/"))
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch") as error:
+            attempt.verify_resources(candidate)
+        self.assertEqual(installed.public_reason(error.exception),
+                         "installed-recovery-resource-candidate-mismatch-candidate-service-0")
+        link.unlink()
+        link.symlink_to(unit)
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+            attempt.verify_resources(candidate)
+
+    def test_relative_configuration_links_follow_directory_stack(self):
+        attempt, live, *_ = self.resource_fixture()
+        (live/"area/sub").mkdir(parents=True)
+        (live/"area/files").mkdir()
+        (live/"area/files/value").write_bytes(b"right")
+        (live/"area/sub/files").mkdir()
+        (live/"area/sub/files/value").write_bytes(b"wrong")
+        # A lexical normpath would choose the wrong file here.
+        (live/"area/sub/redirect").symlink_to("../files")
+        (live/"area/sub/settings").symlink_to("redirect/../files/./value")
+        path = Path("/area/sub/settings")
+        self.assertEqual(attempt.resource(path, "configuration"), c.raw_hash(b"right"))
+        self.assertEqual(attempt.observed[path][3][0], Path("/area/files/value"))
+        direct = self.directory/"direct"
+        shutil.copytree(live, direct, symlinks=True)
+        self.assertTrue(attempt.verify_resources(direct))
+        cfg = dict(client_only_consumers=dict(rows=[
+            dict(id="consumer", path=str(path), reviewed_no_local_server=True)]))
+        env = dict(P=Path, cfg=cfg, need=self.assertTrue, candidate=direct, _box_attempt=attempt)
+        exec(migration.migrate_site(self.site), env)
+        proof = env["_box_group_0"]({}, group="demo")[2]
+        self.assertEqual(proof(None, None, lambda: None), [["consumer", c.raw_hash(b"right")]])
+        (direct/"area/files/value").write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+            attempt.verify_resources(direct)
+
+    def test_selected_link_target_requires_matching_assembly_scope(self):
+        attempt, live, *_ = self.resource_fixture()
+        plan = attempt.bundle["plan"]
+        del plan["base_capture"]
+        plan["mappings"] = [dict(volume="root", source="entry", resource="data", destination="payload")]
+        attempt.bundle["selection"]["bindings"] = [dict(id="data", selectors=[
+            dict(id="entry", kind="directory", path="/payload")])]
+        (live/"payload").mkdir()
+        (live/"payload/report").write_bytes(b"ok")
+        (live/"shortcut").symlink_to("/payload/report")
+        self.assertEqual(attempt.resource(Path("/shortcut"), "executable"), c.raw_hash(b"ok"))
+        (live/"outside").write_bytes(b"no")
+        (live/"second").symlink_to("/outside")
+        with self.assertRaisesRegex(ValueError, "link-scope"):
+            attempt.resource(Path("/second"), "configuration")
+
+    def test_base_omissions_and_above_root_are_never_link_targets(self):
+        attempt, live, *_ = self.resource_fixture()
+        plan = attempt.bundle["plan"]
+        plan["base_capture"]["swap"] = ["/area/swap"]
+        plan["base_capture"]["runtime_ipc"] = ["/area/socket"]
+        plan["mappings"].append(dict(volume="root", source=".", resource="placeholder",
+                                     destination="area/overlay"))
+        attempt.bundle["selection"]["bindings"].append(dict(id="placeholder", selectors=[]))
+        (live/"area").mkdir()
+        for i, text in enumerate(("../proc/info", "swap", "socket", "overlay/item",
+                                  "../../etc/app/mail", "/fixture/base_root/secret", "loop")):
+            path = Path("/area")/str(i)
+            (live/path.relative_to("/")).symlink_to(text)
+            if text == "loop":
+                (live/"area/loop").symlink_to("loop")
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "link-scope"):
+                attempt.resource(path, "configuration")
 
     def test_diagnostics_are_closed(self):
         self.assertTrue(installed.public_reason(installed.Refused("owner-policy-revoked")).endswith("revoked"))

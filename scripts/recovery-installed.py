@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import copy
 import hashlib
 import secrets
-import pwd
+import fnmatch
 import importlib.util
 import json
 import os
@@ -563,6 +563,7 @@ REASONS = frozenset(("owner-policy-revoked", "owner-contract-invalid", "owner-co
     "run-authority-invalid", "run-authority-expired", "run-authority-changed",
     "run-evidence-expired", "run-evidence-replayed", "target-not-authorized",
     "resource-identity-unsafe", "resource-changed", "resource-candidate-mismatch",
+    "resource-missing", "resource-type", "resource-link-scope",
     "resource-unavailable", "service-record-invalid", "baseline-unavailable",
     "outside-window"))
 
@@ -666,9 +667,54 @@ class Attempt:
         require(self.started and not self.closed, "run-evidence-replayed")
         require(kind in ("configuration", "service", "executable"), "resource-identity-unsafe")
         previous = self.observed.get(path)
-        current = self.measure(Path("/"), path, kind, previous, guard)
+        try:
+            current = self.measure(Path("/"), path, kind, previous, guard)
+        except Refused as exc:
+            self.locate(exc, path, kind, "source")
+            raise
         self.observed[path] = current
         return current[1]
+
+    def link_scope(self):
+        """Derive same-location payloads from authenticated source and assembly scopes."""
+        plan = self.bundle["plan"]
+        bindings = {b["id"]: b for b in self.bundle["selection"]["bindings"]}
+        selected_paths = []
+        for row in plan["mappings"]:
+            if row["volume"] != "root":
+                continue
+            destination = Path("/")/row["destination"]
+            for item in bindings[row["resource"]]["selectors"]:
+                source = Path(item["path"])
+                if source == destination and row["source"] in (".", item["id"]):
+                    tree = item["kind"] in ("directory", "git-worktree", "git-bare",
+                                            "git-bundles", "git-container")
+                    selected_paths.append((source, tree))
+        base = plan.get("base_capture", {})
+        omitted = set()
+        local = base.get("strategy") == "local-system-v1"
+        if local:
+            capture = coordinator.assembly.base_capture
+            filters, _, _ = capture.capture_filters(
+                base, Path("/"), Path(self.bundle["base_root"]).parent,
+                selected.reviewed_exclusions({"content": self.content}), plan["mappings"],
+                capture.selected_databases(bindings))
+            # These are omitted from rsync but copied independently by build().
+            filters.difference_update(str(Path(p).relative_to("/")) for p in base["mutable_files"])
+            omitted = {Path("/")/entry.removesuffix("/*") for entry in filters}
+        return local, omitted, selected_paths
+
+    def included_link(self, entry, directory, same_device):
+        if not hasattr(self, "_link_scope"):
+            self._link_scope = self.link_scope()
+        local, omitted, selections = self._link_scope
+        if any(fnmatch.fnmatchcase(str(p), pattern) for pattern in self.content["exclude"]
+               for p in (entry, *entry.parents)):
+            return False
+        if any(entry == scope or (tree and scope in entry.parents)
+               or (directory and entry in scope.parents) for scope, tree in selections):
+            return True
+        return local and same_device and not any(p in omitted for p in (entry, *entry.parents))
 
     def measure(self, root, path, kind, previous=None, guard=None):
         def budget():
@@ -678,50 +724,106 @@ class Attempt:
 
         budget()
         unsafe = "resource-identity-unsafe"
-        require(path.is_absolute() and path.anchor == "/" and ".." not in path.parts
-                and len(path.parts) > 1, unsafe)
-        uid = os.geteuid()  # installed admission requires all three UIDs to be root
+        require(path.anchor == "/" and ".." not in path.parts and len(path.parts) > 1
+                and root.anchor == "/" and ".." not in root.parts, unsafe)
         stamp = coordinator.card._stamp
+        changed = "resource-changed"
         try:
-            if path.is_relative_to("/home"):
-                account = pwd.getpwnam(self.review["selected_user"])
-                require(path.is_relative_to(account.pw_dir), unsafe)
-                uid = account.pw_uid
-            target = root/path.relative_to("/")
-            require(root.is_absolute() and target.resolve(strict=True) == target, unsafe)
             with ExitStack() as stack:
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-                parent = os.open(root, flags)
-                stack.callback(os.close, parent)
-                for component in path.parts[1:-1]:
-                    parent = os.open(component, flags, dir_fd=parent)
-                    stack.callback(os.close, parent)
-                    info = os.fstat(parent)
-                    require(info.st_uid in (0, uid) and not info.st_mode & 0o022, unsafe)
-                info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
-                        and not info.st_mode & 0o7022 and info.st_mode & 0o400
-                        and (kind != "executable" or info.st_mode & 0o100 and info.st_size), unsafe)
-                before = stamp(info)
-                if previous is not None:
-                    require(before == previous[0], "resource-changed")
-                    return previous
-                h = hashlib.sha256()
-                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME,
-                             dir_fd=parent)
-                with os.fdopen(fd, "rb") as stream:
-                    require(stamp(os.fstat(fd)) == before, "resource-changed")
-                    left = info.st_size
-                    while left:
-                        budget()
-                        chunk = stream.read(min(left, 1024*1024))
-                        require(chunk, "resource-changed")
-                        left -= len(chunk)
-                        h.update(chunk)
-                    require(stamp(os.fstat(fd)) == before and stamp(target.lstat()) == before
-                            and target.resolve(strict=True) == target, "resource-changed")
-            budget()
-            return before, h.hexdigest(), kind, (info.st_mode, info.st_uid, info.st_gid)
+                edges, links, versions = [], [], []
+
+                def directory(parent, name):
+                    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+                    stack.callback(os.close, fd)
+                    edges.append((parent, name, os.fstat(fd)))
+                    return fd
+
+                anchor = directory(None, "/")
+                for part in root.parts[1:]:
+                    anchor = directory(anchor, part)
+                # Resolve one component at a time. In a/b/../c, b may itself
+                # be a link. Never normalize away an unexamined component.
+                folders = [anchor]
+                logical = Path("/")
+                pending = list(reversed(path.parts[1:]))
+                device = os.fstat(anchor).st_dev
+                known = self.observed.get(path)
+                expected_links = known[3][1] if known is not None else None
+                scope = "resource-link-scope"
+                while pending:
+                    name = pending.pop()
+                    if name in ("", "."):
+                        continue
+                    if name == "..":
+                        require(len(folders) > 1, scope)
+                        folders.pop()
+                        logical = logical.parent
+                        continue
+                    parent = folders[-1]
+                    entry = logical/name
+                    if links:
+                        require(self.included_link(entry, bool(pending), True), scope)
+                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if links and info.st_dev != device:
+                        require(self.included_link(entry, bool(pending), False), scope)
+                    if stat.S_ISLNK(info.st_mode):
+                        require(len(links) < 40, scope)
+                        text = os.readlink(name, dir_fd=parent)
+                        record = (entry, text, info.st_mode, info.st_uid, info.st_gid)
+                        if expected_links is not None:
+                            require(len(links) < len(expected_links) and record == expected_links[len(links)],
+                                    changed if previous else "resource-candidate-mismatch")
+                        links.append(record)
+                        versions.append((parent, name, stamp(info)))
+                        if text.startswith("/"):
+                            folders = [anchor]
+                            logical = Path("/")
+                        pending.extend(reversed(text.split("/")))
+                        continue
+                    logical = entry
+                    if not pending:
+                        break
+                    require(stat.S_ISDIR(info.st_mode), "resource-type")
+                    child = directory(parent, name)
+                    require(os.path.samestat(info, os.fstat(child)), changed)
+                    folders.append(child)
+                else:
+                    raise Refused("resource-type")
+                if expected_links is not None:
+                    require(len(links) == len(expected_links),
+                            changed if previous else "resource-candidate-mismatch")
+                require(stat.S_ISREG(info.st_mode), "resource-type")
+                versions.append((parent, name, stamp(info)))
+                identity = (tuple((s.st_dev, s.st_ino) for _, _, s in edges),
+                            tuple(s for _, _, s in versions))
+                metadata = (logical, tuple(links), info.st_mode, info.st_uid, info.st_gid)
+                if previous is None:
+                    h = hashlib.sha256()
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME,
+                                 dir_fd=parent)
+                    with os.fdopen(fd, "rb") as stream:
+                        require(stamp(os.fstat(fd)) == stamp(info), changed)
+                        left = info.st_size
+                        while left:
+                            budget()
+                            chunk = stream.read(min(left, 1024*1024))
+                            require(chunk, changed)
+                            left -= len(chunk)
+                            h.update(chunk)
+                        require(stamp(os.fstat(fd)) == stamp(info), changed)
+                    observed = h.hexdigest()
+                else:
+                    require(identity == previous[0] and metadata == previous[3], changed)
+                    observed = previous[1]
+                budget()
+                for parent, name, before in reversed(versions):
+                    require(stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) == before, changed)
+                for parent, name, before in reversed(edges):
+                    require(os.path.samestat(before, os.stat(name, dir_fd=parent,
+                                                            follow_symlinks=False)), changed)
+                return identity, observed, kind, metadata
+        except FileNotFoundError:
+            raise Refused("resource-missing") from None
         except (OSError, RuntimeError, KeyError):
             raise Refused("resource-unavailable") from None
 
@@ -730,13 +832,27 @@ class Attempt:
         require(actual == expected, "resource-candidate-mismatch")
         return True
 
+    def locate(self, exc, path, kind, stage):
+        # Index in distinct first-observation order, independent of private names.
+        index = next((i for i, key in enumerate(self.observed) if key == path), len(self.observed))
+        exc.locator = (stage, kind, index)
+
+    def verify_resource(self, root, path, guard=None):
+        previous = self.observed[path]
+        kind = previous[2]
+        try:
+            copy = self.measure(root, path, kind, None, guard)
+            self.candidate(copy[1:], previous[1:])
+        except Refused as exc:
+            self.locate(exc, path, kind, "candidate")
+            raise
+        self.resource(path, kind, guard)
+        return True
+
     def verify_resources(self, root):
         self.check()
-        for path, previous in self.observed.items():
-            kind = previous[2]
-            copy = self.measure(root, path, kind)
-            self.candidate(copy[1:], previous[1:])
-            self.resource(path, kind)
+        for path in self.observed:
+            self.verify_resource(root, path)
         return self.check()
 
     def derive(self, policy_raw, now):
@@ -745,6 +861,7 @@ class Attempt:
         self.started = True
         review = self.review
         policy = selected.schedule.policy_module.parse(policy_raw)
+        self.content = policy["content"]
         local = selected.schedule.window(policy, now)[0]
         review.update(mode=self.mode, scheduled_date=local.date().isoformat())
         if self.mode == "scheduled":
@@ -1045,8 +1162,8 @@ def plan(pin):
     return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
 
 def public_reason(exc):
-    # Only fixed codes and a zero-based position in the pinned review
-    # cross the private provider boundary. Never emit the selector or ID.
+    # Only fixed codes and bounded numeric locators cross the private
+    # provider boundary. Never emit the selector or ID.
     if type(exc) is SQLiteBaselineRefused:
         audit = coordinator.assembly.generation.audit
         if (type(exc.index) is int and 0 <= exc.index < audit.MAX_RESOURCES
@@ -1055,7 +1172,14 @@ def public_reason(exc):
             return f"installed-recovery-{exc.reason}-resource-{exc.index}"
     if isinstance(exc, Refused) and len(exc.args)==1 and type(exc.args[0]) is str:
         if exc.args[0] in REASONS:
-            return "installed-recovery-"+exc.args[0]
+            code = "installed-recovery-"+exc.args[0]
+            locator = getattr(exc, "locator", None)
+            if (type(locator) is tuple and len(locator) == 3 and exc.args[0].startswith("resource-")
+                    and type(locator[0]) is str and locator[0] in ("source", "candidate")
+                    and type(locator[1]) is str and locator[1] in ("service", "configuration", "executable")
+                    and type(locator[2]) is int and 0 <= locator[2] < 100000):
+                return code+"-%s-%s-%d" % locator
+            return code
     if isinstance(exc,coordinator.journal.Busy):
         return "installed-recovery-reservation-busy"
     if isinstance(exc,FileExistsError) and exc.filename and str(exc.filename).startswith("scheduled-"):

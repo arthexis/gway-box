@@ -367,8 +367,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 return (measured.get("initial_budget_verified") is True
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
-            selected_sqlite=tuple(row["path"] for binding in bindings.values() for row in binding["selectors"]
-                                  if row["kind"]=="sqlite" or (binding["id"]=="csms" and row["id"]=="active-store"))
+            selected_sqlite=assembly.base_capture.selected_databases(bindings)
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
