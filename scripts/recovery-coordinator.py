@@ -116,6 +116,35 @@ def restoration_binding(review, dispatch_sha256):
             "review_sha256":digest(review),"owner_runtime_sha256":review["owner_runtime_sha256"]}
 
 
+def _initial_budget(budget, workspace, *, deadline, window_open,
+                    clock=time.monotonic, sleep=time.sleep):
+    """Wait only for transient aggregate CPU, before any owner/media effects.
+
+    Keep the original reviewed deadline and all other budget checks; no
+    alternative pressure policy, threshold changes, or retry of a run.
+    """
+    cutoff = min(deadline, clock() + 30)
+    waited = False
+    while True:
+        if not window_open() or clock() >= deadline:
+            raise Deferred("reviewed run window ended")
+        try:
+            result = budget.observe(workspace, initial=True)
+        except system.AggregateCPUDeferred:
+            # Two seconds plus the full measured sample (including both
+            # bounded snapshot reads) must fit in the remaining interval.
+            if clock() + 4.1 >= cutoff:
+                raise
+            waited = True
+            sleep(2)
+            continue
+        if not window_open() or clock() >= deadline:
+            raise Deferred("reviewed run window ended")
+        if waited and clock() >= cutoff:
+            raise system.AggregateCPUDeferred("aggregate CPU wait expired")
+        return result
+
+
 def _execute(**kwargs):
     episode = notices.Episode()
     try:
@@ -258,7 +287,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     ledger.require_available(request)  # Read-only: never announce a replay.
     episode.start(review, initial_phase="admission")
     budget=budget_factory(**review["budget"])
-    initial=budget.observe(workspace,initial=True)
+    initial=_initial_budget(budget,workspace,deadline=deadline,
+                            window_open=lambda: opening<=datetime.now(timezone.utc)<closing)
     if any(initial.get(k) is not True for k in ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")):
         raise Deferred("initial staging capacity not verified")
     workspace_binding=initial["staging_binding"]

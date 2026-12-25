@@ -529,7 +529,12 @@ stall time or an equivalent conversion. The admission checks actual
 per-CPU, task, memory paging/reclaim and all visible block counters in
 short monotonic windows. CPU busy is the tick-weighted aggregate across
 all observed cores; a single busy core does not defer when the aggregate
-remains below the reviewed limit. Per-core I/O wait, runnable/blocked
+remains below the reviewed limit. Initial admission may wait at most 30
+seconds (and never past its original deadline/window) for a transient
+aggregate CPU veto, repeating the full real resource budget check every
+2 seconds; sustained pressure still returns a fixed CPU-defer reason.
+Other failures and all checks after initial admission remain fail-closed,
+with no owner or media effects during the wait. Per-core I/O wait, runnable/blocked
 tasks, memory and disk limits remain independent. Root/staging block
 identity, available memory,
 topology and resets; unavailable or excessive activity defers. It never
