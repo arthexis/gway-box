@@ -766,6 +766,15 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(held.recheck()["operator_deploy_lock_held"])
         with self.assertRaises(ValueError): held.recheck()
 
+    def test_worker_refusal_is_redacted_and_cannot_enter(self):
+        def factory(**binding):
+            raise ModuleNotFoundError("private module path")
+        with self.assertRaises(c.bridge.OwnerFailure) as failure:
+            pins={"request_id":"a"*32,"policy_sha256":"b"*64,"selection_sha256":"c"*64}
+            with c.bridge._hold(pins,factory=factory,prepare=lambda:None,deadline=time.monotonic()+5):
+                self.fail("no admission")
+        self.assertEqual(failure.exception.args, ("acquire", "module-unavailable"))
+
     def test_parent_exception_cannot_acknowledge_release(self):
         pins={"request_id":"a"*32,"policy_sha256":"b"*64,"selection_sha256":"c"*64}
         @contextlib.contextmanager

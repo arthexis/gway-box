@@ -1244,6 +1244,11 @@ def plan(pin):
 def public_reason(exc):
     # Only fixed codes and bounded numeric locators cross the private
     # provider boundary. Never emit the selector or ID.
+    bridge = coordinator.bridge
+    if (type(exc) is bridge.OwnerFailure and len(exc.args) == 2
+            and all(type(value) is str for value in exc.args)
+            and exc.args[0] in bridge.owner.PHASES and exc.args[1] in bridge.owner.REASONS):
+        return "installed-recovery-"+bridge.owner.GROUP+"-"+"-".join(exc.args)
     if type(exc) is SQLiteBaselineRefused:
         audit = coordinator.assembly.generation.audit
         if (type(exc.index) is int and 0 <= exc.index < audit.MAX_RESOURCES

@@ -5,6 +5,8 @@ import copy
 import importlib.util
 import json
 import math
+import pwd
+import sys
 import re
 from pathlib import Path
 import warnings
@@ -232,7 +234,37 @@ def review_gates(site):
     return {k: sorted(set(v)) for k, v in result.items()}
 
 
-def migrate(directory, pin, modes, write=False):
+def refresh_bridge(site, previous, current):
+    """Rebind only the known bridge guards to the reviewed checkout."""
+    key = "scripts/recovery-owner-bridge.py"
+    before, after = c.sha(previous[key]), c.sha(current[key])
+    pattern = b"need(sha(bridge,lambda:None)=='%s')"
+    old = pattern % before.encode()
+    require(site.count(old) == 8 and site.count(before.encode()) == 8)
+    groups = [fn for fn in ast.parse(site).body if isinstance(fn, ast.FunctionDef)
+              and fn.name.startswith("_box_group_")]
+    guard = ast.dump(ast.parse(old).body[0])
+    require(len(groups) == 9 and sorted(sum(ast.dump(n) == guard for n in ast.walk(fn)
+            if isinstance(n, ast.Expr)) for fn in groups) == [0]+[1]*8)
+    return site.replace(old, pattern % after.encode())
+
+
+def agentops_path(user, revision):
+    require(re.fullmatch("[0-9a-f]{40}", revision))
+    account = pwd.getpwnam(user)
+    base = Path(account.pw_dir)/".local/share/gway-agent-ops"
+    release = base/"releases"/revision
+    path = release/"lib"/("python%d.%d" % sys.version_info[:2])/"site-packages"
+    require(account.pw_uid > 0 and (base/"current").resolve(strict=True) == release)
+    for entry in (path, path/"gway_agent_ops/maintenance_boundary.py"):
+        info = entry.lstat()
+        require(entry.resolve(strict=True) == entry and info.st_uid == account.pw_uid
+                and not info.st_mode & 0o022)
+    require(path.is_dir() and (path/"gway_agent_ops/maintenance_boundary.py").is_file())
+    return str(path)
+
+
+def migrate(directory, pin, modes, write=False, *, refresh_runtime=False, agentops_release=None):
     # The reviewed checkout fixes the component names. Only public checkout
     # modules are compiled. No site or selector can choose a file to execute.
     adapter_path = c.ROOT/"owners/components/group-adapters.py"
@@ -298,7 +330,20 @@ def migrate(directory, pin, modes, write=False):
             if "sha256" in expected:
                 services[c.digest([name, unit, expected])] = c.sha(expected["sha256"])
 
-    site = migrate_site(files["site"], recurring)
+    if refresh_runtime:
+        require(recurring and sorted(modes) == sorted(original["modes"]))
+        previous = bundle["plan"]["generation_evidence"]["runtime_manifest"]
+        site = refresh_bridge(files["site"], previous, manifest)
+        if agentops_release is not None:
+            paths = bundle["owner_import_paths"]
+            require(c.digest(paths) == review["owner_import_paths_sha256"])
+            path = agentops_path(review["selected_user"], agentops_release)
+            require(paths == ["/opt/gway-remote"] or paths == ["/opt/gway-remote", path])
+            bundle["owner_import_paths"] = [paths[0], path]
+            review["owner_import_paths_sha256"] = c.digest(bundle["owner_import_paths"])
+    else:
+        require(agentops_release is None)
+        site = migrate_site(files["site"], recurring)
     bundle.update(provider_components={**public["public_components"], "site": c.raw_hash(site)},
                   provider_sha256=public["provider_sha256"])
     bundle["custody"]["runtime_manifest_sha256"] = public["runtime_manifest_sha256"]
@@ -333,11 +378,14 @@ def main():
     parser.add_argument("--dispatch-sha256", required=True)
     parser.add_argument("--mode", choices=("manual", "scheduled"), action="append", required=True)
     parser.add_argument("--write", action="store_true")
+    parser.add_argument("--refresh-runtime", action="store_true")
+    parser.add_argument("--agentops-release")
     args = parser.parse_args()
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            print(json.dumps(migrate(args.directory, args.dispatch_sha256, args.mode, args.write)))
+            print(json.dumps(migrate(args.directory, args.dispatch_sha256, args.mode, args.write,
+                refresh_runtime=args.refresh_runtime, agentops_release=args.agentops_release)))
     except Exception:
         print(json.dumps(dict(status="refused", reason="owner-migration-mismatch", admitted=False)))
         return 3

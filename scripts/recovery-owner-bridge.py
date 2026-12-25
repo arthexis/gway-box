@@ -34,6 +34,13 @@ def _load_owner():
     return module
 
 
+owner = _load_owner()
+
+
+class OwnerFailure(Deferred):
+    """Only closed fields from the dropped worker may reach the root caller."""
+
+
 def _dict(value):
     if type(value) is not dict:
         raise Deferred("invalid owner bridge message")
@@ -102,10 +109,13 @@ def _child(account, import_paths):
 
 def _worker(sock, pins, factory, prepare, total):
     entered = False
+    phase = "prepare"
     try:
         prepare()
+        phase = "acquire"
         with factory(**pins) as scope:
             entered = True
+            phase = "held"
             def reply(seq):
                 result = _dict(scope.recheck())
                 if (any(result.get(k) != v for k,v in pins.items())
@@ -121,6 +131,7 @@ def _worker(sock, pins, factory, prepare, total):
                 if message == {"kind":"check", "seq":sequence}:
                     reply(sequence)
                 elif message == {"kind":"release", "seq":sequence}:
+                    phase = "release"
                     scope.recheck()
                     break
                 else:
@@ -129,9 +140,12 @@ def _worker(sock, pins, factory, prepare, total):
         # terminal reconciliation can the parent accept release.
         _send(sock, {"kind":"released", "seq":sequence, **pins}, _deadline(total))
         return 0
-    except BaseException:
+    except BaseException as exc:
         try:
-            _send(sock, {"kind":"uncertain" if entered else "unavailable"}, _deadline(total))
+            if getattr(exc, "owner_phase", None) == "verify":
+                phase = "verify"
+            detail = owner.diagnosis(exc, phase)
+            _send(sock, {"kind":"uncertain" if entered else "unavailable", **detail}, _deadline(total))
         except BaseException:
             pass
         return 2
@@ -146,7 +160,15 @@ class _Witness:
         self.live = True
 
     def _accept(self, kind, seq):
-        result = _recv(self.sock, _deadline(self.total))
+        # AgentOps bounds its initial record inspection at 30 seconds.
+        # Include Remote's manager checks within the original outer deadline.
+        result = _recv(self.sock, _deadline(self.total, 45 if seq == 0 else 8))
+        if (set(result) == {"kind", "group", "phase", "reason"}
+                and result["kind"] in ("uncertain", "unavailable")
+                and result["group"] == owner.GROUP
+                and type(result["phase"]) is str and result["phase"] in owner.PHASES
+                and type(result["reason"]) is str and result["reason"] in owner.REASONS):
+            raise OwnerFailure(result["phase"], result["reason"])
         if result != {"kind":kind, "seq":seq, **self.pins}:
             raise Deferred("owner bridge exact proof unavailable")
 
@@ -218,11 +240,15 @@ def _hold(pins, *, factory, prepare, deadline):
     child.close()
     witness = _Witness(parent, pins, deadline)
     released = False
+    failure = None
     try:
         witness._accept("held", 0)
         yield witness
         witness.release()
         released = True
+    except OwnerFailure as exc:
+        failure = exc
+        raise
     finally:
         witness.live = False
         parent.close()
@@ -230,7 +256,8 @@ def _hold(pins, *, factory, prepare, deadline):
         # interval even if the attempt's work budget was exhausted.
         status = _reap(pid, time.monotonic()+8)
         if not released or status != 0:
-            raise Deferred("owner bridge did not complete exact release")
+            if failure is None or status != 2:
+                raise OwnerFailure("release", "uncertain")
 
 
 @contextmanager
@@ -245,6 +272,6 @@ def hold_selected_owner(pins, *, selected_user, owner_import_paths, deadline):
     if not paths or any(not p.is_absolute() for p in paths):
         raise Deferred("reviewed owner runtime import paths required")
     def factory(**binding):
-        return _load_owner().hold_selected_owner(**binding)
+        return owner.hold_selected_owner(**binding)
     with _hold(pins, factory=factory, prepare=lambda:_child(account, paths), deadline=deadline) as proof:
         yield proof
