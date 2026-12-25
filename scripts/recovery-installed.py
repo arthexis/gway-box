@@ -565,7 +565,8 @@ REASONS = frozenset(("owner-policy-revoked", "owner-contract-invalid", "owner-co
     "resource-identity-unsafe", "resource-changed", "resource-candidate-mismatch",
     "resource-missing", "resource-type", "resource-link-scope",
     "resource-unavailable", "service-record-invalid", "baseline-unavailable",
-    "outside-window"))
+    "interpreter-unverified", "client-review-invalid", "client-role-unverified", "disposition-review-invalid",
+    "disposition-closure-unverified", "outside-window"))
 
 
 class Refused(ValueError):
@@ -661,6 +662,77 @@ class Attempt:
                 and cfg["group"] == group and cfg["selection"] == self.review["selection_sha256"],
                 "owner-contract-changed")
         return True
+
+    def interpreter_digest(self, candidate):
+        """The privileged reference is Box's active root-owned Python inode."""
+        self.check()
+        reason = "interpreter-unverified"
+        try:
+            running = Path(sys.executable).resolve(strict=True)
+            require(self.started and sys.flags.isolated and os.getresuid() == (0, 0, 0)
+                    and running.parent == Path("/usr/bin")
+                    and running.name == f"python{sys.version_info.major}.{sys.version_info.minor}"
+                    and Path(candidate).parts[-3:] == running.parts[-3:], reason)
+            process = Path("/proc/self/exe").stat()
+            for parent in running.parents:
+                info = parent.lstat()
+                require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, reason)
+            before = running.lstat()
+            require(os.path.samestat(before, process) and stat.S_ISREG(before.st_mode)
+                    and before.st_uid == 0 and before.st_mode & 0o100 and not before.st_mode & 0o7022, reason)
+            value = self.resource(running, "executable")
+            require(coordinator.card._stamp(before) == coordinator.card._stamp(running.lstat()), reason)
+            return value
+        except OSError:
+            raise Refused(reason) from None
+
+    def review_scope(self, kind, record):
+        """A signed policy record never renews evidence or grants a lease."""
+        self.check()
+        require(self.started, "run-evidence-replayed")
+        require(kind in ("disposition", "client"), "owner-contract-invalid")
+        reason = kind+"-review-invalid"
+        require(type(record) is dict and record.get("revoked", False) is False, reason)
+        until = record.get("valid_until")
+        require(type(until) in (float, int) and 0 < until < float("inf"), reason)
+        if kind == "client":
+            require(self.content.get("postgres_client_only") is True
+                    and record.get("complete") is True and type(record.get("rows")) is list
+                    and record["rows"], reason)
+            ids, paths = set(), set()
+            for row in record["rows"]:
+                require(type(row) is dict and row.get("reviewed_no_local_server") is True
+                        and type(row.get("id")) is str and row["id"] and row["id"] not in ids
+                        and type(row.get("path")) is str and row["path"] not in paths, reason)
+                ids.add(row["id"])
+                paths.add(row["path"])
+            try:
+                audit = selected.audit
+                live = audit.Tree(Path("/"), Path("/boot/firmware"))
+                require(audit.postgres_client(live)["client_only"] is True, "client-role-unverified")
+            except (ValueError, OSError, KeyError):
+                raise Refused("client-role-unverified") from None
+        else:
+            require(record.get("source_closure_reviewed") is True
+                    and record.get("dependency_scan_verified", True) is True, reason)
+            policy = {"content": self.content}
+            exclusions = selected.reviewed_exclusions(policy)
+            require(exclusions and self.bundle["plan"].get("base_capture", {}).get("strategy")
+                    == "local-system-v1", reason)
+            # Scan under held package custody once per attempt. Assembly
+            # independently compares source and candidate after copying.
+            if not hasattr(self, "_source_closure"):
+                try:
+                    verified = coordinator.assembly.base_capture.verify_source_closure(
+                        Path("/"), exclusions, self.check, self.deadline)
+                except Refused:
+                    raise
+                except (OSError, ValueError):
+                    raise Refused("disposition-closure-unverified") from None
+                require(verified is True, "disposition-closure-unverified")
+                self._source_closure = digest(self.content["dispositions"])
+            require(self._source_closure == digest(self.content["dispositions"]), reason)
+        return self.check()
 
     def resource(self, path, kind, guard=None):
         """Bind the first stable observation to this attempt only."""

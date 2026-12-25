@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 import warnings
 
@@ -44,6 +45,86 @@ RESOURCE_RULES = (
 )
 
 
+def interpreter_gates(nodes, edits, offsets):
+    # A literal is eligible only when the checked file can be traced to
+    # an explicit versioned interpreter pathname in this same function.
+    assigned = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(node.value)
+    for node in nodes:
+        if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)):
+            continue
+        call, pin = node.left, node.comparators[0]
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "sha"
+                and call.args and isinstance(pin, ast.Constant) and type(pin.value) is str
+                and re.fullmatch("[0-9a-f]{64}", pin.value)):
+            continue
+        source = call.args[0]
+        if isinstance(source, ast.Name) and len(assigned.get(source.id, [])) == 1:
+            source = assigned[source.id][0]
+        if not any(isinstance(n, ast.Constant) and type(n.value) is str
+                   and re.fullmatch(r"(?:/?usr/bin/)?python3[.][0-9]+", n.value) for n in ast.walk(source)):
+            continue
+        replacement = f"_box_attempt.interpreter_digest({ast.unparse(call.args[0])})"
+        edits.append((offsets[pin.lineno-1]+pin.col_offset,
+                      offsets[pin.end_lineno-1]+pin.end_col_offset, replacement.encode()))
+
+
+def durable_scopes(raw):
+    """Rewrite only review clocks in authenticated owner proofs, never lease clocks."""
+    offsets = [0]
+    for line in raw.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    edits = []
+    scopes = {"disposition_proof": "disposition", "client_only_proof": "client"}
+    for fn in ast.walk(ast.parse(raw)):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        # Do not inherit the surrounding scope in a nested callback.
+        nodes = []
+        pending = list(fn.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            nodes.append(node)
+            pending.extend(ast.iter_child_nodes(node))
+        interpreter_gates(nodes, edits, offsets)
+        if fn.name not in scopes:
+            continue
+        kind = scopes[fn.name]
+        keys = {n.value for n in nodes if isinstance(n, ast.Constant) and type(n.value) is str}
+        if "valid_until" not in keys:
+            continue
+        require(("client_only_consumers" in keys and "complete" in keys and "rows" in keys)
+                if kind == "client" else "source_closure_reviewed" in keys)
+        matches = []
+        for node in nodes:
+            if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+                continue
+            clock, expiry = node.left, node.comparators[0]
+            if isinstance(node.ops[0], ast.Gt):
+                expiry, clock = clock, expiry
+            elif not isinstance(node.ops[0], ast.Lt):
+                continue
+            if not (isinstance(expiry, ast.Subscript) and isinstance(expiry.slice, ast.Constant)
+                    and expiry.slice.value == "valid_until" and isinstance(expiry.value, ast.Name)):
+                continue
+            require(ast.dump(clock) == ast.dump(ast.parse("time.time()", mode="eval").body))
+            matches.append((node, expiry.value.id))
+        require(len(matches) == 1)
+        node, name = matches[0]
+        replacement = f"_box_attempt.review_scope({kind!r}, {name})"
+        edits.append((offsets[node.lineno-1]+node.col_offset,
+                      offsets[node.end_lineno-1]+node.end_col_offset, replacement.encode()))
+    for start, end, value in sorted(edits, reverse=True):
+        raw = raw[:start]+value+raw[end:]
+    return raw
+
+
 def migrate_site(raw, recurring=False):
     """Preserve every byte outside reviewed expressions, including comments."""
     module = ast.parse(raw)
@@ -52,6 +133,8 @@ def migrate_site(raw, recurring=False):
     # #137 sites already measure current content. Upgrade their remaining
     # client proof path checks without reintroducing host-side resolution.
     measured = recurring and any(isinstance(n, ast.Attribute) and n.attr == "resource"
+        and isinstance(n.value, ast.Name) and n.value.id == "_box_attempt" for n in ast.walk(module))
+    anchored = measured and any(isinstance(n, ast.Attribute) and n.attr == "verify_resource"
         and isinstance(n.value, ast.Name) and n.value.id == "_box_attempt" for n in ast.walk(module))
     rules = [(fn, new if recurring else old, new)
              for fn, old, new in RULES if fn != "verify_services"]
@@ -62,13 +145,15 @@ def migrate_site(raw, recurring=False):
             old = RULES[1][2]
         if fn == "client_only_proof" and new.startswith("_box_attempt.candidate("):
             new = "_box_attempt.verify_resource(candidate, source, guard)"
-        rules.append((fn, old, new))
+        rules.append((fn, new if anchored else old, new))
     rules.extend((
         ("client_only_proof", "source.is_absolute() and source.resolve(strict=True) == source and source.is_file()",
          "source.is_absolute()"),
         ("client_only_proof", "restored.resolve(strict=True) == restored and restored.is_file()",
          "restored == candidate/source.relative_to('/')"),
     ))
+    if anchored:
+        rules[-2:] = [(fn, new, new) for fn, _, new in rules[-2:]]
     lines = raw.splitlines(keepends=True)
     offsets = [0]
     for line in lines:
@@ -96,6 +181,7 @@ def migrate_site(raw, recurring=False):
     require(ordinary == 8 and not reserved)
     for start, end, replacement in sorted(edits, reverse=True):
         raw = raw[:start]+replacement+raw[end:]
+    raw = durable_scopes(raw)
     require(len(raw) <= c.installed.LIMIT)
     compile(raw, "<private migration>", "exec", dont_inherit=True)
     return raw
