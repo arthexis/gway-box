@@ -1,0 +1,186 @@
+"""Synthetic v21 -> installed daily/manual admission. No hardware or service calls."""
+from datetime import datetime, timedelta
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import test_recovery_dispatch_composer as fixtures
+
+migration = fixtures.c.load("migrate-recovery-contracts")
+c = migration.c
+installed = c.installed
+recurring = installed.recurring
+encode = c.runtime.supervisor.canonical_json
+A, B = fixtures.A, fixtures.B
+
+
+def site_source():
+    ordinary = """
+    def verify_services():
+        need(sha(f, lambda: None) == expected['sha256'])
+    def recheck():
+        need(time.time() < cfg['valid_until'] and time.time() >= cfg['valid_from'])
+        need(receipt['valid_until'] > time.time())
+"""
+    archive = """
+    def cfg():
+        need(value['valid_from'] <= time.time() < value['valid_until'])
+    def archive_boundary_recheck(self):
+        need(self.active and config['valid_from'] <= time.time() < config['valid_until'])
+"""
+    return "".join(f"def _box_group_{i}(bundle, *, group):"+(ordinary if i < 8 else archive)
+                   for i in range(9)).encode()
+
+
+class RecurringTests(unittest.TestCase):
+    def setUp(self):
+        fixture = fixtures.ComposeTests("test_offline_one_shot_is_dispatch_compatible_and_exclusive")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.directory = fixture.directory
+        self.now = fixture.now.replace(hour=18)
+        data = fixture.data
+        self.policy = data["policy"]
+        self.site = site_source()
+        fixture.review["site_sha256"] = c.raw_hash(self.site)
+        approval = json.loads(data["approval"])
+        members = {r["id"]: r["members"] for r in c.source_inputs()[0]["groups"]}
+        resources = {}
+        for row in approval["resources"]:
+            resources[row["id"]] = dict(binding=row["binding_sha256"])
+            row["owner_evidence_sha256"] = c.digest(resources[row["id"]])
+        self.expected = dict(sha256=A, path="/fixture/demo", manager="system", allowed=["active"])
+        self.contracts = {}
+        for row in approval["groups"]:
+            name = row["id"]
+            cfg = dict(group=name, selection=approval["selection_sha256"], valid_from=1, valid_until=2,
+                       resources={k: resources[k] for k in members[name]}, services={"demo": self.expected})
+            self.contracts[name] = cfg
+            self.save(name+".json", encode(cfg))
+            row["owner_restore_evidence_sha256"] = c.digest(cfg)
+        data["approval"] = encode(approval)
+        fixture.review["inputs"]["approval"] = c.raw_hash(data["approval"])
+        self.bundle = c.compose(fixture.review, data, fixture.now)
+        self.save("dispatch.json", encode(self.bundle))
+        self.save("site.py", self.site)
+        self.save("policy.json", self.policy)
+        self.old = c.digest(self.bundle)
+        self.modes = ["scheduled", "manual"]
+        result = migration.migrate(self.directory, self.old, self.modes, True)
+        self.pin = result["dispatch_sha256"]
+        pair = json.loads((self.directory/"recurring.draft.json").read_bytes())
+        self.raw = pair["recovery-dispatch.json"].encode()
+        self.document = json.loads(self.raw)
+        self.record = dict(schema_version=1, dispatch_sha256=self.pin, enabled=True,
+                           erase_enrollment_sha256=self.bundle["review"]["enrollment_sha256"],
+                           modes=self.modes, valid_from=1, valid_until=4102444800, revisions={})
+        self.read = patch.object(installed, "_read", side_effect=self.inputs)
+        self.read.start()
+        self.addCleanup(self.read.stop)
+
+    def inputs(self, path, **kwargs):
+        if path == recurring.AUTHORIZATION:
+            return encode(self.record)
+        if path == installed.DISPATCH:
+            return self.raw
+        if path == installed.POLICY:
+            return self.policy
+        if path == installed.PROVIDER:
+            return c.source_inputs()[2]
+        raise AssertionError(path)
+
+    def save(self, name, raw):
+        path = self.directory/name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    def attempt(self):
+        return recurring.Attempt(installed, self.document, self.pin, "manual")
+
+    def test_preserve_private_history_and_reject_drift(self):
+        self.assertEqual(self.pin, migration.migrate(self.directory, self.old, self.modes)["dispatch_sha256"])
+        self.assertEqual(self.document["template"]["approval"], self.bundle["approval"])
+        self.assertEqual((self.directory/"site.py").read_bytes(), self.site)
+        self.assertEqual(migration.migrate_site(self.site).count(b"receipt['valid_until']"), 8)
+        with self.assertRaises(FileExistsError):
+            migration.migrate(self.directory, self.old, self.modes, True)
+        with self.assertRaises(ValueError):
+            migration.migrate_site(self.site.replace(b"time.time()", b"0", 1))
+        self.save("system-rebuild.json", b"{}")
+        with self.assertRaises(ValueError):
+            migration.migrate(self.directory, self.old, self.modes)
+
+    def test_installed_cycles_and_cleanup(self):
+        seen = []
+        def build(bundle, bindings, loader, check, pin):
+            attempt = loader
+            self.assertTrue(check())
+            for name, cfg in self.contracts.items():
+                self.assertTrue(attempt.contract(name, cfg))
+            seen.append(attempt)
+            return {}
+
+        with patch.object(installed.os, "getresuid", return_value=(0,0,0)), \
+             patch.object(installed, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))), \
+             patch.object(installed.socket, "gethostname", return_value=c.BOX), \
+             patch.object(installed, "_component_bytes"), patch.object(installed, "_remember"), \
+             patch.object(installed, "OPPORTUNITIES", self.directory), \
+             patch.object(installed, "_provider", side_effect=lambda raw, attempt: attempt), \
+             patch.object(installed, "_authorities", side_effect=build), \
+             patch.object(installed.systemd, "verify_legacy_inactive", return_value=True), \
+             patch.object(installed, "datetime", wraps=datetime) as clock, \
+             patch.object(c.runtime, "execute_recovery", side_effect=lambda **kw: kw["review"]):
+            requests = set()
+            for day, mode in enumerate(["scheduled", "manual", "scheduled", "manual"]):
+                clock.now.return_value = self.now + timedelta(days=day)
+                result = installed.run(self.pin, mode)
+                self.assertEqual(result["scheduled_date"], clock.now.return_value.date().isoformat())
+                requests.add(result["request_id"])
+                with self.assertRaisesRegex(ValueError, "replayed"):
+                    seen[-1].check()
+                if mode == "scheduled":
+                    with self.assertRaises(FileExistsError):
+                        installed.run(self.pin, mode)
+            self.assertEqual(len(requests), 4)
+            self.assertEqual(len(seen), 4)
+
+    def test_expiry_revocation_replay_and_wrong_medium(self):
+        attempt = self.attempt()
+        attempt.derive(self.policy, self.now)
+        with self.assertRaisesRegex(ValueError, "replayed"):
+            attempt.derive(self.policy, self.now)
+        with patch.object(recurring.time, "monotonic", return_value=attempt.deadline):
+            with self.assertRaisesRegex(ValueError, "evidence-expired"):
+                attempt.check()
+        for key, value, code in [("enabled",False,"revoked"), ("valid_until",2,"authority-expired"),
+                                 ("erase_enrollment_sha256",A,"target-not-authorized"),
+                                 ("dispatch_sha256",A,"authority-invalid")]:
+            with patch.dict(self.record, {key:value}), self.assertRaisesRegex(ValueError,code):
+                attempt.check()
+
+    def test_deploy_requires_exact_owner_record_and_new_attempt(self):
+        name = "system-rebuild"
+        attempt = self.attempt()
+        attempt.derive(self.policy, self.now)
+        key = c.digest([name, "demo", self.expected])
+        with self.assertRaisesRegex(ValueError, "revision-unapproved"):
+            attempt.service(name, "demo", self.expected, B)
+        self.record["revisions"][key] = B
+        with self.assertRaisesRegex(ValueError, "authority-changed"):
+            attempt.check()
+        current = self.attempt()
+        current.derive(self.policy, self.now)
+        self.assertTrue(current.service(name, "demo", self.expected, B))
+        with self.assertRaisesRegex(ValueError, "revision-unapproved"):
+            current.service(name, "demo", self.expected, A)
+        with self.assertRaisesRegex(ValueError, "service-record-invalid"):
+            current.service(name, "other", self.expected, B)
+        self.record["revisions"][A] = B
+        with self.assertRaisesRegex(ValueError, "service-record-invalid"):
+            self.attempt()
+
+    def test_diagnostics_are_closed(self):
+        self.assertTrue(installed.public_reason(recurring.Refused("owner-policy-revoked")).endswith("revoked"))
+        self.assertNotIn("private", installed.public_reason(recurring.Refused("private")))
+        self.assertTrue(installed.public_reason(ValueError("no unique enrolled card")).endswith("wrong-target"))

@@ -1,0 +1,149 @@
+"""Review v21 owner contracts offline. Never import the site or install output."""
+import argparse
+import ast
+import copy
+import importlib.util
+import json
+import math
+from pathlib import Path
+import warnings
+
+spec = importlib.util.spec_from_file_location("composer", Path(__file__).with_name("compose-recovery-dispatch.py"))
+c = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(c)
+require = c.require
+
+# Match complete expressions in named functions. In particular never rewrite
+# receipt/producer/consistency expiries, or accept an unknown lease dialect.
+RULES = (
+    ("recheck", "need(time.time() < cfg['valid_until'] and time.time() >= cfg['valid_from'])",
+     "need(read(path) == cfg and _box_attempt.contract(group, cfg))"),
+    ("verify_services", "sha(f, lambda: None) == expected['sha256']",
+     "_box_attempt.service(group, unit, expected, sha(f, lambda: None))"),
+    ("cfg", "need(value['valid_from'] <= time.time() < value['valid_until'])",
+     "need(_box_attempt.contract(group, value))"),
+    ("archive_boundary_recheck", "need(self.active and config['valid_from'] <= time.time() < config['valid_until'])",
+     "need(self.active and _box_attempt.contract(group, config))"),
+)
+
+
+def migrate_site(raw):
+    """Preserve every byte outside reviewed expressions, including comments."""
+    module = ast.parse(raw)
+    require(not any(isinstance(n, ast.Name) and n.id == "_box_attempt" for n in ast.walk(module)))
+    lines = raw.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1]+len(line))
+    edits = []
+    groups = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name.startswith("_box_group_")]
+    require(len(groups) == 9 and {n.name for n in groups} == {"_box_group_"+str(i) for i in range(9)})
+    ordinary = 0
+    for builder in groups:
+        counts = []
+        for function, old, new in RULES:
+            pattern = ast.dump(ast.parse(old, mode="eval").body)
+            matches = [node for fn in ast.walk(builder)
+                       if isinstance(fn, ast.FunctionDef) and fn.name == function
+                       for node in ast.walk(fn) if isinstance(node, (ast.Call, ast.Compare))
+                       and ast.dump(node) == pattern]
+            counts.append(len(matches))
+            for node in matches:
+                edits.append((offsets[node.lineno-1]+node.col_offset,
+                              offsets[node.end_lineno-1]+node.end_col_offset, new.encode()))
+        require(counts in ([1, 1, 0, 0], [0, 0, 1, 1]))
+        ordinary += counts[0]
+    require(ordinary == 8)
+    for start, end, replacement in sorted(edits, reverse=True):
+        raw = raw[:start]+replacement+raw[end:]
+    require(len(raw) <= c.installed.LIMIT)
+    compile(raw, "<private migration>", "exec", dont_inherit=True)
+    return raw
+
+
+def migrate(directory, pin, modes, write=False):
+    inventory, graph, provider, public = c.source_inputs()
+    groups = {row["id"]: set(row["members"]) for row in inventory["groups"]}
+
+    def names(bundle):
+        require(bundle["schema_version"] == 2 and bundle["inventory"] == inventory
+                and bundle["dependencies"] == graph)
+        files = {"site": ("site.py", bundle["provider_components"]["site"]),
+                 "policy": ("policy.json", bundle["review"]["policy_sha256"])}
+        for row in bundle["approval"]["groups"]:
+            require(row["id"] in groups)
+            files[row["id"]] = (row["id"]+".json", row["owner_restore_evidence_sha256"])
+        return files
+
+    original, files, parent = c.read_reviewed(directory, "dispatch.json", pin, names)
+    bundle = copy.deepcopy(original)
+    review = bundle["review"]
+    require(c.installed._runtime_pin(bundle) == review["owner_runtime_sha256"]
+            and c.digest(bundle["plan"]) == review["assembly_plan_sha256"])
+    approvals = {row["id"]: row for row in bundle["approval"]["resources"]}
+    services = {}
+    for name, members in groups.items():
+        row = c.installed._parse(files[name])
+        require(c.runtime.supervisor.canonical_json(row) == files[name]
+                and row["group"] == name and row["selection"] == review["selection_sha256"])
+        begin, end = row["valid_from"], row["valid_until"]
+        require(all(type(t) in (int, float) and math.isfinite(t) for t in (begin, end))
+                and 0 <= begin < end and row.get("revoked", False) is False
+                and row.get("status", "reviewed") == "reviewed")
+        resources = row.get("resources")
+        if resources is None:
+            require(name == "kindle-replay" and members == {"kindle-state"})
+            resources = {"kindle-state": row["resource"]}
+        require(set(resources) == members)
+        for key, resource in resources.items():
+            require(c.digest(resource) == approvals[key]["owner_evidence_sha256"]
+                    and resource["binding"] == approvals[key]["binding_sha256"])
+        for unit, expected in row.get("services", {}).items():
+            services[c.digest([name, unit, expected])] = c.sha(expected["sha256"])
+
+    site = migrate_site(files["site"])
+    bundle.update(provider_components={**public["public_components"], "site": c.raw_hash(site)},
+                  provider_sha256=public["provider_sha256"])
+    bundle["custody"]["runtime_manifest_sha256"] = public["runtime_manifest_sha256"]
+    evidence = bundle["plan"].get("generation_evidence")
+    if evidence is not None:
+        evidence.update(runtime_manifest={p: c.raw_hash((c.ROOT/p).read_bytes())
+                                          for p in c.package.RECOVERY_RUNTIME_FILES},
+                        runtime_manifest_sha256=public["runtime_manifest_sha256"])
+    review.update(owner_runtime_sha256=c.installed._runtime_pin(bundle),
+                  assembly_plan_sha256=c.digest(bundle["plan"]))
+    c.installed._validate(bundle, files["policy"], provider, review["mode"])
+    document = dict(schema_version=3, template=bundle, legacy_dispatch_sha256=pin,
+                    services=services, modes=sorted(modes))
+    c.installed.recurring.validate(c.installed, document)
+    raw = c.runtime.supervisor.canonical_json(document)
+    require(len(raw) <= c.installed.LIMIT)
+    result = dict(status="draft" if write else "checked", groups=len(groups),
+                  dispatch_sha256=c.raw_hash(raw), site_sha256=c.raw_hash(site),
+                  activation_authorized=False, admitted=False)
+    if write:
+        # One exclusive publication. The two strings retain exact bytes.
+        c.private.write_private(directory/"recurring.draft.json",
+            {"site.py": site.decode(), "recovery-dispatch.json": raw.decode()}, expected_parent=parent)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--dispatch-sha256", required=True)
+    parser.add_argument("--mode", choices=("manual", "scheduled"), action="append", required=True)
+    parser.add_argument("--write", action="store_true")
+    args = parser.parse_args()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            print(json.dumps(migrate(args.directory, args.dispatch_sha256, args.mode, args.write)))
+    except Exception:
+        print(json.dumps(dict(status="refused", reason="v21-review-mismatch", admitted=False)))
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

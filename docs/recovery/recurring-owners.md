@@ -1,0 +1,96 @@
+# Recurring installed recovery (#131)
+
+## Audit and trust boundary
+
+The schema 2 dispatcher pins a single date, request, plan and private site.
+The v21 resource and restore hashes cover canonical private owner records.
+Eight builders check a contract clock in the lease and the archive builder
+checks it twice. Changing one date invalidates the reviewed chain. A static
+service fragment pin also blocks legitimate deployments. The old dispatcher
+and unchanged site continue enforcing their original one-shot semantics.
+
+Schema 3 encloses that reviewed template. The separately approved raw
+dispatch SHA-256 authenticates both the template and migrated site, modes,
+service identities and predecessor digest. Owner records remain byte-for-byte
+intact. Their validity interval becomes historical evidence only upon explicit
+approval of the new pair. Selection, recovery obligations and installed code
+remain approved until replaced or revoked. Changes to membership, selectors,
+unit paths, manager, allowed states, adapter, runtime or policy require review
+and a new pin. No remote lookup, fallback discovery or automatic learning.
+
+## Offline migration
+
+Use a protected review copy. In an existing mode 0700 directory put mode 0600
+single-link files named dispatch.json, policy.json, site.py and one canonical
+<group-id>.json per inventory group. Use the independently retained raw
+dispatch digest. Run from the reviewed checkout.
+
+```sh
+python3 -IB scripts/migrate-recovery-contracts.py --directory /private/review \
+  --dispatch-sha256 "$OLD_PIN" --mode manual --mode scheduled
+```
+
+Specify only modes being approved, including the original mode. The default
+checks metadata without importing private code. Add --write to publish one
+exclusive recurring.draft.json with exact file contents. Compare both raw
+digests with a second check. Independently review the source diff and
+runtime manifest before approving any new pin. Only the known eight service
+and one archive dialects are supported. Unknown syntax, incomplete groups,
+bad predecessor hashes or a changed resource require owner review. Never
+extend an expired receipt. Producer, consistency and other evidence checks
+remain in the private provider. No command here installs or activates a pair.
+
+## Separate local authorization
+
+The root owner or trusted deployment process maintains the existing fixed
+dispatch and an independent /etc/gway-box/recovery-run-authority.json under
+the same protected path rules (root, regular, mode 0600, no links). Use one
+atomic file replacement under deployment exclusion. The exact fields are
+
+| Field | Reviewed value |
+| --- | --- |
+| schema_version | integer 1 |
+| dispatch_sha256 | approved schema 3 raw digest |
+| enabled | true to permit attempts, false to revoke |
+| modes | permitted subset of the approved modes |
+| erase_enrollment_sha256 | exact normalized target digest from the review |
+| valid_from, valid_until | integer Unix seconds, inclusive start and exclusive end of the destructive grant |
+| revisions | object mapping approved service identity hashes to current fragment SHA-256 values |
+
+The grant may cover multiple opportunities. It cannot extend an active
+attempt or authorize another card. Missing or expired grants block admission
+without changing owner policy. Deployment can publish an exact replacement
+hash for an enrolled service. Its key is Box's canonical JSON digest of
+[group, unit, original expected object], including the original fragment pin.
+The dispatch services map lists these keys and original pins. An absent
+override requires the original bytes. Obtain replacement pins from the
+independently authorized release, never from an unexplained observation.
+All existing state, path, identity, lock and live application checks still
+apply. Replace or remove the grant to stop future work. In-flight checks reject
+changes. Protect and audit root writes as for the installed policy itself.
+
+## Execution and recovery
+
+The existing run-installed command takes the new dispatch pin. Scheduled
+requests use the exact UTC opportunity and durable exclusive claim. Manual
+requests use random 128-bit IDs. Box recaptures generation observations from
+the pinned specification and revalidates identity under custody. Required
+unknowns defer. The monotonic attempt deadline never renews. The independent
+media owner still verifies enrollment, exclusivity and the approved custody
+strategy, including the explicit disposable-target case. Daily timer planning
+only returns a proposal.
+
+Keep the existing private 0700 opportunity directory provisioned for both
+modes. Preserve review-<request-id>.json, claims and maintenance journals.
+For interrupted schema 3 system groups, reconcile-installed additionally
+requires --request-id with the recorded ID. It verifies the original
+restoration binding and obtains independent restoration proofs. It cannot
+resume a backup. Historical files confer no execution authority.
+
+For installed-recovery-owner-contract-changed check the reviewed local
+records. For service-revision-unapproved compare the deployment receipt.
+For run-authority-expired review the separate erase grant. For
+run-evidence-expired or run-evidence-replayed reconcile the attempt and
+wait for another eligible opportunity. For target-not-authorized or
+wrong-target verify enrollment without modifying media. Keep private
+records, digests, code and diagnostics off public issue threads.

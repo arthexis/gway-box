@@ -16,7 +16,7 @@ import socket
 import stat
 import sys
 import time
-from types import ModuleType, MappingProxyType
+from types import SimpleNamespace, ModuleType, MappingProxyType
 
 POLICY=Path("/etc/gway-box/recovery-policy.json")
 DISPATCH=Path("/etc/gway-box/recovery-dispatch.json")
@@ -33,6 +33,7 @@ def load(name):
     return module
 
 
+recurring=load("recovery-recurring")
 coordinator=load("recovery-coordinator")
 timer=coordinator.timer
 selected=coordinator.selected
@@ -374,7 +375,7 @@ def _capture_sqlite_set(binding,captured,restored,remaining,proof):
         raise Deferred("selected SQLite set identity changed")
 
 
-def _provider(raw):
+def _provider(raw, *, attempt=None):
     # Authenticate the complete fixed component closure before executing any
     # provider/fragment byte (never a .pyc or a JSON-selected import).
     def build(bundle):
@@ -389,6 +390,9 @@ def _provider(raw):
         for key in ("root","media","group-adapters"):
             if key in parts:
                 parts[key]=partial(parts[key],runtime=coordinator)
+        if attempt is not None:
+            # Inject capabilities only into the exact authenticated private module.
+            parts["site"].__globals__["_box_attempt"] = attempt
         return builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
     return build
 
@@ -538,6 +542,11 @@ def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_dir
                    dispatch_sha256=dispatch_sha256)
 
 
+def _recurring_api():
+    return SimpleNamespace(selected=selected, coordinator=coordinator, timer=timer,
+                           _gate=_gate, _parse=_parse, _read=_read, digest=digest, DISPATCH=DISPATCH)
+
+
 def _installed_inputs(pin,mode):
     if (os.getresuid()!=(0,0,0) or not sys.flags.isolated
             or socket.gethostname().split(".",1)[0]!="gway-001"):
@@ -546,7 +555,13 @@ def _installed_inputs(pin,mode):
     raw=_read(DISPATCH,uid=0,private=True)
     if hashlib.sha256(raw).hexdigest()!=pin:
         raise Deferred("explicit owner-approved dispatch pin differs")
-    bundle=_parse(raw)
+    document=_parse(raw)
+    bundle=document
+    if document.get("schema_version")==3:
+        bundle=recurring.validate(_recurring_api(), document)
+        if mode is not None and mode not in document["modes"]:
+            raise recurring.Refused("run-authority-invalid")
+        mode=None  # Validate the immutable original first, then each derived run.
     policy_raw=_read(POLICY,uid=0,private=True)
     provider_raw=_read(PROVIDER,uid=0,private=False)
     _validate(bundle,policy_raw,provider_raw,bundle["review"]["mode"] if mode is None else mode)
@@ -554,11 +569,55 @@ def _installed_inputs(pin,mode):
         # Timer planning and initial admission verify component availability
         # without importing anything. Reverify at the actual provider load.
         _component_bytes(bundle)
-    return bundle,policy_raw,provider_raw
+    return document,policy_raw,provider_raw
+
+
+def _history(request):
+    if not selected.REQUEST.fullmatch(request):
+        raise Deferred("invalid request")
+    return OPPORTUNITIES/("review-"+request+".json")
+
+
+def _remember(pin, bundle, record):
+    path=_history(bundle["review"]["request_id"])
+    raw=selected.supervisor.canonical_json(dict(dispatch_sha256=pin, bundle=bundle,
+                                               authority_sha256=digest(record)))
+    if len(raw)>LIMIT or path.parent.resolve(strict=True)!=path.parent:
+        raise Deferred("attempt evidence unavailable")
+    info=path.parent.lstat()
+    if info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o700:
+        raise Deferred("private opportunity directory required")
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    except FileExistsError:
+        raise recurring.Refused("run-evidence-replayed") from None
+    with os.fdopen(fd,"wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    selected.supervisor.tree.sync_dir(path.parent)
+    if _read(path,uid=0,private=True)!=raw:
+        raise Deferred("attempt evidence changed")
 
 
 def run(pin,mode):
     bundle,policy_raw,provider_raw=_installed_inputs(pin,mode)
+    if bundle["schema_version"]==3:
+        attempt=recurring.Attempt(_recurring_api(),bundle,pin,mode)
+        try:
+            current=attempt.derive(policy_raw,datetime.now(timezone.utc))
+
+            def execute(**options):
+                attempt.check()
+                _remember(pin,current,attempt.record)
+                attempt.check()
+                return coordinator.execute_recovery(**options)
+
+            return _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
+                             slot_directory=OPPORTUNITIES,loader=partial(_provider,attempt=attempt),
+                             execute=execute,legacy_check=lambda: attempt.check() and systemd.verify_legacy_inactive())
+        finally:
+            attempt.closed=True
     return _dispatch(bundle,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
                      slot_directory=OPPORTUNITIES,loader=_provider,execute=coordinator.execute_recovery,
                      legacy_check=systemd.verify_legacy_inactive)
@@ -630,16 +689,26 @@ def _reconcile(bundle,policy_raw,provider_raw,dispatch_sha256,name,*,loader,pack
             "reservation_released":False,"production_last_good":False}
 
 
-def reconcile(pin,name):
+def reconcile(pin,name,request=None):
     bundle,policy_raw,provider_raw=_installed_inputs(pin,None)
+    if bundle["schema_version"]==3:
+        if not request:
+            raise Deferred("exact interrupted request required")
+        saved=_parse(_read(_history(request),uid=0,private=True))
+        bundle=saved["bundle"]
+        if saved["dispatch_sha256"]!=pin or bundle["review"]["request_id"]!=request:
+            raise Deferred("interrupted dispatch differs")
+    elif request is not None:
+        raise Deferred("unexpected request")
     return _reconcile(bundle,policy_raw,provider_raw,pin,name,
                       loader=_provider,package_scope=coordinator.system.hold_debian_packages)
 
 
 def _timer_plan(bundle,policy_raw,pin,now):
-    review=bundle["review"]
+    daily=bundle["schema_version"]==3
+    review=(bundle["template"] if daily else bundle)["review"]
     result=timer.plan(policy_raw,now,estimated_seconds=review["estimated_seconds"],
-                      scheduled_date=review["scheduled_date"])
+                      scheduled_date=None if daily else review["scheduled_date"],daily=daily)
     # This is only a reviewable unit plan, not the old development unit.
     # Mount isolation is necessary for the media owner. PrivateDevices and
     # ProtectHome would prevent the reviewed root/non-root capture. No
@@ -656,7 +725,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateMounts=yes
 """
-    result.update(mode="installed-one-shot",dispatch_sha256=pin,live_runner_available=False,
+    result.update(mode="installed-daily" if daily else "installed-one-shot",dispatch_sha256=pin,live_runner_available=False,
                   activation_authorized=False,admitted=False)
     return result
 
@@ -664,3 +733,46 @@ PrivateMounts=yes
 def plan(pin):
     bundle,policy_raw,_=_installed_inputs(pin,"scheduled")
     return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
+
+def public_reason(exc):
+    # Only fixed codes cross the private provider boundary.
+    if isinstance(exc, recurring.Refused) and len(exc.args)==1 and type(exc.args[0]) is str:
+        if exc.args[0] in recurring.REASONS:
+            return "installed-recovery-"+exc.args[0]
+    if isinstance(exc, coordinator.system.AggregateCPUDeferred):
+        return "installed-recovery-aggregate-cpu-pressure"
+    if isinstance(exc, (Deferred, ValueError, coordinator.system.Deferred, selected.Deferred)) and len(exc.args)==1 and type(exc.args[0]) is str:
+        codes={"no unique enrolled card":"wrong-target",
+               "package manager busy":"package-lock-busy",
+               "package locks no longer held":"package-lock-lost",
+               "resource pressure exceeds reviewed bound":"resource-pressure",
+               "available memory below reviewed bound":"resource-pressure",
+               "measured staging capacity below reviewed bound":"staging-capacity",
+               "private resource review incomplete":"owner-contract-invalid",
+               "private resource review mismatch":"owner-contract-invalid",
+               "private group review incomplete":"owner-contract-invalid",
+               "private group review mismatch":"owner-contract-invalid",
+               "private recovery policy not enabled":"owner-policy-revoked",
+               "enrolled card or protected binding changed":"wrong-target",
+               "enrolled card mounted, in use or read-only":"target-busy",
+               "explicit owner-approved dispatch pin differs":"policy-mismatch",
+               "installed dispatch provenance differs":"policy-mismatch",
+               "reviewed owner component content differs":"adapter-mismatch",
+               "outside exact authorized dispatch window":"outside-window",
+               "legacy backup exclusion unavailable":"legacy-backup-active",
+               "complete installed resource contracts missing":"owner-contract-invalid"}
+        if exc.args[0] in codes:
+            return "installed-recovery-"+codes[exc.args[0]]
+    # Classify failures from the pinned legacy and migrated site without
+    # exposing exception text, paths, source lines or local variables.
+    reason='unavailable-or-unreconciled'
+    trace=exc.__traceback__
+    while trace:
+        code=trace.tb_frame.f_code
+        if code.co_filename==str(COMPONENTS/"site.py"):
+            if code.co_name=="verify_services":
+                return "installed-recovery-service-observation-failed"
+            if code.co_name in ("cfg","authority","recheck","archive_boundary_recheck"):
+                reason="owner-contract-or-evidence-invalid"
+        trace=trace.tb_next
+    return "installed-recovery-"+reason
