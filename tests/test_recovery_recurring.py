@@ -201,6 +201,25 @@ class RecurringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             migration.migrate(self.directory, pin, self.modes)
 
+    def test_isolated_export_pack_is_attempt_local(self):
+        source = b"""
+def exports():
+    need(cfg['executables'][str(module/'ocpp_csms/export_contract.py')] == sha(module/'ocpp_csms/export_contract.py',guard))
+    need(hashlib.file_digest(pack,'sha256').hexdigest()==cfg['csms_package_sha256'])
+    argv = ['/usr/bin/bwrap','--unshare-all','--clearenv','--uid','65534','--gid','65534','--cap-drop','ALL']
+"""
+        self.assertIn(b"_box_attempt.export_snapshot", migration.durable_scopes(source))
+        with self.assertRaises(ValueError):
+            migration.durable_scopes(source.replace(b"65534", b"0"))
+        for current, other in ((A,B), (B,A)):
+            attempt = self.attempt()
+            attempt.derive(self.policy, self.now)
+            module = Path("/fixture")
+            attempt.observed[module/"ocpp_csms/export_contract.py"] = current
+            self.assertTrue(attempt.export_snapshot(module, current))
+            with self.assertRaisesRegex(ValueError, "resource-changed"):
+                attempt.export_snapshot(module, other)
+
     def test_candidate_interpreter_uses_running_authority_only(self):
         prior = migration.migrate_site(self.site)
         check = f"""

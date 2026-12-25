@@ -93,6 +93,25 @@ def durable_scopes(raw):
             nodes.append(node)
             pending.extend(ast.iter_child_nodes(node))
         interpreter_gates(nodes, edits, offsets)
+        if fn.name == "exports" and "csms_package_sha256" in ast.unparse(fn):
+            # Only the isolated unprivileged replay dialect is eligible.
+            flags = [x.value for x in ast.walk(fn) if isinstance(x, ast.Constant)
+                     and type(x.value) is str]
+            require(all(x in flags for x in ("/usr/bin/bwrap", "--unshare-all", "--clearenv",
+                    "--uid", "--gid", "65534", "--cap-drop", "ALL")))
+            for old, new in (
+                ("cfg['executables'][str(module/'ocpp_csms/export_contract.py')]",
+                 "_box_attempt.resource(module/'ocpp_csms/export_contract.py', 'executable', guard)"),
+                ("hashlib.file_digest(pack,'sha256').hexdigest()==cfg['csms_package_sha256']",
+                 "_box_attempt.export_snapshot(module, hashlib.file_digest(pack,'sha256').hexdigest())"),
+            ):
+                pattern = ast.dump(ast.parse(old, mode="eval").body)
+                found = [x for x in ast.walk(fn) if isinstance(x, (ast.Subscript, ast.Compare))
+                         and ast.dump(x) == pattern]
+                require(len(found) == 1)
+                x = found[0]
+                edits.append((offsets[x.lineno-1]+x.col_offset,
+                              offsets[x.end_lineno-1]+x.end_col_offset, new.encode()))
         if fn.name not in scopes:
             continue
         kind = scopes[fn.name]

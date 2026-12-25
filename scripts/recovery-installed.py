@@ -608,6 +608,7 @@ class Attempt:
         self.modes = envelope["modes"]
         self.mode = mode
         self.observed = {}
+        self.export_packs = {}
         self.closed = self.started = False
         self.groups = {g["id"]: g["owner_restore_evidence_sha256"]
                        for g in template["approval"]["groups"]}
@@ -661,6 +662,14 @@ class Attempt:
         require(self.started and digest(cfg) == self.groups.get(group)
                 and cfg["group"] == group and cfg["selection"] == self.review["selection_sha256"],
                 "owner-contract-changed")
+        return True
+
+    def export_snapshot(self, module, observed):
+        self.check()
+        require(self.started and module/"ocpp_csms/export_contract.py" in self.observed,
+                "owner-contract-invalid")
+        selected._sha(observed)
+        require(self.export_packs.setdefault(module, observed) == observed, "resource-changed")
         return True
 
     def interpreter_digest(self, candidate):
