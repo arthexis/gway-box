@@ -174,6 +174,49 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(list(path.iterdir()), [path/"lost+found"])
         self.assertEqual(outside.read_bytes(), b"retain")
 
+    def test_replacement_special_inode_can_be_unlinked_only_explicitly(self):
+        path = self.fixture.w.dst_root
+        fifo = path/"historical-fifo"
+        os.mkfifo(fifo)
+        number = media._number(path.stat().st_dev)
+        with self.assertRaises(ValueError):
+            media._volume(path,number,lambda:None)
+        self.assertEqual(media._volume(path,number,lambda:None,allow_special=True),0)
+        media._volume(path,number,lambda:None,remove=True,allow_special=True)
+        self.assertFalse(fifo.exists())
+
+    def test_replacement_socket_is_unlinked_without_open(self):
+        import socket
+        try:
+            sock=socket.socket(socket.AF_UNIX)
+        except PermissionError:
+            self.skipTest("local sandbox disallows sockets")
+        with sock:
+            path=self.fixture.w.dst_root
+            sockpath=path/"old-socket"
+            sock.bind(str(sockpath))
+            number=media._number(path.stat().st_dev)
+            self.assertEqual(media._volume(path,number,lambda:None,allow_special=True),0)
+            media._volume(path,number,lambda:None,remove=True,allow_special=True)
+            self.assertFalse(sockpath.exists())
+
+    def test_autonomous_custody_accepts_future_empty_base_without_creation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            parent=Path(d).resolve()
+            state=parent/"state";state.mkdir()
+            workspace=parent/"work";workspace.mkdir()
+            base=parent/"base-once-new"
+            bundle=dict(plan={"base_capture":{}},state=str(state),workspace=str(workspace),
+                        base_root=str(base/"root"),base_firmware=str(base/"firmware"))
+            evidence=dict(media._staging_evidence(bundle))
+            self.assertEqual(evidence[base/"root"],parent)
+            self.assertEqual(evidence[base/"firmware"],parent)
+            self.assertFalse(base.exists())
+            bundle["plan"]={}
+            with self.assertRaises((ValueError,OSError)):
+                list(media._staging_evidence(bundle))
+
     def test_reuse_pin_rechecked_before_mutation(self):
         paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
         previous = paths["firmware"]/"previous"
@@ -203,6 +246,18 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             media._check_capacity(runtime, self.bundle, paths, projection)
         self.assertEqual(previous.read_bytes(), b"untouched")
+
+    def test_namespace_missing_only_for_exited_task(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            task=Path(d)/"task"
+            self.assertTrue(media._exited_task(task))
+            task.mkdir()
+            self.assertFalse(media._exited_task(task))
+            (task/"stat").write_text("1 (weird) name) R 0 0")
+            self.assertFalse(media._exited_task(task))
+            (task/"stat").write_text("1 (weird) name) Z 0 0")
+            self.assertTrue(media._exited_task(task))
 
     def test_mount_namespace_and_mount_identity(self):
         path = Path("/fixture/storage")

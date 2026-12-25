@@ -69,6 +69,20 @@ def exact_pattern(relative):
     return "/" + "".join("\\" + ch if ch in "*?[\\" else ch for ch in relative)
 
 
+def verify_ipc(spec, source_root=Path("/")):
+    # A reviewed pathname may disappear, but it may never silently turn
+    # into durable data (including a symlink) behind a persistent exclude.
+    for p in spec["runtime_ipc"]:
+        item=Path(source_root)/path(p).relative_to("/")
+        require(item.parent.resolve(strict=False)==item.parent,
+                "runtime IPC parent changed")
+        if os.path.lexists(item):
+            info=item.lstat()
+            require(stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode),
+                    "runtime IPC became durable file")
+    return True
+
+
 def _check(guard, deadline):
     require(time.monotonic() < deadline, "base capture deadline exceeded")
     require(guard() is True, "base capture custody unavailable")
@@ -391,11 +405,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     # Exclude the private output and staging tree even on a nonstandard path.
     if source_root in parent.parents:
         root_excluded.add(str(parent.relative_to(source_root)))
-    for p in spec["runtime_ipc"]:
-        item=source_root/path(p).relative_to("/")
-        if os.path.lexists(item):
-            s=item.lstat()
-            require(stat.S_ISSOCK(s.st_mode) or stat.S_ISFIFO(s.st_mode), "runtime IPC became durable file")
+    verify_ipc(spec,source_root)
     for p in spec["swap"]:
         item=source_root/path(p).relative_to("/")
         require(item.is_file() and not item.is_symlink() and item.stat().st_size>0,
@@ -515,5 +525,6 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             for suffix in ("","-wal","-shm","-journal"):_remove_partial_file(root,Path(str(root/rel)+suffix))
         _sqlite(source_root/rel,root/rel,guard,deadline)
     _rewrite_boot(root,firmware,enrollment,source_identity)
+    verify_ipc(spec,source_root)
     _check(guard,deadline)
     return {"status":"base-generated","resumed":resumed,"source_untouched":True,"media_written":False}

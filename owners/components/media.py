@@ -75,6 +75,18 @@ def _check_mounts(rows, numbers, allowed):
     return seen
 
 
+def _exited_task(task):
+    # A zombie/exiting thread may retain its proc directory after release
+    # of its mount namespace. Only a positively observed dead task (or a
+    # vanished proc entry) can explain a missing namespace.
+    try:
+        raw=_text(task/"stat")
+    except (FileNotFoundError, ProcessLookupError):
+        return not task.exists()
+    tail=raw.rpartition(") ")[2].split()
+    return len(tail)>0 and tail[0] in ("Z","X","x")
+
+
 def _namespaces(numbers, allowed, namespace, deadline):
     require(os.readlink("/proc/self/ns/mnt") == namespace != os.readlink("/proc/1/ns/mnt"))
     # A hidden process list cannot prove exclusion. Look at each distinct
@@ -106,8 +118,8 @@ def _namespaces(numbers, allowed, namespace, deadline):
                 _check_mounts(_mountinfo(data), numbers, {})
                 seen.add(ns)
             except (FileNotFoundError, ProcessLookupError):
-                # Only a task which has actually exited may disappear.
-                if task.exists():
+                # Never ignore a live task with an unreadable namespace.
+                if not _exited_task(task):
                     raise
     require(os.readlink("/proc/1/ns/mnt") in seen and count > 0)
 
@@ -254,7 +266,7 @@ def _unmount(path):
         raise OSError(ctypes.get_errno(), "normal candidate unmount failed")
 
 
-def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None):
+def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None, allow_special=False):
     """Account for allocated regular files or clear a held, reviewed volume."""
     if seen is None:
         seen = set()
@@ -272,13 +284,17 @@ def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None):
                 if root and name == "lost+found":
                     require(not os.listdir(child))
                     continue
-                allocated += _walk_volume(child, device, check, remove=remove, root=False, seen=seen)
+                allocated += _walk_volume(child, device, check, remove=remove, root=False, seen=seen, allow_special=allow_special)
             finally:
                 os.close(child)
             if remove:
                 os.rmdir(name, dir_fd=fd)
         else:
-            require(stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode))
+            require(stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode) or
+                    (allow_special and (stat.S_ISFIFO(entry.st_mode) or stat.S_ISSOCK(entry.st_mode)
+                                        or stat.S_ISCHR(entry.st_mode) or stat.S_ISBLK(entry.st_mode))))
+            # Special files in the obsolete root are accounted by metadata only.
+            # Unlink after the exact replacement pin/intent; never open them.
             if stat.S_ISREG(entry.st_mode) and entry.st_ino not in seen:
                 seen.add(entry.st_ino)
                 allocated += entry.st_blocks * 512
@@ -287,13 +303,13 @@ def _walk_volume(fd, device, check, *, remove=False, root=True, seen=None):
     return allocated
 
 
-def _volume(path, number, check, *, remove=False):
+def _volume(path, number, check, *, remove=False, allow_special=False):
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:
         device = os.fstat(fd).st_dev
         require(_number(device) == number)
         check()
-        return _walk_volume(fd, device, check, remove=remove)
+        return _walk_volume(fd, device, check, remove=remove, allow_special=allow_special)
     finally:
         os.close(fd)
 
@@ -306,7 +322,8 @@ def _check_capacity(runtime, bundle, paths, projection, owner=None):
                                                 owner.deadline) == review["replacement_sha256"])
         for volume, number in zip(("firmware", "root"), owner.parts):
             path = paths[volume]
-            reclaim = _volume(path, number, lambda: runtime.supervisor.remaining(owner.deadline))
+            reclaim = _volume(path, number, lambda: runtime.supervisor.remaining(owner.deadline),
+                              allow_special=(volume == "root"))
             fs = os.statvfs(path)
             size = projection[volume]
             require(fs.f_frsize > 0 and fs.f_bavail * fs.f_frsize + reclaim >=
@@ -329,6 +346,27 @@ def _normalized_observation(runtime, enrollment, device, observation, allowed):
             require(row["mountpoints"] == [str(path)])
             row["mountpoints"] = [None]
     runtime.card.media.recheck(device, enrollment, observation)
+
+
+def _staging_evidence(bundle):
+    """Validate existing or future private base paths without creating a base."""
+    autonomous = "base_capture" in bundle.get("plan", {})
+    base_root, base_firmware = (Path(bundle[k]) for k in ("base_root", "base_firmware"))
+    virtual_base = autonomous and not os.path.lexists(base_root.parent)
+    if virtual_base:
+        staging=base_root.parent.parent
+        workspace=Path(bundle["workspace"])
+        require(base_root == base_root.parent/"root" and base_firmware == base_root.parent/"firmware"
+                and base_root.parent.name.startswith("base-once-")
+                and staging.resolve(strict=True)==staging and staging.is_dir()
+                and staging.stat().st_dev==workspace.stat().st_dev
+                and not (workspace==base_root.parent or workspace in base_root.parent.parents
+                         or base_root.parent in workspace.parents))
+    for key in ("state", "workspace", "base_root", "base_firmware"):
+        directory=Path(bundle[key])
+        evidence=directory.parent.parent if virtual_base and key in ("base_root", "base_firmware") else directory
+        require(evidence.resolve(strict=True)==evidence and evidence.is_dir())
+        yield directory,evidence
 
 
 class Custody:
@@ -474,10 +512,9 @@ class Custody:
         self.devices = {"prior_device_number": None if self.single else self.previous[0], "target_device_number": self.numbers[0],
                         "partition_device_numbers": self.parts, "protected_device_numbers": protected}
         state = self.runtime.supervisor.private_directory(self.bundle["state"])
-        for key in ("state", "workspace", "base_root", "base_firmware"):
-            directory = Path(self.bundle[key])
+        for directory, evidence in _staging_evidence(self.bundle):
             require((self.single or not self.runtime.supervisor.overlaps(self.prior, directory)) and
-                    _number(directory.lstat().st_dev) not in (*self.numbers, self.devices["prior_device_number"]))
+                    _number(evidence.lstat().st_dev) not in (*self.numbers, self.devices["prior_device_number"]))
         sizes = [self.enrollment["size_bytes"], *(p["size_bytes"] for p in self.enrollment["partitions"])]
         with ExitStack() as stack:
             if not self.single:
@@ -551,7 +588,7 @@ class Mounted:
         self.started = True
         for path, number in zip((self.target_firmware, self.target_root), owner.parts):
             check()
-            _volume(path, number, check, remove=True)
+            _volume(path, number, check, remove=True, allow_special=(path == self.target_root))
             check()
 
     def recheck(self):

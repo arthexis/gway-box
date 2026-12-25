@@ -119,7 +119,7 @@ def worktree_manifest(path, *, deadline):
                      allow_empty_lost_found=False, delegated=("state", "devices"))
 
 
-def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None, direct_paths=()):
+def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None, direct_paths=(), replacement=False):
     """Hash actual payloads incrementally, including root metadata and links.
 
     FAT has no Unix xattrs/ACLs/ownership. Compare exact paths/types/contents,
@@ -187,6 +187,22 @@ def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, pr
             emit(row)
         elif stat.S_ISLNK(before.st_mode) and not firmware:
             row.update(kind="symlink", target=os.readlink(node))
+            emit(row)
+        elif replacement and not firmware and (stat.S_ISFIFO(before.st_mode) or
+                stat.S_ISSOCK(before.st_mode) or stat.S_ISCHR(before.st_mode) or stat.S_ISBLK(before.st_mode)):
+            # An obsolete, explicitly authorized target may contain historical
+            # special inodes. Bind their metadata without ever opening them.
+            # This exception is NOT available to a newly assembled candidate.
+            row.update(kind="replacement-special", file_type=stat.S_IFMT(before.st_mode))
+            if stat.S_ISCHR(before.st_mode) or stat.S_ISBLK(before.st_mode):
+                row["device"] = [os.major(before.st_rdev), os.minor(before.st_rdev)]
+            if before.st_nlink > 1:
+                key = (before.st_dev, before.st_ino)
+                link = links.setdefault(key, [relative, before.st_nlink, 0])
+                if link[1] != before.st_nlink:
+                    raise Deferred("changed replacement hardlink set")
+                link[2] += 1
+                row["hardlink_first"] = link[0]
             emit(row)
         else:
             raise Deferred("unsupported staged filesystem object")
@@ -395,7 +411,8 @@ def assembly(root, firmware, enrollment, deadline):
 def replacement_digest(root, firmware, enrollment, deadline):
     """Pin both existing trees and their exact enrollment before preparation."""
     observed = {
-        "root": manifest(root, firmware=False, deadline=deadline, allow_empty_lost_found=True),
+        "root": _manifest(root, firmware=False, deadline=deadline, allow_empty_lost_found=True,
+                          delegated=(), replacement=True),
         "firmware": manifest(firmware, firmware=True, deadline=deadline),
         "enrollment_sha256": media.digest(media.normalize_enrollment(enrollment)),
     }

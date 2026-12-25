@@ -296,6 +296,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             return True
         def unmounted():
             stable_root()
+            if autonomous:
+                assembly.base_capture.verify_ipc(plan["base_capture"])
             observation=observe(deadline)
             card.media.recheck(device,enrollment,observation)
             assembly.verify_generation_source(plan,enrollment,request,observation)
