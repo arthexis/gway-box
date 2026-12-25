@@ -21,15 +21,17 @@ def site_source():
     def validate_identity():
         for name, x in cfg['executables'].items():
             p = P(name)
-            need(p.resolve(strict=True)==p and p.is_file() and sha(p, lambda: None) == x)
+            need(p.resolve(strict=True) == p and p.is_file() and sha(p, lambda: None) == x)
     def client_only_proof(phase, prior, guard):
         rows = []
         for item in cfg['client_only_consumers']['rows']:
             need(set(item) == {'id','path','sha256','reviewed_no_local_server'})
             source = P(item['path'])
+            need(source.is_absolute() and source.resolve(strict=True)==source and source.is_file())
             need(sha(source, guard) == item['sha256'])
             if candidate is not None:
                 restored = candidate/source.relative_to('/')
+                need(restored.resolve(strict=True)==restored and restored.is_file())
                 need(sha(restored, guard) == item['sha256'])
             rows.append([item['id'], item['sha256']])
         return rows
@@ -199,6 +201,18 @@ class RecurringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             migration.migrate(self.directory, pin, self.modes)
 
+    def test_upgrade_measured_client_proof_uses_anchored_reader(self):
+        old = self.site
+        for _, before, after in migration.RULES:
+            if before.startswith("need("):
+                old = old.replace(before.encode(), after.encode())
+        for _, before, after in migration.RESOURCE_RULES:
+            old = old.replace(before.encode(), after.encode())
+        upgraded = migration.migrate_site(old, recurring=True)
+        self.assertEqual(upgraded, migration.migrate_site(self.site))
+        self.assertNotIn(b".resolve(", upgraded)
+        self.assertNotIn(b"sha(restored", upgraded)
+
     def test_current_content_across_runs_and_candidate_integrity(self):
         live = self.directory/"live"
         candidate = self.directory/"candidate"
@@ -247,15 +261,18 @@ class RecurringTests(unittest.TestCase):
             attempt.resource(paths[0], "executable")
         (live/"tool").unlink()
         (live/"tool").symlink_to(live/"conf")
-        with self.assertRaisesRegex(ValueError, "link-scope") as error:
+        with self.assertRaisesRegex(ValueError, "changed") as error:
             attempt.resource(paths[0], "executable")
         self.assertEqual(installed.public_reason(error.exception),
-                         "installed-recovery-resource-link-scope-source-executable-0")
+                         "installed-recovery-resource-changed-source-executable-0")
 
     def resource_fixture(self):
         attempt = self.attempt()
         attempt.derive(self.policy, self.now)
-        attempt.bundle["plan"]["base_capture"] = {"strategy": "local-system-v1"}
+        attempt.bundle["plan"]["base_capture"] = dict(strategy="local-system-v1",
+            native_sqlite=[], mutable_files=[], raw_sqlite_archives=[], runtime_ipc=[], swap=[])
+        attempt.bundle["plan"]["mappings"] = []
+        attempt.bundle["selection"]["bindings"] = []
         live = self.directory/"live"
         live.mkdir()
         unit = Path("/home/fixture/.config/systemd/user/demo.service")
@@ -332,6 +349,8 @@ class RecurringTests(unittest.TestCase):
         pointer.symlink_to("releases/0123456789ab")
         with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
             verify(direct, dict(status="direct-candidate"))
+        pointer.unlink()
+        pointer.symlink_to("/home/fixture/.local/share/demo/releases/0123456789ab")
         restored.unlink()
         with self.assertRaisesRegex(ValueError, "resource-missing"):
             verify(direct, dict(status="direct-candidate"))
@@ -368,7 +387,7 @@ class RecurringTests(unittest.TestCase):
         attempt, live, paths, unit, package, target = self.resource_fixture()
         alias = live/"lib"
         alias.unlink()
-        alias.symlink_to("/usr/local/lib")
+        alias.symlink_to("/run/state")
         with self.assertRaisesRegex(ValueError, "link-scope"):
             attempt.resource(Path(paths[0][0]), "service")
         attempt.content["exclude"].append(str(target.parent)+"/***")
@@ -397,14 +416,74 @@ class RecurringTests(unittest.TestCase):
         link = candidate/unit.relative_to("/")
         link.unlink()
         link.symlink_to(live/target.relative_to("/"))
-        with self.assertRaisesRegex(ValueError, "link-scope") as error:
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch") as error:
             attempt.verify_resources(candidate)
         self.assertEqual(installed.public_reason(error.exception),
-                         "installed-recovery-resource-link-scope-candidate-service-0")
+                         "installed-recovery-resource-candidate-mismatch-candidate-service-0")
         link.unlink()
         link.symlink_to(unit)
-        with self.assertRaisesRegex(ValueError, "link-scope"):
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
             attempt.verify_resources(candidate)
+
+    def test_relative_configuration_links_follow_directory_stack(self):
+        attempt, live, *_ = self.resource_fixture()
+        (live/"area/sub").mkdir(parents=True)
+        (live/"area/files").mkdir()
+        (live/"area/files/value").write_bytes(b"right")
+        (live/"area/sub/files").mkdir()
+        (live/"area/sub/files/value").write_bytes(b"wrong")
+        # A lexical normpath would choose the wrong file here.
+        (live/"area/sub/redirect").symlink_to("../files")
+        (live/"area/sub/settings").symlink_to("redirect/../files/./value")
+        path = Path("/area/sub/settings")
+        self.assertEqual(attempt.resource(path, "configuration"), c.raw_hash(b"right"))
+        self.assertEqual(attempt.observed[path][3][0], Path("/area/files/value"))
+        direct = self.directory/"direct"
+        shutil.copytree(live, direct, symlinks=True)
+        self.assertTrue(attempt.verify_resources(direct))
+        cfg = dict(client_only_consumers=dict(rows=[
+            dict(id="consumer", path=str(path), reviewed_no_local_server=True)]))
+        env = dict(P=Path, cfg=cfg, need=self.assertTrue, candidate=direct, _box_attempt=attempt)
+        exec(migration.migrate_site(self.site), env)
+        proof = env["_box_group_0"]({}, group="demo")[2]
+        self.assertEqual(proof(None, None, lambda: None), [["consumer", c.raw_hash(b"right")]])
+        (direct/"area/files/value").write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "candidate-mismatch"):
+            attempt.verify_resources(direct)
+
+    def test_selected_link_target_requires_matching_assembly_scope(self):
+        attempt, live, *_ = self.resource_fixture()
+        plan = attempt.bundle["plan"]
+        del plan["base_capture"]
+        plan["mappings"] = [dict(volume="root", source="entry", resource="data", destination="payload")]
+        attempt.bundle["selection"]["bindings"] = [dict(id="data", selectors=[
+            dict(id="entry", kind="directory", path="/payload")])]
+        (live/"payload").mkdir()
+        (live/"payload/report").write_bytes(b"ok")
+        (live/"shortcut").symlink_to("/payload/report")
+        self.assertEqual(attempt.resource(Path("/shortcut"), "executable"), c.raw_hash(b"ok"))
+        (live/"outside").write_bytes(b"no")
+        (live/"second").symlink_to("/outside")
+        with self.assertRaisesRegex(ValueError, "link-scope"):
+            attempt.resource(Path("/second"), "configuration")
+
+    def test_base_omissions_and_above_root_are_never_link_targets(self):
+        attempt, live, *_ = self.resource_fixture()
+        plan = attempt.bundle["plan"]
+        plan["base_capture"]["swap"] = ["/area/swap"]
+        plan["base_capture"]["runtime_ipc"] = ["/area/socket"]
+        plan["mappings"].append(dict(volume="root", source=".", resource="placeholder",
+                                     destination="area/overlay"))
+        attempt.bundle["selection"]["bindings"].append(dict(id="placeholder", selectors=[]))
+        (live/"area").mkdir()
+        for i, text in enumerate(("../proc/info", "swap", "socket", "overlay/item",
+                                  "../../etc/app/mail", "/fixture/base_root/secret", "loop")):
+            path = Path("/area")/str(i)
+            (live/path.relative_to("/")).symlink_to(text)
+            if text == "loop":
+                (live/"area/loop").symlink_to("loop")
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "link-scope"):
+                attempt.resource(path, "configuration")
 
     def test_diagnostics_are_closed(self):
         self.assertTrue(installed.public_reason(installed.Refused("owner-policy-revoked")).endswith("revoked"))

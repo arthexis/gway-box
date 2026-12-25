@@ -357,24 +357,13 @@ def _remove_partial_file(root,dst):
         dst.unlink()
 
 
-def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
-          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync):
-    """Build privately during one admitted run; return only after stable copy.
+def selected_databases(bindings):
+    return tuple(row["path"] for binding in bindings.values() for row in binding["selectors"]
+                 if row["kind"] == "sqlite" or (binding["id"] == "csms" and row["id"] == "active-store"))
 
-    An existing partial is accepted only with the exact plan/inode checkpoint.
-    No unreviewed broad exclusions, media access or production files are written.
-    """
-    validate(spec)
-    root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
-    parent=root.parent
-    require(root==parent/"root" and firmware==parent/"firmware"
-            and parent.name.startswith("base-once-") and parent.parent.resolve(strict=True)==parent.parent,
-            "private base pair required")
-    used_bytes,used_inodes=partial_allocation(root,firmware,capture_pin)
-    require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
-    for src in (source_root,source_firmware):
-        require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
-                "canonical source filesystem required")
+
+def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sqlite):
+    """Shared static capture boundaries, before live database discovery."""
     root_excluded={str(Path(p).relative_to("/")) for p in exclusions}
     disposables={Path(p) for p in root_excluded}
     firmware_excluded=set()
@@ -405,6 +394,30 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     # Exclude the private output and staging tree even on a nonstandard path.
     if source_root in parent.parents:
         root_excluded.add(str(parent.relative_to(source_root)))
+    return root_excluded, firmware_excluded, disposables
+
+
+def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
+          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync):
+    """Build privately during one admitted run; return only after stable copy.
+
+    An existing partial is accepted only with the exact plan/inode checkpoint.
+    No unreviewed broad exclusions, media access or production files are written.
+    """
+    validate(spec)
+    root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
+    parent=root.parent
+    require(root==parent/"root" and firmware==parent/"firmware"
+            and parent.name.startswith("base-once-") and parent.parent.resolve(strict=True)==parent.parent,
+            "private base pair required")
+    used_bytes,used_inodes=partial_allocation(root,firmware,capture_pin)
+    require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
+    for src in (source_root,source_firmware):
+        require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
+                "canonical source filesystem required")
+    root_excluded, firmware_excluded, disposables = capture_filters(
+        spec, source_root, parent, exclusions, mappings, selected_sqlite)
+    sidecars=("-wal","-shm","-journal")
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
         item=source_root/path(p).relative_to("/")

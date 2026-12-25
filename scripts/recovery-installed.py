@@ -11,7 +11,6 @@ import copy
 import hashlib
 import secrets
 import fnmatch
-import re
 import importlib.util
 import json
 import os
@@ -676,49 +675,46 @@ class Attempt:
         self.observed[path] = current
         return current[1]
 
-    def included_link(self, path, kind, link, text, tail):
-        """Resolve only reviewed link forms in logical (never host) coordinates."""
-        reason = "resource-link-scope"
-        raw = Path(text)
-        require(raw.anchor != "//" and ".." not in raw.parts and str(raw) == text, reason)
-        destination = link.parent/raw
-        target = destination.joinpath(*tail)
-        require(not any(fnmatch.fnmatchcase(str(p), pattern)
-                        for pattern in self.content["exclude"]
-                        for p in (target, *target.parents)), reason)
-        # A merged /usr represents the very same selected system pathname.
-        if link in (Path("/lib"), Path("/lib64"), Path("/bin"), Path("/sbin")):
-            require(tail and destination == Path("/usr")/link.name, reason)
-            return target
+    def link_scope(self):
+        """Derive same-location payloads from authenticated source and assembly scopes."""
+        plan = self.bundle["plan"]
+        bindings = {b["id"]: b for b in self.bundle["selection"]["bindings"]}
+        selected_paths = []
+        for row in plan["mappings"]:
+            if row["volume"] != "root":
+                continue
+            destination = Path("/")/row["destination"]
+            for item in bindings[row["resource"]]["selectors"]:
+                source = Path(item["path"])
+                if source == destination and row["source"] in (".", item["id"]):
+                    tree = item["kind"] in ("directory", "git-worktree", "git-bare",
+                                            "git-bundles", "git-container")
+                    selected_paths.append((source, tree))
+        base = plan.get("base_capture", {})
+        omitted = set()
+        local = base.get("strategy") == "local-system-v1"
+        if local:
+            capture = coordinator.assembly.base_capture
+            filters, _, _ = capture.capture_filters(
+                base, Path("/"), Path(self.bundle["base_root"]).parent,
+                selected.reviewed_exclusions({"content": self.content}), plan["mappings"],
+                capture.selected_databases(bindings))
+            # These are omitted from rsync but copied independently by build().
+            filters.difference_update(str(Path(p).relative_to("/")) for p in base["mutable_files"])
+            omitted = {Path("/")/entry.removesuffix("/*") for entry in filters}
+        return local, omitted, selected_paths
 
-        # Unit links must still select the same unit. A policy include alone
-        # (e.g. /etc) is not permission to redirect it to arbitrary content.
-        require(kind == "service" and target.name == path.name, reason)
-        if link == path and any(
-                target == Path(item["path"]) or
-                (item["kind"] in ("directory", "git-worktree") and Path(item["path"]) in target.parents)
-                for binding in self.bundle["selection"]["bindings"] for item in binding["selectors"]):
-            return target
-
-        # User deployment layout: a unit inside the selected home points
-        # through a package's current pointer to a sibling release. The
-        # local-system base includes installed releases outside overlays.
-        home = Path("/home")/self.review["selected_user"]
-        share = home/".local/share"
-        require(path.parent == home/".config/systemd/user" and target.is_relative_to(share)
-                and target.parts[-3:] == ("systemd", "user", path.name), reason)
-        relative = target.relative_to(share).parts
-        require(len(relative) >= 5, reason)
-        package = share/relative[0]
-        if link != path or relative[1] != "current":
-            require(relative[1] == "releases" and re.fullmatch("[0-9a-f]{12,40}", relative[2])
-                    and (link == path or (link == package/"current"
-                         and destination == package/"releases"/relative[2])), reason)
-        base = self.bundle["plan"].get("base_capture", {})
-        require(all(str(target) not in base.get(key, ()) for key in ("swap", "runtime_ipc")), reason)
-        require(base.get("strategy") == "local-system-v1"
-                or any(target.is_relative_to(scope) for scope in self.content["include"]), reason)
-        return target
+    def included_link(self, entry, directory, same_device):
+        if not hasattr(self, "_link_scope"):
+            self._link_scope = self.link_scope()
+        local, omitted, selections = self._link_scope
+        if any(fnmatch.fnmatchcase(str(p), pattern) for pattern in self.content["exclude"]
+               for p in (entry, *entry.parents)):
+            return False
+        if any(entry == scope or (tree and scope in entry.parents)
+               or (directory and entry in scope.parents) for scope, tree in selections):
+            return True
+        return local and same_device and not any(p in omitted for p in (entry, *entry.parents))
 
     def measure(self, root, path, kind, previous=None, guard=None):
         def budget():
@@ -745,27 +741,57 @@ class Attempt:
                 anchor = directory(None, "/")
                 for part in root.parts[1:]:
                     anchor = directory(anchor, part)
-                logical = path
-                while True:
-                    parent = anchor
-                    parts = logical.parts[1:]
-                    for i, name in enumerate(parts):
-                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                        if stat.S_ISLNK(info.st_mode):
-                            link = Path("/", *parts[:i+1])
-                            require(len(links) < 4 and all(x[0] != link for x in links),
-                                    "resource-link-scope")
-                            text = os.readlink(name, dir_fd=parent)
-                            links.append((link, text, info.st_mode, info.st_uid, info.st_gid))
-                            versions.append((parent, name, stamp(info)))
-                            logical = self.included_link(path, kind, link, text, parts[i+1:])
-                            break
-                        if i < len(parts)-1:
-                            require(stat.S_ISDIR(info.st_mode), "resource-type")
-                            parent = directory(parent, name)
-                            require(os.path.samestat(info, os.fstat(parent)), changed)
-                    else:
+                # Resolve one component at a time. In a/b/../c, b may itself
+                # be a link. Never normalize away an unexamined component.
+                folders = [anchor]
+                logical = Path("/")
+                pending = list(reversed(path.parts[1:]))
+                device = os.fstat(anchor).st_dev
+                known = self.observed.get(path)
+                expected_links = known[3][1] if known is not None else None
+                scope = "resource-link-scope"
+                while pending:
+                    name = pending.pop()
+                    if name in ("", "."):
+                        continue
+                    if name == "..":
+                        require(len(folders) > 1, scope)
+                        folders.pop()
+                        logical = logical.parent
+                        continue
+                    parent = folders[-1]
+                    entry = logical/name
+                    if links:
+                        require(self.included_link(entry, bool(pending), True), scope)
+                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if links and info.st_dev != device:
+                        require(self.included_link(entry, bool(pending), False), scope)
+                    if stat.S_ISLNK(info.st_mode):
+                        require(len(links) < 40, scope)
+                        text = os.readlink(name, dir_fd=parent)
+                        record = (entry, text, info.st_mode, info.st_uid, info.st_gid)
+                        if expected_links is not None:
+                            require(len(links) < len(expected_links) and record == expected_links[len(links)],
+                                    changed if previous else "resource-candidate-mismatch")
+                        links.append(record)
+                        versions.append((parent, name, stamp(info)))
+                        if text.startswith("/"):
+                            folders = [anchor]
+                            logical = Path("/")
+                        pending.extend(reversed(text.split("/")))
+                        continue
+                    logical = entry
+                    if not pending:
                         break
+                    require(stat.S_ISDIR(info.st_mode), "resource-type")
+                    child = directory(parent, name)
+                    require(os.path.samestat(info, os.fstat(child)), changed)
+                    folders.append(child)
+                else:
+                    raise Refused("resource-type")
+                if expected_links is not None:
+                    require(len(links) == len(expected_links),
+                            changed if previous else "resource-candidate-mismatch")
                 require(stat.S_ISREG(info.st_mode), "resource-type")
                 versions.append((parent, name, stamp(info)))
                 identity = (tuple((s.st_dev, s.st_ino) for _, _, s in edges),
@@ -811,17 +837,22 @@ class Attempt:
         index = next((i for i, key in enumerate(self.observed) if key == path), len(self.observed))
         exc.locator = (stage, kind, index)
 
+    def verify_resource(self, root, path, guard=None):
+        previous = self.observed[path]
+        kind = previous[2]
+        try:
+            copy = self.measure(root, path, kind, None, guard)
+            self.candidate(copy[1:], previous[1:])
+        except Refused as exc:
+            self.locate(exc, path, kind, "candidate")
+            raise
+        self.resource(path, kind, guard)
+        return True
+
     def verify_resources(self, root):
         self.check()
-        for path, previous in self.observed.items():
-            kind = previous[2]
-            try:
-                copy = self.measure(root, path, kind)
-                self.candidate(copy[1:], previous[1:])
-            except Refused as exc:
-                self.locate(exc, path, kind, "candidate")
-                raise
-            self.resource(path, kind)
+        for path in self.observed:
+            self.verify_resource(root, path)
         return self.check()
 
     def derive(self, policy_raw, now):
