@@ -165,7 +165,7 @@ class IntegrationTests(unittest.TestCase):
               assembled_verifier=self.assembled,group_scope_factory=self.group_scope,
               verifiers=f.kw["verifiers"],owner_adapters={"history":c.selected.SelectedOwnerAdapter(
                    "agent","owner-contract",d(f.selection["bindings"][2]),f.capture_history)},
-              owner_import_paths=(),package_scope=self.package_scope,owner_scope=self.owner_scope,
+              owner_import_paths=(),package_scope=self.package_scope,
               observe=lambda _:self.observation,offline=self.offline,assemble=self.assemble,
               writer=self.write,budget_factory=Budget)
 
@@ -194,17 +194,11 @@ class IntegrationTests(unittest.TestCase):
     @contextlib.contextmanager
     def root_scope(self,pins):
         self.events.append("root-enter")
-        yield Proof({**pins,**self.root_flags,"prior_device_number":self.prior,
+        self.root_proof = Proof({**pins,**self.root_flags,"prior_device_number":self.prior,
                      "target_device_number":"8:16","partition_device_numbers":("8:1","8:2"),
                      "protected_device_numbers":("179:0","179:2","8:0","8:9")})
+        yield self.root_proof
         self.events.append("root-exit")
-
-    @contextlib.contextmanager
-    def owner_scope(self,pins,**kwargs):
-        self.events.append("owner-enter")
-        self.owner_proof = Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
-        yield self.owner_proof
-        self.events.append("owner-exit")
 
     def group_scope(self,name,directory,attempt,held):
         self.assertTrue(held.recheck()["root_package_lock_held"])
@@ -334,7 +328,7 @@ class IntegrationTests(unittest.TestCase):
             shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
             return 0,0
         def builder(*args,**kwargs):
-            self.assertIn("owner-enter",self.events)
+            self.assertIn("root-enter",self.events)
             self.assertNotIn("media-enter",self.events)
             self.assertFalse(parent.exists())
             self.events.append("base-build")
@@ -344,12 +338,19 @@ class IntegrationTests(unittest.TestCase):
 
     def test_autonomous_base_generated_within_one_transaction(self):
         parent,builder=self.enable_autonomous_base()
-        with patch.object(c.assembly.base_capture,"build",side_effect=builder):
+        def checked_build(*args, **kwargs):
+            with self.assertRaisesRegex(ValueError, "already being built"):
+                with c._private_base_writer(parent):
+                    self.fail("duplicate writer")
+            with c._private_base_writer(parent.with_name("base-once-other")):
+                pass
+            return builder(*args, **kwargs)
+        with patch.object(c.assembly.base_capture,"build",side_effect=checked_build):
             result=self.run_fixture()
         self.assertFalse(parent.exists())
         self.assertEqual(result["status"],"candidate-offline-verified")
         self.assertEqual(len(result["generated_base_sha256"]),64)
-        self.assertEqual(self.events.count("owner-enter"),1)
+        self.assertEqual(self.events.count("root-enter"),1)
         self.assertLess(self.events.index("base-build"),self.events.index("write"))
         attempt=self.workspace/("attempt-"+self.review["request_id"])
         self.assertTrue((attempt/"generated-base.json").is_file())
@@ -389,11 +390,14 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("write",self.events)
 
     def test_autonomous_generation_failure_never_writes(self):
-        _,_=self.enable_autonomous_base()
+        parent,_=self.enable_autonomous_base()
         with patch.object(c.assembly.base_capture,"build",side_effect=ValueError("base fixture failure")):
             with self.assertRaisesRegex(ValueError,"base fixture failure"):
                 self.run_fixture()
         self.assertNotIn("write",self.events)
+        c.journal.Journal(self.w.state).require_available(self.review["request_id"])
+        with c._private_base_writer(parent):
+            pass
 
     def test_single_use_base_moves_pair_without_second_copy(self):
         base=self.enable_single_use_base()
@@ -449,7 +453,7 @@ class IntegrationTests(unittest.TestCase):
         self.enable_generation()
         self.observation["blockdevices"][0]["children"][0]["uuid"]="different-source"
         with self.assertRaises(ValueError):self.run_fixture()
-        self.assertNotIn("owner-enter",self.events)
+        self.assertNotIn("media-enter",self.events)
         self.assertNotIn("write",self.events)
 
     def test_generation_missing_helper_never_reaches_media(self):
@@ -534,10 +538,10 @@ class IntegrationTests(unittest.TestCase):
     def test_single_use_base_direct_git_and_generation(self):
         self.direct_git_fixture(generation=True,consume=True)
 
-    def test_direct_lease_loss_after_assembly_cannot_reach_media(self):
-        self.direct_git_fixture(generation=False, lose_reservation=True)
+    def test_direct_identity_loss_after_assembly_cannot_reach_media(self):
+        self.direct_git_fixture(generation=False, lose_identity=True)
 
-    def direct_git_fixture(self, *, generation, lose_reservation=False, consume=False):
+    def direct_git_fixture(self, *, generation, lose_identity=False, consume=False):
         import json
         import tempfile
         import test_git_layout
@@ -576,12 +580,12 @@ class IntegrationTests(unittest.TestCase):
             self.enable_generation()
         def replay(path,result):
             if result["status"] == "direct-candidate":
-                self.assertEqual(self.events.count("owner-enter"),1)
-                self.assertEqual(self.events.count("owner-exit"),0)
+                self.assertEqual(self.events.count("root-enter"),1)
+                self.assertEqual(self.events.count("root-exit"),0)
                 return (path/relative/"dirty").read_text()=="local"
             result = self.assembled(path,result)
-            if lose_reservation:
-                self.owner_proof.values["operator_deploy_lock_held"] = False
+            if lose_identity:
+                self.root_proof.values["installed_identity_verified"] = False
             return result
         self.kw["assembled_verifier"] = replay
         with tempfile.TemporaryDirectory(dir="/dev/shm") as dst:
@@ -589,14 +593,14 @@ class IntegrationTests(unittest.TestCase):
             info = w.dst_root.stat()
             with patch.object(c.card,"_target_mount", side_effect=lambda p,n,k,r:
                     (info.st_dev,info.st_ino) if k=="ext4" else (info.st_dev+9999,21)):
-                if lose_reservation:
+                if lose_identity:
                     with self.assertRaises(c.Deferred):
                         self.run_fixture()
                     self.assertNotIn("media-enter", self.events)
                     return
                 outcome = self.run_fixture()
                 self.assertEqual(outcome["status"],"candidate-offline-verified")
-            self.assertEqual(self.events.count("owner-exit"), 1)
+            self.assertEqual(self.events.count("root-exit"), 1)
             self.assertTrue((w.dst_root/"var/lib/recovery/state.db").is_file())
             if generation:
                 evidence = outcome["generation_evidence"]
@@ -621,7 +625,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(outcome["status"],"candidate-offline-verified")
         self.assertFalse(outcome["production_last_good"])
         self.assertFalse(outcome["boot_tested"])
-        self.assertEqual(self.events,["package-enter","root-enter","owner-enter","owner-exit",
+        self.assertEqual(self.events,["package-enter","root-enter",
                     "assembled","media-enter","write","media-exit","offline","root-exit","package-exit"])
         root=self.w.dst_root/"var/lib/recovery"
         self.assertEqual((root/"config/two/epoch").read_text(),"17")
@@ -651,7 +655,7 @@ class IntegrationTests(unittest.TestCase):
     def test_missing_authority_before_capture(self):
         self.root_flags["target_capacity_verified"]=False
         with self.assertRaises(ValueError): self.run_fixture()
-        self.assertNotIn("owner-enter",self.events)
+        self.assertNotIn("media-enter",self.events)
         self.assertFalse(list(self.workspace.iterdir()))
 
     def test_projection_failure_precedes_reservation_capture_and_media(self):
@@ -660,7 +664,7 @@ class IntegrationTests(unittest.TestCase):
                 return {"projection_verified":False}
         self.kw["budget_factory"]=NoProjection
         with self.assertRaises(ValueError): self.run_fixture()
-        self.assertNotIn("owner-enter",self.events)
+        self.assertNotIn("media-enter",self.events)
         self.assertEqual(self.w.effects,[])
         self.assertEqual(c.journal.Journal(self.w.state).history(),[])
         self.assertFalse(list(self.workspace.iterdir()))
@@ -668,7 +672,7 @@ class IntegrationTests(unittest.TestCase):
     def test_prior_cannot_be_target(self):
         self.prior="8:16"
         with self.assertRaises(ValueError): self.run_fixture()
-        self.assertNotIn("owner-enter",self.events)
+        self.assertNotIn("media-enter",self.events)
 
     def test_missed_scheduled_start_no_catchup(self):
         self.review["mode"]="scheduled"

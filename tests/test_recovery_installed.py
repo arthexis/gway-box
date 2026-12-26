@@ -70,6 +70,8 @@ class InstalledTests(unittest.TestCase):
             outer=self
             class Scope:
                 def recheck(self):
+                    if getattr(outer, "provider_failed", False):
+                        raise ValueError("provider snapshot changed")
                     return existing.recheck()
                 def restoration_recheck(self,pins):
                     return {**pins,**dict.fromkeys(installed.RESTORE_FLAGS,outer.restore_ok)}
@@ -157,7 +159,7 @@ class InstalledTests(unittest.TestCase):
         f=self.f
         # Real coordinator and real captured/restored disposable payload plus
         # fixture mounts, ownership, pressure and offline checks only.
-        seams={k:f.kw[k] for k in ("package_scope","owner_scope","observe","offline","assemble","writer","budget_factory")}
+        seams={k:f.kw[k] for k in ("package_scope","observe","offline","assemble","writer","budget_factory")}
         return installed.coordinator._execute(**options,**seams)
 
     def dispatch(self):
@@ -190,6 +192,25 @@ class InstalledTests(unittest.TestCase):
             self.dispatch()
         self.assertEqual(self.calls,[])
         self.assertEqual(list(self.slot.iterdir()),[])
+
+    def test_private_generation_api_is_never_called(self):
+        original = self.f.root_scope
+        @contextmanager
+        def private_scope(pins):
+            with original(pins) as proof:
+                proof.generation_receipts = lambda *args: self.fail("private provider API")
+                yield proof
+        self.f.root_scope = private_scope
+        self.assertEqual(self.dispatch()["status"], "candidate-offline-verified")
+
+    def test_scheduled_provider_failure_stops_before_media(self):
+        self.scheduled()
+        def reject(*args, **kwargs):
+            raise ValueError("provider snapshot unavailable")
+        self.f.f.capture_history = reject
+        with self.assertRaisesRegex(ValueError, "provider snapshot unavailable"):
+            self.dispatch()
+        self.assertNotIn("write", self.f.events)
 
     def test_manual_dispatch_real_coordinator(self):
         outcome=self.dispatch()
@@ -347,6 +368,22 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(json.loads(journal.read_text())["status"],"reconciled")
         self.assertNotIn("write",self.f.events)
         self.assertEqual(installed.coordinator.journal.Journal(self.f.w.state).status()["active_count"],1)
+
+    def test_publication_change_aborts_capture_but_restores_paused_units(self):
+        sf = self.manager()
+        self.configure_reports(sf)
+        original = installed.systemd._invoke.side_effect
+        def invoke(args, timeout):
+            result = original(args, timeout)
+            if args[0] == "stop" and args[-1] == sf.service:
+                self.provider_failed = True
+            return result
+        installed.systemd._invoke.side_effect = invoke
+        with self.assertRaisesRegex(ValueError, "provider snapshot changed"):
+            self.dispatch()
+        self.assertEqual(sf.effects, [("stop", sf.trigger), ("stop", sf.service),
+                                      ("start", sf.service), ("start", sf.trigger)])
+        self.assertNotIn("write", self.f.events)
 
     def test_pressure_loss_restores_without_backup_completion(self):
         sf=self.manager()

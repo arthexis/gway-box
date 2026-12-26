@@ -21,6 +21,7 @@ class LiveCapture(unittest.TestCase):
         case = fixture.InstalledTests("test_manual_dispatch_real_coordinator")
         case.setUp()
         self.addCleanup(case.doCleanups)
+        self.legacy_fixture = False
         self.boundary = nullcontext
         self.blocked = lambda: None
         self.case = case
@@ -42,7 +43,10 @@ class LiveCapture(unittest.TestCase):
         self.pending = self.operator / "publication.pending"
         self.archive = f.w.root / "var/lib/recovery/fixture-history"
         self.archive.write_bytes(b"preserved fixture bytes")
-        f.kw["owner_scope"] = self.owner
+        # Compatibility checks opt in to the old external fixture explicitly.
+        if self.legacy_fixture or self.boundary is not nullcontext:
+            self.original_root = f.root_scope
+            f.root_scope = self.owner
         self.native_build = coordinator.assembly.base_capture.build
         bundle = case.bundle
         bundle.update(schema_version=2, base_root=str(f.kw["base_root"]),
@@ -75,7 +79,7 @@ class LiveCapture(unittest.TestCase):
         # writer of its intent. Remote/AgentOps stay fixture authorities.
         fd = os.open(self.operator, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with reservation._hold_operator_lock(fd, os.geteuid()) as check, self.boundary() as remote, self.f.owner_scope(pins, **options) as scope:
+            with reservation._hold_operator_lock(fd, os.geteuid()) as check, self.boundary() as remote, self.original_root(pins, **options) as scope:
                 original = scope.recheck
                 def verify():
                     check()
@@ -95,12 +99,13 @@ class LiveCapture(unittest.TestCase):
 
     def build(self, *args, **options):
         f = self.f
-        self.assertIn("owner-enter", f.events)
+        self.assertIn("root-enter", f.events)
         self.assertNotIn("media-enter", f.events)
         f.events.append("base-build")
         self.blocked()
-        with self.lock.open("rb") as competitor, self.assertRaises(BlockingIOError):
-            fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if self.legacy_fixture or self.boundary is not nullcontext:
+            with self.lock.open("rb") as competitor, self.assertRaises(BlockingIOError):
+                fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         def copy(argv, guard, deadline):
             self.assertTrue(guard())
             src, dst = map(Path, argv[-2:])
@@ -146,7 +151,15 @@ class LiveCapture(unittest.TestCase):
             db.execute("insert into live values(42)")
             db.commit()
             self.assertGreater(Path(str(f.f.db)+"-wal").stat().st_size, 0)
-            result = self.dispatch(mode)
+            if self.boundary is nullcontext:
+                # An unrelated publisher remains busy for the entire installed run.
+                self.pending.write_bytes(b"private publisher state")
+                with self.lock.open("rb") as other:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = self.dispatch(mode)
+                self.assertEqual(self.pending.read_bytes(), b"private publisher state")
+            else:
+                result = self.dispatch(mode)
         self.assertEqual(result["status"], "candidate-offline-verified")
         self.assertFalse(result["production_last_good"])
         self.assertFalse(result["boot_tested"])
@@ -155,7 +168,7 @@ class LiveCapture(unittest.TestCase):
         self.assertEqual((f.w.dst_root/"etc/cursor").read_bytes(), b"1")
         with self.lock.open("rb") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.assertEqual(f.events.count("owner-enter"), 1)
+        self.assertEqual(f.events.count("root-enter"), 1)
         self.assertLess(f.events.index("base-build"), f.events.index("write"))
         with closing(sqlite3.connect((f.w.dst_root/f.f.db.relative_to("/")).as_uri()+"?mode=ro&immutable=1",uri=True)) as restored:
             self.assertEqual(restored.execute("select value from live").fetchall(), [(42,)])
@@ -167,7 +180,8 @@ class LiveCapture(unittest.TestCase):
     def test_scheduled(self):
         self.success("scheduled")
 
-    def test_conflicting_publication(self):
+    def test_legacy_fixture_conflicting_publication(self):
+        self.legacy_fixture = True
         self.prepare("manual")
         with self.lock.open("rb") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -176,7 +190,8 @@ class LiveCapture(unittest.TestCase):
         self.assertNotIn("base-build", self.f.events)
         self.assertNotIn("write", self.f.events)
 
-    def test_unknown_effect_without_active_writer(self):
+    def test_legacy_fixture_unknown_effect_without_active_writer(self):
+        self.legacy_fixture = True
         self.prepare("scheduled")
         self.pending.touch()
         with self.assertRaisesRegex(ValueError, "publication unresolved"):
@@ -189,7 +204,7 @@ class LiveCapture(unittest.TestCase):
         self.f.observation["blockdevices"][-1]["serial"] = "different"
         with self.assertRaises(ValueError):
             self.dispatch("scheduled")
-        self.assertNotIn("owner-enter", self.f.events)
+        self.assertNotIn("base-build", self.f.events)
         self.assertNotIn("write", self.f.events)
 
     def test_mutable_file_changed_before_set_seal(self):
@@ -226,7 +241,8 @@ class LiveCapture(unittest.TestCase):
             installed.capture_requirements(self.case.bundle,self.raw,self.case.provider,"manual")
         self.assertFalse(self.case.calls)
 
-    def test_effect_appears_after_base_before_group_seal(self):
+    def test_legacy_fixture_effect_appears_after_base_before_group_seal(self):
+        self.legacy_fixture = True
         self.prepare("scheduled")
         capture = self.f.f.capture_history
         def race(*args):

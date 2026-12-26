@@ -6,7 +6,9 @@ owner admission/restore adapters supplied by code, never by plan JSON.
 Nothing here establishes whole-box or media admission, mounts/formats media,
 stops services, publishes last-good, or enables a timer.
 """
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+import sqlite3
 import hashlib
 import importlib.util
 import json
@@ -32,7 +34,7 @@ inv = supervisor.contract.inventory
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 REQUIRED_HELD_CHECKS = frozenset({
-    "remote_agentops_scope_held", "operator_deploy_lock_held", "root_package_lock_held",
+    "root_package_lock_held",
     "installed_identity_verified", "owner_coverage_verified", "customer_impact_clear",
     "resource_pressure_clear", "private_staging_storage_verified",
 })
@@ -148,6 +150,38 @@ def _path_identity(selector, destination):
     if regular and info.st_nlink != 1:
         raise Deferred("selected regular source has unexpected hardlinks")
     return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_uid, info.st_gid)
+
+
+def _consistent_group(scope, sources, destination, deadline):
+    """Reject skew between native SQLite copies without blocking writers.
+
+    Each connection observes its own data_version before any member is
+    captured and after every restore check. No open read transaction spans
+    a copy. This detects intervening commits, not logical app consistency.
+    """
+    if len(sources) < 2:
+        return scope
+
+    @contextmanager
+    def checked(directory, attempt):
+        with scope(directory, attempt) as proof, ExitStack() as stack:
+            observations = []
+            for row, identity in sources:
+                supervisor.recheck(proof)
+                if _path_identity(row, destination) != identity:
+                    raise Deferred("selected database changed before capture")
+                uri = Path(row["path"]).as_uri() + "?mode=ro"
+                db = stack.enter_context(closing(sqlite3.connect(
+                    uri, uri=True, timeout=min(1, supervisor.remaining(deadline)))))
+                version, = db.execute("PRAGMA data_version").fetchone()
+                observations.append((row, identity, db, version))
+            yield proof
+            for row, identity, db, version in observations:
+                supervisor.remaining(deadline)
+                if (_path_identity(row, destination) != identity or
+                        db.execute("PRAGMA data_version").fetchone() != (version,)):
+                    raise Deferred("coupled SQLite generation changed during capture")
+    return checked
 
 
 def git_owner(bindings, selected_user):
@@ -939,6 +973,12 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                 owner_adapters[name].execute(_freeze(selected), captured, restored,
                                              supervisor.remaining(bound), proof)
                 recheck_sources()
+
+        for group, members in groups.items():
+            sources = [(row, identities[name][row["id"]]) for name in members
+                       if binding[name]["method"] == "sqlite" and _native(binding[name])
+                       for row in binding[name]["selectors"]]
+            scopes[group] = _consistent_group(scopes[group], sources, destination, deadline)
 
         staged = supervisor._stage_graph(destination, parent=parent, order=order,
                     git_set="git_layout" in binding.get("worktrees", {}),

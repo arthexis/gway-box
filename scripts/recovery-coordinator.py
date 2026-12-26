@@ -4,8 +4,9 @@ Trusted installed owner code supplies authenticated review and live scopes,
 not JSON callbacks. No activation, media preparation, or promotion. A failed
 or uncertain transaction leaves its durable reservation for reconciliation.
 """
-from contextlib import contextmanager, ExitStack, nullcontext
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -57,6 +58,28 @@ def _proof(held, pins, flags):
             or any(value.get(k) is not True for k in flags)):
         raise Deferred("live recovery authority unavailable")
     return value
+
+
+@contextmanager
+def _private_base_writer(parent):
+    """Protect only this resumable checkpoint, including before pair creation."""
+    directory = supervisor.private_directory(parent.parent)
+    path = directory / (".base-writer-" + digest(parent.name))
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise Deferred("unsafe private base writer")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Deferred("private base already being built") from exc
+        if not os.path.samestat(info, path.lstat()):
+            raise Deferred("private base writer changed")
+        yield
+    finally:
+        os.close(fd)
 
 
 def _prepare_archive_base(root, bindings, base_root, deadline, guard):
@@ -160,7 +183,7 @@ def _execute(**kwargs):
 def _transaction(*, episode, state, workspace, policy_raw, inventory, dependencies, selection,
              approval, plan, enrollment, base_root, base_firmware, review, review_sha256,
              root_scope, media_scope, assembled_verifier, group_scope_factory,
-             verifiers, owner_adapters, owner_import_paths, package_scope, owner_scope,
+             verifiers, owner_adapters, owner_import_paths, package_scope,
              observe, offline, assemble, writer, budget_factory, dispatch_sha256=None,
              guarded_mounts=False):
     review,inventory,dependencies,selection,approval,plan,enrollment=(
@@ -280,7 +303,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 or supervisor.private_directory(parent.parent).stat().st_dev!=workspace.stat().st_dev):
             raise Deferred("autonomous base requires a disjoint private location")
     deadline=time.monotonic()+estimate
-    # Keep the existing owner lease through a bounded compensation grace.
+    # Allow bounded time for group-specific service recovery.
     # Work checks still use only the original deadline/window.
     restoration_deadline=deadline+RESTORATION_SECONDS
     ledger=journal.Journal(state)
@@ -296,17 +319,12 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
     with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
-        direct_owner = None
-        direct_pins = None
-
         def check():
             supervisor.remaining(deadline)
             if not opening<=datetime.now(timezone.utc)<closing:
                 raise Deferred("reviewed run window ended")
             _proof(packages,{},("root_package_lock_held",))
             value=_proof(root,root_pins,root_flags)
-            if direct_owner is not None:
-                _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
             measured=budget.observe(workspace,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
@@ -341,14 +359,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
         unmounted()
+        ledger.require_available(request)
         if autonomous:
-            # Same process-bound lease also covers selected resources; a deploy
-            # cannot race the base generation.
-            direct_pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256")}
-            direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
-                selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
-                deadline=restoration_deadline))
-            _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+            direct_scope.enter_context(_private_base_writer(base_root.parent))
             ledger.require_available(request)
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
@@ -368,6 +381,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
+            ledger.require_available(request)
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
@@ -390,7 +404,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         # The authenticated budget must cover simultaneous capture, restored
         # staging, assembled base/overlays and owner temporary peak. Recheck
         # measured capacity after hashing the actual base and before the first
-        # reservation/group effect.
+        # selected group effect.
         if consume_base:
             assembly.private_base_parent(base_root,base_firmware,workspace)
             projection=budget.verify_projection(bindings,base,workspace,consume_base=True)
@@ -402,6 +416,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "resource_pressure_clear","private_staging_storage_verified"))):
             raise Deferred("staging generation projection unavailable")
         unmounted()
+        ledger.require_available(request)
         token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)
@@ -423,55 +438,39 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             row["bytes"] = max(row["bytes"], (start.f_bfree - fs.f_bfree) * fs.f_frsize)
             row["inodes"] = max(row["inodes"], start.f_ffree - fs.f_ffree)
         active=[]
-        if direct and direct_owner is None:
-            # The direct source lease must cover its first seal through the
-            # actual target verification. It is not an independent Boolean
-            # claimed by the root or two reservations separated by assembly.
-            direct_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
-            direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
-                selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
-                deadline=restoration_deadline))
-            _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
         @contextmanager
         def admit(stage_pins, staging_binding):
             if dict(stage_pins)!=pins:
                 raise Deferred("selected stage pins differ")
-            owner_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
-            scope = nullcontext(direct_owner) if direct_owner is not None else owner_scope(
-                owner_pins,selected_user=review["selected_user"],
-                owner_import_paths=owner_import_paths,deadline=restoration_deadline)
-            with scope as owner:
-                class Held:
-                    def restoration_recheck(self):
-                        # Only exact cooperative ownership; no target,
-                        # resource admission, or work-window dependency.
-                        supervisor.remaining(restoration_deadline)
-                        _proof(packages,{},("root_package_lock_held",))
-                        _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
-                        ledger.require_active_maintenance(request)
-                        return True
-
-                    def recheck(self):
-                        unmounted()
-                        _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
-                        sample()
-                        measured=budget.observe(attempt,binding=staging_binding)
-                        if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
-                            raise Deferred("selected staging budget not held")
-                        return {**pins,"staging_binding":measured["staging_binding"],
-                                **dict.fromkeys(selected.REQUIRED_HELD_CHECKS,True)}
-                held=Held()
-                active.append(held)
-                try:
-                    held.recheck()
-                    episode.phase("prepare")
-                    yield held
-                    held.recheck()
-                finally:
-                    active.clear()
+            class Held:
+                def restoration_recheck(self):
+                    # RestoreProof verifies the affected group's exact
+                    # attempt, unit review and installed identity separately.
+                    # A failed capture must not veto this compensation.
+                    supervisor.remaining(restoration_deadline)
+                    _proof(packages,{},("root_package_lock_held",))
+                    ledger.require_active_maintenance(request)
+                    return True
+                def recheck(self):
+                    unmounted()
+                    sample()
+                    measured=budget.observe(attempt,binding=staging_binding)
+                    if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
+                        raise Deferred("selected staging budget not held")
+                    return {**pins,"staging_binding":measured["staging_binding"],
+                            **dict.fromkeys(selected.REQUIRED_HELD_CHECKS,True)}
+            held=Held()
+            active.append(held)
+            try:
+                held.recheck()
+                episode.phase("prepare")
+                yield held
+                held.recheck()
+            finally:
+                active.clear()
         def group_scope(name,directory,attempt_digest):
             if len(active)!=1:
-                raise Deferred("selected owner reservation unavailable")
+                raise Deferred("selected provider evidence unavailable")
             active[0].recheck()
             return group_scope_factory(name,directory,attempt_digest,active[0])
         result=selected.execute_selected_stage(attempt/"stage",policy_raw=policy_raw,
@@ -539,11 +538,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         supervisor.write_receipt(attempt, "staging-before-write.json", peaks)
         with ExitStack() as stack:
             if direct:
-                owner_pins = {k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
-                if direct_owner is None or owner_pins != direct_pins:
-                    raise Deferred("direct Git source reservation unavailable")
-                owner = direct_owner
-                _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
                 def verify_direct(root, firmware):
                     return assembled_verifier(root, MappingProxyType(dict(assembled,
                         status="direct-candidate", firmware=firmware)))
@@ -555,8 +549,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 def recheck(self):
                     sample()
                     stable_root()
-                    if direct:
-                        _proof(owner, owner_pins, ("remote_agentops_scope_held","operator_deploy_lock_held"))
                     _proof(mounted,media_pins,flags)
                     held = card.required_flags(single, disposable)
                     return {**media_pins,**dict.fromkeys(held + flags,True)}
@@ -633,5 +625,5 @@ def execute_recovery(**kwargs):
     if os.getresuid()!=(0,0,0):
         raise Deferred("existing root supervisor required")
     return _execute(**kwargs,package_scope=system.hold_debian_packages,
-                    owner_scope=bridge.hold_selected_owner,observe=_observe,offline=_offline,
+                    observe=_observe,offline=_offline,
                     assemble=assembly.assemble,writer=card.write_candidate,budget_factory=system.ResourceBudget)

@@ -139,3 +139,56 @@ not proof of a physical boot. No scheduler is activated by composing a draft.
   exclusion/retention policy; historical journal missing retained faults
   prevents purge. No cleanup, media format, timer activation or backup is
   performed by this phase.
+
+## Architecture and acceptance for #1262
+
+Remote transports authorized operations and reports the observed result.
+It does not decide application consistency, inspect private provider models,
+grant ownership or serialize unrelated publications. Each application owns
+its receipts, publication, rollback, recovery and resource transactions.
+A shared lock, reservation, lease or equivalent global approval is obsolete.
+Keep authentication, authorization, capacity limits, resource identity,
+consistent capture, service recovery and media integrity checks.
+
+* A provider schema change behind the same interface needs no Remote change.
+  Transport success alone cannot certify capture. Poll by the returned
+  identity. If correlation is lost, report unknown without resubmitting.
+* Cut over dispatch on install, upgrade and requested same-SHA reinstall.
+  Discard pending requests and dispatch history. Rollback must not resurrect
+  them. A deliberate authorized resend after the cut is new. Test immediate
+  dispatch without tombstones, independent inventory or manual reconciliation.
+* Exercise independent publications concurrently and interrupt publication
+  and rollback. Check native receipts and keep unrelated resources available.
+  Exercise manual and scheduled backup, reject incomplete or changing evidence,
+  and verify restoration and destination checks. An unsupported provider is a
+  rollout blocker, never permission to certify an inconsistent backup.
+
+These criteria supersede contrary legacy descriptions. They specify the
+target architecture, not an assertion of rollout readiness.
+
+## Provider consistency during full capture
+
+Manual and scheduled capture use each selected provider's existing capture,
+verification and restoration interfaces. A provider can use a transaction,
+a snapshot, private generation receipts or another resource-specific check.
+It must report a failure if it cannot supply a consistent capture. Box does
+not enumerate or compare publication receipts across providers. Independent
+captures do not establish one shared instant across applications.
+
+Box retains authenticated group coverage, exact source and destination
+bindings, package and capacity checks, offline verification and safeguards
+for interrupted media operations. The private base writer protects only
+its own resumable checkpoint.
+
+## Restoring paused services
+
+A provider-reported consistency failure invalidates capture. Service compensation does not
+query publication receipts or compare generations. It requires the exact
+active local attempt, package protection, bounded restoration time and the
+affected group's own restoration authorization for the reviewed units.
+Missing group authority leaves the journal pending. Restarting units cannot
+authorize writing media, certify a backup or resume capture.
+
+Interrupted-service recovery still requires
+the existing independent restoration authority. Do not activate until the
+provider and recovery paths have been qualified together.

@@ -369,6 +369,28 @@ class GroupTests(unittest.TestCase):
             minimum_free_bytes=1, admission=admission, scopes=scopes, verifiers=self.auth["verifiers"],
             owner_adapters=self.auth["owner_adapters"], direct=direct)
 
+    def test_interleaved_commit_cannot_seal_remote_group(self):
+        self.build()
+        actual = selected.supervisor.native_roundtrip
+        commits = []
+
+        def interleave(method, source, *args, **kwargs):
+            actual(method, source, *args, **kwargs)
+            if source.name == "remote-jobs":
+                with closing(sqlite3.connect(source, timeout=0)) as db:
+                    with db:
+                        db.execute("UPDATE records SET name='changed'")
+                    with db:
+                        db.execute("UPDATE records SET name='remote-jobs'")
+                commits.append(source)
+
+        with self.hold(), patch.object(selected.supervisor, "native_roundtrip", interleave):
+            with self.assertRaisesRegex(ValueError, "coupled SQLite generation changed"):
+                self.stage()
+        self.assertEqual(commits, [self.source / "remote-jobs"])
+        self.assertFalse((self.base / "stage/remote-continuation/receipt.json").exists())
+        self.assertFalse((self.base / "stage/execution.json").exists())
+
     def test_nine_groups_real_selected_stage_and_assembly_checks(self):
         self.build()
         self.assertEqual(len(self.guards), 9)
