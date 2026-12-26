@@ -41,3 +41,10 @@ The v1 producer cannot attest to a complete cross-node submission history
 or issue a signed activation decision. Automated activation remains outside
 this adapter. An independent inventory and owner review are operational
 prerequisites. No existing recovery gate is replaced.
+
+An empty destination can receive a verified nonempty inventory. An empty
+source or zero-identity import remains unverified for AgentOps dispatch only.
+Version 1 provides no independent proof that the producer was never used.
+A new installation and a rolled-back or missing history must therefore be
+treated alike. Do not synthesize an empty receipt. Obtain independent history
+or a future owner attestation of non-use before considering activation.

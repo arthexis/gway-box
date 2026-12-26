@@ -78,11 +78,23 @@ class OfflineDispatch(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
         self.call("capture", self.source, self.backup[0], ok=False)
 
-    def test_empty_source_and_wrong_receipt_count(self):
+    def test_missing_history_is_indistinguishable_from_an_unused_source(self):
+        source = self.base / "unused"
+        source.mkdir(mode=0o700)
+        for label in ("unused", "rolled-back"):
+            if label == "rolled-back":
+                self.source.rename(self.base / "retained")
+                self.source.mkdir(mode=0o700)
+                source = self.source
+            row = self.call("capture", source, self.base / (label + ".evidence"), ok=False)
+            self.assertEqual(row, dict(resource="agentops-dispatch", status="unverified",
+                                       activation_authorized=False))
+
+    def test_empty_import_and_wrong_receipt_count(self):
         empty = self.base / "empty"
         empty.mkdir(mode=0o700)
-        self.call("capture", empty, self.base / "no-inventory", ok=False)
         archive, digest, _ = self.capture(self.source, "second")
+        self.restore(empty, (archive, digest, 0), ok=False)
         self.restore(empty, (archive, digest, 2), ok=False)
         self.assertEqual(list(empty.iterdir()), [])
 

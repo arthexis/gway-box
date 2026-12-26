@@ -71,6 +71,8 @@ def provider(operation, root, archive, expected=None):
 def restore(args):
     # Let the producer prove inclusion without decoding either artifact in Box.
     # A replay on the actual target may already include post-backup requests.
+    # v1 offers no attestation of a never-used installation.
+    require(0 < args.identities <= args.cutover_identities <= 100000)
     require(not args.archive.samefile(args.cutover))
     private(args.root)
     require(not any(p.is_relative_to(args.root) for p in (args.archive, args.cutover)))
