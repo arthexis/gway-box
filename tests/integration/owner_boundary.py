@@ -36,7 +36,10 @@ def load(name):
 def main():
     assert os.geteuid()!=0 and {name for _,name in socket.if_nameindex()}=={"lo"}
     snapshot, restore, coordinated = (load(n) for n in ("snapshot-sqlite","restore-sqlite","coordinated-snapshot-fixture"))
-    with tempfile.TemporaryDirectory(prefix="box-owner-boundary-") as tmp, ExitStack() as selectors:
+    # Selected resources must be outside volatile roots, including /tmp.
+    # Keep the disposable owner HOME under the runner account like the
+    # coordinator fixture, before redirecting the installed selectors.
+    with tempfile.TemporaryDirectory(dir=Path.home(), prefix="box-owner-boundary-") as tmp, ExitStack() as selectors:
         root=Path(tmp)
         uid=os.getuid()
         real=pwd.getpwuid(uid)
