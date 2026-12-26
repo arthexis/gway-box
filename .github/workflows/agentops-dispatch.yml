@@ -1,0 +1,23 @@
+name: Offline AgentOps dispatch adapter
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  installed-provider:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-agent-ops
+          ref: 29acfc86714373fde0a36a2c64e2f8e392748f91
+          path: acquisition/agentops-dispatch
+          persist-credentials: false
+      - name: Verify installed provider against disposable offline targets
+        run: |
+          python3 -m venv "$RUNNER_TEMP/provider"
+          "$RUNNER_TEMP/provider/bin/python" -m pip install --no-deps ./acquisition/agentops-dispatch
+          "$RUNNER_TEMP/provider/bin/python" -IB tests/integration/agentops_dispatch.py -v
