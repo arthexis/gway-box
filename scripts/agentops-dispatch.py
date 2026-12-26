@@ -112,17 +112,21 @@ def main():
     for name in ("capture", "restore"):
         cmd = commands.add_parser(name)
         cmd.add_argument("root", type=Path)
-        cmd.add_argument("archive", type=Path)
+        cmd.add_argument("archive", type=Path, nargs="?" if name == "restore" else None)
         if name == "restore":
-            cmd.add_argument("--sha256", required=True)
-            cmd.add_argument("--identities", required=True, type=int)
-            cmd.add_argument("--cutover", required=True, type=Path)
-            cmd.add_argument("--cutover-sha256", required=True)
-            cmd.add_argument("--cutover-identities", required=True, type=int)
+            cmd.add_argument("--sha256")
+            cmd.add_argument("--identities", type=int)
+            cmd.add_argument("--cutover", type=Path)
+            cmd.add_argument("--cutover-sha256")
+            cmd.add_argument("--cutover-identities", type=int)
     args = parser.parse_args()
     try:
         require(os.geteuid() == os.getuid() != 0)
-        if args.operation == "initialize":
+        if args.operation == "restore":
+            evidence = (args.sha256, args.identities, args.cutover, args.cutover_sha256,
+                        args.cutover_identities)
+            require(all((item is None) == (args.archive is None) for item in evidence))
+        if args.operation == "initialize" or (args.operation == "restore" and args.archive is None):
             row = initialize(args.root)
         elif args.operation == "capture":
             row = provider("capture", args.root, args.archive)

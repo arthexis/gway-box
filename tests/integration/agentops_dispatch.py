@@ -21,7 +21,10 @@ class FreshDispatch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp).resolve()
             old = timestamp()
-            cmd = [sys.executable, "-IB", str(ADAPTER), "initialize", str(target)]
+            cmd = [sys.executable, "-IB", str(ADAPTER), "restore", str(target)]
+            for partial in (["--identities", "1"], [str(target / "missing")]):
+                self.assertNotEqual(subprocess.run(cmd + partial, capture_output=True).returncode, 0)
+                self.assertFalse(list(target.iterdir()))
             receipt = json.loads(subprocess.check_output(cmd))
             self.assertEqual(receipt["status"], "initialized")
             self.assertFalse(receipt["automatic_resume"])
@@ -31,8 +34,15 @@ class FreshDispatch(unittest.TestCase):
                     patch("gway_agent_ops.nonblocking._launch_prerequisites", return_value="/fixture"):
                 self.assertEqual(submit(FIRST, old, state_dir=target, runner=runner)["state"], "discarded")
                 runner.assert_not_called()
-                new = timestamp()
-                self.assertEqual(submit(FIRST, new, state_dir=target, runner=runner)["state"], "requested")
+                from gway_agent_ops import mcp_stdio
+                def incoming(*args, **kwargs):
+                    return submit(*args, **kwargs, state_dir=target, runner=runner)
+                with patch("gway_agent_ops.dispatch.DEFAULT_STATE", target), patch.object(
+                        mcp_stdio, "issue_submit", incoming):
+                    reply = mcp_stdio.call_tool("submit", dict(ref=FIRST, at=old, execution_mode="automatic"))
+                new = reply["at"]
+                self.assertGreater(new, receipt["cutoff"])
+                self.assertEqual(reply["state"], "requested")
                 self.assertEqual(submit(FIRST, new, state_dir=target, runner=runner)["state"], "already_requested")
                 runner.assert_called_once()
             self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
