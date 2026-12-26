@@ -974,3 +974,65 @@ Only trusted owner code may enter this process. Independently exercise
 each real owner scope, compensation and replay contract under the approved
 site boundary. No installation, authentication, reservation, service action,
 device access or operational acceptance occurs during composition.
+
+## Live capture review for #142 and arthexis/gway-remote#1250
+
+The operator reports the historical broker work is no longer running.
+This is operational context only. Keep the original outcomes unchanged.
+The proposal has no per-request exceptions, retirement operation, history
+scan or change to the installed admission decision.
+
+The unit of consistency is a restored group plus its declared dependencies.
+Both modes call run-installed. Manual and scheduled opportunities retain
+their own authorizations, slot rules, time and pressure limits. After
+authentication and per-attempt derivation, capture_requirements projects
+the reviewed bindings, owner methods, dependencies and base filters for
+review only. It is exercised off-node and cannot authorize capture.
+
+* The local-system-v1 base includes root and boot firmware outside the
+  exact filters. It can contain public launchers, provider registrations,
+  checkouts, release pointers, package state, queues and durable journals.
+  A checksum pass cannot establish that an interrupted multi-file publish
+  is coherent. Keep package and incompatible deployment exclusion through
+  verification of the base and any coupled overlays. Reconcile current
+  pointer/manifest, prepared replacements and unresolved journal effects
+  under the owning authority. An unidentified writer or ambiguous handoff
+  affecting this set defers. No new omissions are proposed.
+* Base SQLite discovery requires a stable family for its bounded RAM shadow.
+  Use native owner backup and standalone restore for compatible live WAL
+  writers. Keep schema handoffs excluded, validate coupled cursors and
+  referenced data together, and reject changing ordinary mutable sets.
+* Hold each group through its capture and restored dependency invariant,
+  hash again before thaw, restore only originally active approved units,
+  then rehash and bind successful reconciliation before group completion.
+  A group seal alone cannot release a shared cross-group obligation.
+  Direct Git reads the source during candidate transfer. Its worktree,
+  index, companion and hook protection must survive that final verification.
+* The target must still pass independent enrollment, prior-generation,
+  erase authorization where applicable, capacity, mounted identity,
+  checksums and offline verification. Physical boot is manual. Candidate
+  success neither enables scheduling nor certifies a boot or last-good.
+
+### Minimum production dependency
+
+Remote's current owner_scope_fixture calls maintenance_scope_status for
+the entire reservation. That boolean cannot distinguish a present
+publication conflict from an unresolved historical outcome. Before any
+switch, the original authority must bind the actual incompatible operations
+to this selection and the base, block new and queued conflicting transitions,
+and recheck current ownership, activity and outstanding durable effects
+through the last dependent seal. Retain the current guard until that proof
+exists. Absence of a lock holder alone does not establish it. Unknown
+incompatible state must defer. No blanket service stop is needed.
+
+### Offline verification
+
+Run python3 -B -m unittest discover -s tests -p test_live_capture.py.
+The owner-boundary-offline job also runs both modes with the pinned
+Remote/AgentOps contexts and a real disposable operator lock. It checks
+competing writer exclusion while the native gate is held. All installed
+selectors, manager observations, pressure, rsync transport, mounts and
+filesystem checks are fixtures. Real SQLite WAL data is recovered from
+the isolated candidate. Unit restoration after interruption and direct
+Git transfer are separately covered in test_recovery_installed.py and
+test_direct_git.py. None of these results establishes live coverage.
