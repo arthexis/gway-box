@@ -188,7 +188,17 @@ package, service restoration, media and interrupted-operation controls.
 
 Rollout requires matching authenticated site implementations for every
 selected group. They are external to this source tree. Older adapters fail
-before maintenance. A change during a service pause can prevent restart
-under the original proof. Interrupted-service recovery still requires
+before maintenance.
+
+## Restoring paused services
+
+A publication change invalidates capture. Service compensation does not
+query publication receipts or compare generations. It requires the exact
+active local attempt, package protection, bounded restoration time and the
+affected group's own restoration authorization for the reviewed units.
+Missing group authority leaves the journal pending. Restarting units cannot
+authorize writing media, certify a backup or resume capture.
+
+Interrupted-service recovery still requires
 the existing independent restoration authority. Do not activate until the
 provider and recovery paths have been qualified together.

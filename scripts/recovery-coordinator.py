@@ -522,11 +522,11 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             with scope as owner:
                 class Held:
                     def restoration_recheck(self):
-                        # Only exact cooperative ownership; no target,
-                        # resource admission, or work-window dependency.
+                        # RestoreProof verifies the affected group's exact
+                        # attempt, unit review and installed identity separately.
+                        # A failed capture must not veto this compensation.
                         supervisor.remaining(restoration_deadline)
                         _proof(packages,{},("root_package_lock_held",))
-                        _proof(owner,owner_pins,("provider_generations_verified",))
                         ledger.require_active_maintenance(request)
                         return True
 

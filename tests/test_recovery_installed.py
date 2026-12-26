@@ -421,6 +421,25 @@ class InstalledTests(unittest.TestCase):
         self.assertNotIn("write",self.f.events)
         self.assertEqual(installed.coordinator.journal.Journal(self.f.w.state).status()["active_count"],1)
 
+    def test_publication_change_aborts_capture_but_restores_paused_units(self):
+        sf = self.manager()
+        self.configure_reports(sf)
+        directory = self.native_receipts()
+        class Drift(fixture.Budget):
+            def observe(self, *args, **kwargs):
+                if ("stop", sf.service) in sf.effects:
+                    path = directory / "database"
+                    row = json.loads(path.read_bytes())
+                    row["generation_sha256"] = installed.digest(["database", 2])
+                    path.write_text(json.dumps(row))
+                return super().observe(*args, **kwargs)
+        self.f.kw["budget_factory"] = Drift
+        with self.assertRaisesRegex(ValueError, "application generation changed"):
+            self.dispatch()
+        self.assertEqual(sf.effects, [("stop", sf.trigger), ("stop", sf.service),
+                                      ("start", sf.service), ("start", sf.trigger)])
+        self.assertNotIn("write", self.f.events)
+
     def test_pressure_loss_restores_without_backup_completion(self):
         sf=self.manager()
         self.configure_reports(sf)
