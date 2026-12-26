@@ -102,7 +102,7 @@ def main():
                 assert proof["canonical_owner_identity_verified"]
                 assert not proof["operator_deploy_lock_held"] and not proof["root_package_lock_held"]
                 assert proof["owner_identity"]["uid"]==uid
-                yield
+                yield proof
                 # A fresh held proof, not only an idle ledger observation.
                 proof.recheck()
         def capture(name,path):
@@ -122,6 +122,23 @@ def main():
         # The runtime observations/selectors are simulated. Existing owner
         # locks, Remote SQLite gate, snapshots and restore operations are real.
         with patch.object(gate,"units_drained",return_value=True),patch.object(gate,"legacy_dispatchers_drained",return_value=True):
+            # Same installed dispatcher in both modes, with the existing
+            # Remote/AgentOps owner proof held and rechecked during capture.
+            sys.path.insert(0, str(ROOT / "tests"))
+            try:
+                from test_live_capture import LiveCapture
+            finally:
+                sys.path.pop(0)
+            for mode in ("manual", "scheduled"):
+                case = LiveCapture("test_" + mode)
+                try:
+                    case.setUp()
+                    case.boundary = boundary
+                    case.blocked = blocked
+                    case.success(mode)
+                finally:
+                    case.doCleanups()
+                assert jobs.maintenance_gate_idle(token)
             captures={name:(lambda path,name=name:capture(name,path)) for name in source}
             # Noncanonical input cannot acquire the original owner scope.
             try:

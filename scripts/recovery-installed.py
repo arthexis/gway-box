@@ -538,6 +538,56 @@ def _authorities(bundle,bindings,builder,legacy_check,dispatch_sha256):
             "group_scope_factory":groupscope,"verifiers":verifiers,"owner_adapters":adapters}
 
 
+def capture_requirements(bundle, policy_raw, provider_raw, mode):
+    """Review only, after _installed_inputs / Attempt.derive. Never grants a lease.
+
+    Work from the reviewed per-run dispatch, not filenames, receipts or process
+    counts. A strategy describes required evidence, never a successful check.
+    """
+    bindings = _validate(bundle, policy_raw, provider_raw, mode)
+    plan = bundle["plan"]
+    dependencies = {row["id"]: tuple(row["requires"]) for row in bundle["dependencies"]["groups"]}
+    methods = {"sqlite": "native-backup-restore", "git-worktree": "git-roundtrip",
+               "stable-tree": "stable-tree-restore"}
+    groups = {}
+    seen = set()
+    for row in bundle["inventory"]["groups"]:
+        group = row["id"]
+        members = {}
+        for name in row["members"]:
+            binding = bindings[name]
+            native = selected._native(binding)
+            method = binding["method"]
+            direct = name == "worktrees" and selected.is_direct(bindings)
+            if name in seen:
+                raise Deferred("ambiguous capture group")
+            seen.add(name)
+            members[name] = {
+                "owner": binding["owner"], "binding_sha256": digest(binding),
+                "method": method, "proof": methods[method] if native else "owner-capture-restore",
+                "source_until": "verified-direct-transfer" if direct else "group-seal",
+            }
+        groups[group] = {"requires": dependencies[group], "members": members,
+                         "restore": row["required_evidence"],
+                         "system_review": group in bundle["system_reviews"]}
+    if seen != set(bindings):
+        raise Deferred("unassigned capture resource")
+    base = {"strategy": "pinned-base", "sha256": plan["base_sha256"]}
+    if "base_capture" in plan:
+        capture = coordinator.assembly.base_capture
+        spec = plan["base_capture"]
+        exclusions = selected._policy_paths(selected.schedule.policy_module.parse(policy_raw), bindings)
+        filters = capture.capture_filters(spec, Path("/"), Path(bundle["base_root"]).parent,
+                                          exclusions, plan["mappings"], capture.selected_databases(bindings))
+        base = {"strategy": spec["strategy"], "spec_sha256": digest(spec),
+                "filters_sha256": digest([sorted(map(str, rows)) for rows in filters]),
+                "required": ("package-and-publication-exclusion", "static-checksum",
+                             "database-discovery", "stable-mutable-set", "boot-and-package-closure"),
+                "source_until": "base-seal"}
+    return {"review_sha256": digest(bundle["review"]), "base": base, "groups": groups,
+            "backup_admitted": False}
+
+
 def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_directory,
               loader,execute,legacy_check):
     bindings=_validate(bundle,policy_raw,provider_raw,mode)
