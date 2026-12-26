@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/gway-agent-ops
-          ref: d8d63d719b0c5285bb45bbacd031b112feec10ac
+          ref: 29acfc86714373fde0a36a2c64e2f8e392748f91
           path: acquisition/agentops-dispatch
           persist-credentials: false
       - name: Verify installed provider against disposable offline targets

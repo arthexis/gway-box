@@ -5,7 +5,7 @@ activate services, authorize restart, complete a group backup or change
 installed manual or scheduled admission. It never inspects provider storage.
 The owner must keep the affected source or target offline during each operation.
 Use a reviewed isolated Python environment with the AgentOps wheel from
-d8d63d719b0c5285bb45bbacd031b112feec10ac. Run as the non-root installation
+29acfc86714373fde0a36a2c64e2f8e392748f91. Run as the non-root installation
 owner with absolute canonical paths and private directories.
 
 ## Clean cutover
