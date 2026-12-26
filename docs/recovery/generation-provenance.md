@@ -139,3 +139,30 @@ not proof of a physical boot. No scheduler is activated by composing a draft.
   exclusion/retention policy; historical journal missing retained faults
   prevents purge. No cleanup, media format, timer activation or backup is
   performed by this phase.
+
+## Application publications for full capture
+
+Manual and scheduled full capture read each enrolled group's authenticated
+site adapter. Its admission object implements
+`generation_receipts(read_only_group_pins, monotonic_deadline)`. Return a
+dictionary keyed by the exact approved resource names. Each value contains
+only group, resource, review_sha256, selected_user, status ("committed"),
+generation_sha256 and receipt_sha256. The last two fields are SHA-256 digests
+of the unique published generation and the application-verified native
+receipt. The trusted site adapter must authenticate and bind both to the
+resource and review before returning them. Digest syntax alone proves nothing.
+
+The producer must invalidate its current observation before the first
+mutation, cover every writer, and publish after the last durable effect.
+Reinstalling the same revision and rollback both require fresh generations.
+An uncertain effect, missing writer coverage or an unverified receipt must
+fail observation. No queue history is needed. Box compares observations
+through verification and keeps the existing resource-specific snapshot,
+package, service restoration, media and interrupted-operation controls.
+
+Rollout requires matching authenticated site implementations for every
+selected group. They are external to this source tree. Older adapters fail
+before maintenance. A change during a service pause can prevent restart
+under the original proof. Interrupted-service recovery still requires
+the existing independent restoration authority. Do not activate until the
+provider and recovery paths have been qualified together.

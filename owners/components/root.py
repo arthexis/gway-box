@@ -183,6 +183,16 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             media = stack.enter_context(hold_custody(deadline, check))
 
             class Held:
+                def generation_receipts(self, limit):
+                    require(active and active[0][0] is self and len(owners) == len(groups))
+                    result = {}
+                    for proof, binding in owners:
+                        runtime.supervisor.remaining(limit)
+                        observe = getattr(proof, "generation_receipts", None)
+                        require(callable(observe))
+                        result[binding["group"]] = observe(limit)
+                    return result
+
                 def prepare_archive_base(self, path, limit, guard):
                     require(active and active[0][0] is self and "base_capture" in bundle["plan"]
                             and Path(path) == Path(bundle["base_root"]) and limit <= deadline)

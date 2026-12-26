@@ -191,6 +191,79 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertEqual(list(self.slot.iterdir()),[])
 
+    def native_receipts(self):
+        # Each fixture application publishes its own committed receipt.
+        # Re-read bytes on each observation, including after a replacement.
+        root = self.f.f.root / "app-receipts"
+        root.mkdir(mode=0o700)
+        review = self.bundle["review"]
+        for group in self.bundle["inventory"]["groups"]:
+            for name in group["members"]:
+                row = dict(group=group["id"], resource=name,
+                           review_sha256=installed.digest(review), selected_user=review["selected_user"],
+                           status="committed", generation_sha256=installed.digest([name, 1]),
+                           receipt_sha256=installed.digest([name, "verified"]))
+                (root / name).write_text(json.dumps(row))
+
+        def observe(limit):
+            return {g["id"]: {name: json.loads((root / name).read_bytes()) for name in g["members"]}
+                    for g in self.bundle["inventory"]["groups"]}
+
+        previous = self.f.root_scope
+        @contextmanager
+        def scoped(pins):
+            with previous(pins) as proof:
+                proof.generation_receipts = observe
+                yield proof
+        self.f.root_scope = scoped
+        self.f.kw["owner_scope"] = None
+        return root
+
+    def test_native_manual_and_unrelated_deployment(self):
+        import fcntl
+        directory = self.native_receipts()
+        with (directory / "deploy.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.dispatch()["status"], "candidate-offline-verified")
+        self.assertNotIn("owner-enter", self.f.events)
+
+    def test_native_scheduled(self):
+        self.scheduled()
+        self.native_receipts()
+        self.assertEqual(self.dispatch()["status"], "candidate-offline-verified")
+        self.assertNotIn("owner-enter", self.f.events)
+
+    def test_native_missing_producer_fails_closed(self):
+        self.f.kw["owner_scope"] = None
+        with self.assertRaisesRegex(ValueError, "generation evidence unavailable"):
+            self.dispatch()
+        self.assertNotIn("write", self.f.events)
+
+    def test_native_pending_receipt_never_begins_maintenance(self):
+        path = self.native_receipts() / "database"
+        original = json.loads(path.read_bytes())
+        path.write_text(json.dumps({**original, "status": "pending"}))
+        with self.assertRaisesRegex(ValueError, "application publication unverified"):
+            self.dispatch()
+        installed.coordinator.journal.Journal(self.f.w.state).require_available(self.bundle["review"]["request_id"])
+        self.assertNotIn("write", self.f.events)
+
+    def test_native_republish_during_copy_is_rejected(self):
+        directory = self.native_receipts()
+        original = self.f.f.capture_history
+        def change(*args, **kwargs):
+            original(*args, **kwargs)
+            path = directory / "database"
+            row = json.loads(path.read_bytes())
+            row["generation_sha256"] = installed.digest(["database", 2])
+            tmp = directory / "next"
+            tmp.write_text(json.dumps(row))
+            tmp.replace(path)
+        self.f.f.capture_history = change
+        with self.assertRaisesRegex(ValueError, "application generation changed"):
+            self.dispatch()
+        self.assertNotIn("write", self.f.events)
+
     def test_manual_dispatch_real_coordinator(self):
         outcome=self.dispatch()
         self.assertEqual(outcome["status"],"candidate-offline-verified")

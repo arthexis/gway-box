@@ -59,6 +59,48 @@ def _proof(held, pins, flags):
     return value
 
 
+@contextmanager
+def _application_view(root, groups, review_sha256, pins, *, selected_user, deadline, **_):
+    """Compare authenticated owner-published generations, never acquire a lease."""
+    observe = getattr(root, "generation_receipts", None)
+    if not callable(observe):
+        raise Deferred("application generation evidence unavailable")
+
+    def sample():
+        supervisor.remaining(deadline)
+        rows = observe(deadline)
+        if type(rows) is not dict or set(rows) != set(groups):
+            raise Deferred("application group coverage incomplete")
+        for group, members in groups.items():
+            records = rows[group]
+            if type(records) is not dict or set(records) != set(members):
+                raise Deferred("application resource coverage incomplete")
+            for name, record in records.items():
+                binding = dict(group=group, resource=name, review_sha256=review_sha256,
+                               selected_user=selected_user, status="committed")
+                if (type(record) is not dict
+                        or set(record) != set(binding) | {"generation_sha256", "receipt_sha256"}
+                        or any(record[key] != value for key, value in binding.items())):
+                    raise Deferred("application publication unverified")
+                for key in ("generation_sha256", "receipt_sha256"):
+                    selected._sha(record[key])
+        supervisor.remaining(deadline)
+        return digest(rows)
+
+    baseline = sample()
+
+    class View:
+        def recheck(self):
+            if sample() != baseline:
+                raise Deferred("application generation changed")
+            return {**pins, "provider_generations_verified": True}
+
+    view = View()
+    view.recheck()
+    yield view
+    view.recheck()
+
+
 def _prepare_archive_base(root, bindings, base_root, deadline, guard):
     # Only a reviewed archive-only Kindle binding can invoke this fixed
     # owner callback; no configuration-selected code or arbitrary command.
@@ -280,7 +322,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 or supervisor.private_directory(parent.parent).stat().st_dev!=workspace.stat().st_dev):
             raise Deferred("autonomous base requires a disjoint private location")
     deadline=time.monotonic()+estimate
-    # Keep the existing owner lease through a bounded compensation grace.
+    # Allow bounded time for exact generation checks during compensation.
     # Work checks still use only the original deadline/window.
     restoration_deadline=deadline+RESTORATION_SECONDS
     ledger=journal.Journal(state)
@@ -296,6 +338,12 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
     with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
+        native = owner_scope is None
+        if native:
+            from functools import partial
+            owner_scope = partial(_application_view, root,
+                                  {g["id"]: tuple(g["members"]) for g in inventory["groups"]},
+                                  review_sha256)
         direct_owner = None
         direct_pins = None
 
@@ -306,7 +354,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             _proof(packages,{},("root_package_lock_held",))
             value=_proof(root,root_pins,root_flags)
             if direct_owner is not None:
-                _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                _proof(direct_owner,direct_pins,("provider_generations_verified",))
             measured=budget.observe(workspace,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
@@ -341,14 +389,20 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
         unmounted()
+        ledger.require_available(request)
+        if native and not autonomous:
+            direct_pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256")}
+            direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
+                selected_user=review["selected_user"], deadline=restoration_deadline))
+            _proof(direct_owner,direct_pins,("provider_generations_verified",))
+            ledger.require_available(request)
         if autonomous:
-            # Same process-bound lease also covers selected resources; a deploy
-            # cannot race the base generation.
+            # Keep the observed resource generations through base and overlay verification.
             direct_pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256")}
             direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
                 selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
                 deadline=restoration_deadline))
-            _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+            _proof(direct_owner,direct_pins,("provider_generations_verified",))
             ledger.require_available(request)
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
@@ -368,6 +422,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
+            # Journal the local media operation before modifying its shared private base.
+            token=ledger.reserve(request,"maintenance")
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
@@ -390,7 +446,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         # The authenticated budget must cover simultaneous capture, restored
         # staging, assembled base/overlays and owner temporary peak. Recheck
         # measured capacity after hashing the actual base and before the first
-        # reservation/group effect.
+        # selected group effect.
         if consume_base:
             assembly.private_base_parent(base_root,base_firmware,workspace)
             projection=budget.verify_projection(bindings,base,workspace,consume_base=True)
@@ -402,7 +458,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "resource_pressure_clear","private_staging_storage_verified"))):
             raise Deferred("staging generation projection unavailable")
         unmounted()
-        token=ledger.reserve(request,"maintenance")
+        if not autonomous:
+            ledger.require_available(request)
+            token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)
         supervisor.tree.sync_dir(workspace)
@@ -424,14 +482,12 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             row["inodes"] = max(row["inodes"], start.f_ffree - fs.f_ffree)
         active=[]
         if direct and direct_owner is None:
-            # The direct source lease must cover its first seal through the
-            # actual target verification. It is not an independent Boolean
-            # claimed by the root or two reservations separated by assembly.
+            # Direct Git transfer must still match the originally observed generations.
             direct_pins={k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
             direct_owner=direct_scope.enter_context(owner_scope(direct_pins,
                 selected_user=review["selected_user"], owner_import_paths=owner_import_paths,
                 deadline=restoration_deadline))
-            _proof(direct_owner,direct_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+            _proof(direct_owner,direct_pins,("provider_generations_verified",))
         @contextmanager
         def admit(stage_pins, staging_binding):
             if dict(stage_pins)!=pins:
@@ -447,13 +503,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                         # resource admission, or work-window dependency.
                         supervisor.remaining(restoration_deadline)
                         _proof(packages,{},("root_package_lock_held",))
-                        _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                        _proof(owner,owner_pins,("provider_generations_verified",))
                         ledger.require_active_maintenance(request)
                         return True
 
                     def recheck(self):
                         unmounted()
-                        _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                        _proof(owner,owner_pins,("provider_generations_verified",))
                         sample()
                         measured=budget.observe(attempt,binding=staging_binding)
                         if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
@@ -471,7 +527,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     active.clear()
         def group_scope(name,directory,attempt_digest):
             if len(active)!=1:
-                raise Deferred("selected owner reservation unavailable")
+                raise Deferred("selected provider evidence unavailable")
             active[0].recheck()
             return group_scope_factory(name,directory,attempt_digest,active[0])
         result=selected.execute_selected_stage(attempt/"stage",policy_raw=policy_raw,
@@ -541,9 +597,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             if direct:
                 owner_pins = {k:pins[k] for k in ("request_id","policy_sha256","selection_sha256")}
                 if direct_owner is None or owner_pins != direct_pins:
-                    raise Deferred("direct Git source reservation unavailable")
+                    raise Deferred("direct Git generation unavailable")
                 owner = direct_owner
-                _proof(owner,owner_pins,("remote_agentops_scope_held","operator_deploy_lock_held"))
+                _proof(owner,owner_pins,("provider_generations_verified",))
                 def verify_direct(root, firmware):
                     return assembled_verifier(root, MappingProxyType(dict(assembled,
                         status="direct-candidate", firmware=firmware)))
@@ -556,7 +612,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     sample()
                     stable_root()
                     if direct:
-                        _proof(owner, owner_pins, ("remote_agentops_scope_held","operator_deploy_lock_held"))
+                        _proof(owner, owner_pins, ("provider_generations_verified",))
                     _proof(mounted,media_pins,flags)
                     held = card.required_flags(single, disposable)
                     return {**media_pins,**dict.fromkeys(held + flags,True)}
@@ -633,5 +689,5 @@ def execute_recovery(**kwargs):
     if os.getresuid()!=(0,0,0):
         raise Deferred("existing root supervisor required")
     return _execute(**kwargs,package_scope=system.hold_debian_packages,
-                    owner_scope=bridge.hold_selected_owner,observe=_observe,offline=_offline,
+                    owner_scope=None,observe=_observe,offline=_offline,
                     assemble=assembly.assemble,writer=card.write_candidate,budget_factory=system.ResourceBudget)

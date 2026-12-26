@@ -34,7 +34,7 @@ inv = supervisor.contract.inventory
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 REQUIRED_HELD_CHECKS = frozenset({
-    "remote_agentops_scope_held", "operator_deploy_lock_held", "root_package_lock_held",
+    "provider_generations_verified", "root_package_lock_held",
     "installed_identity_verified", "owner_coverage_verified", "customer_impact_clear",
     "resource_pressure_clear", "private_staging_storage_verified",
 })

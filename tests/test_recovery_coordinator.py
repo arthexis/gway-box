@@ -202,7 +202,7 @@ class IntegrationTests(unittest.TestCase):
     @contextlib.contextmanager
     def owner_scope(self,pins,**kwargs):
         self.events.append("owner-enter")
-        self.owner_proof = Proof({**pins,"remote_agentops_scope_held":True,"operator_deploy_lock_held":True})
+        self.owner_proof = Proof({**pins,"provider_generations_verified":True})
         yield self.owner_proof
         self.events.append("owner-exit")
 
@@ -344,7 +344,11 @@ class IntegrationTests(unittest.TestCase):
 
     def test_autonomous_base_generated_within_one_transaction(self):
         parent,builder=self.enable_autonomous_base()
-        with patch.object(c.assembly.base_capture,"build",side_effect=builder):
+        def checked_build(*args, **kwargs):
+            with self.assertRaisesRegex(ValueError, "busy or unreconciled"):
+                c.journal.Journal(self.w.state).reserve("e"*32, "maintenance")
+            return builder(*args, **kwargs)
+        with patch.object(c.assembly.base_capture,"build",side_effect=checked_build):
             result=self.run_fixture()
         self.assertFalse(parent.exists())
         self.assertEqual(result["status"],"candidate-offline-verified")
@@ -581,7 +585,7 @@ class IntegrationTests(unittest.TestCase):
                 return (path/relative/"dirty").read_text()=="local"
             result = self.assembled(path,result)
             if lose_reservation:
-                self.owner_proof.values["operator_deploy_lock_held"] = False
+                self.owner_proof.values["provider_generations_verified"] = False
             return result
         self.kw["assembled_verifier"] = replay
         with tempfile.TemporaryDirectory(dir="/dev/shm") as dst:
