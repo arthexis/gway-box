@@ -5,8 +5,32 @@ activate services, authorize restart, complete a group backup or change
 installed manual or scheduled admission. It never inspects provider storage.
 The owner must keep the affected source or target offline during each operation.
 Use a reviewed isolated Python environment with the AgentOps wheel from
-477e87f758f0292aa6ae8f49506a96e79b42e6c1. Run as the non-root installation
+79046060cbc8067143227317ccf7263b3d2e93a8. Run as the non-root installation
 owner with absolute canonical paths and private directories.
+
+## Clean cutover
+
+For a fresh dispatch destination, omit all prior requests, timers with pending
+work, dispatch journals and identity archives from the staged installation.
+Do not run capture or import an inventory. Stop the previous producers and
+workers and isolate delayed input before the cut. Keep authentication,
+enrollment, resource limits and independent application data intact.
+
+    python -IB scripts/agentops-dispatch.py initialize /staged/dispatch
+
+Run only on an empty private directory. Check exit zero, initialized status,
+the agentops-dispatch-cut-v1 format and automatic_resume false. AgentOps sets
+a single UTC boundary and discards request times through that instant. It
+does not need a request list, tombstones or manual reconciliation. New work
+requires a newly authorized timestamp. A future-dated request from an old
+producer cannot be distinguished by time alone. Never combine this procedure
+with restoring an old queue, including pending work in a separate scheduler.
+The adapter will not reset a used directory or activate services.
+
+## Legacy retained-state verification only
+
+The following older contract applies exclusively when preserving dispatch
+history. It is not a prerequisite for clean cutover.
 
     python -IB scripts/agentops-dispatch.py capture /source/dispatch /evidence/backup
 

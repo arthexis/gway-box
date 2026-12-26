@@ -5,14 +5,37 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gway_agent_ops.nonblocking import submit
+from gway_agent_ops.dispatch import timestamp
 from gway_agent_ops.reporting import enqueue
 
 ADAPTER = Path(__file__).resolve().parents[2] / "scripts/agentops-dispatch.py"
 AT = "2025-01-01T00:00:00.000000Z"
 FIRST, LATER = "owner/demo#1", "owner/demo#2"
+
+
+class FreshDispatch(unittest.TestCase):
+    def test_next_request_without_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp).resolve()
+            old = timestamp()
+            cmd = [sys.executable, "-IB", str(ADAPTER), "initialize", str(target)]
+            receipt = json.loads(subprocess.check_output(cmd))
+            self.assertEqual(receipt["status"], "initialized")
+            self.assertFalse(receipt["automatic_resume"])
+            self.assertFalse(receipt["activation_authorized"])
+            runner = Mock(return_value=Mock(returncode=0))
+            with patch("gway_agent_ops.nonblocking.resolve", return_value={"labels": []}), \
+                    patch("gway_agent_ops.nonblocking._launch_prerequisites", return_value="/fixture"):
+                self.assertEqual(submit(FIRST, old, state_dir=target, runner=runner)["state"], "discarded")
+                runner.assert_not_called()
+                new = timestamp()
+                self.assertEqual(submit(FIRST, new, state_dir=target, runner=runner)["state"], "requested")
+                self.assertEqual(submit(FIRST, new, state_dir=target, runner=runner)["state"], "already_requested")
+                runner.assert_called_once()
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
 
 
 class OfflineDispatch(unittest.TestCase):

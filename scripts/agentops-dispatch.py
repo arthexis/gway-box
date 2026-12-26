@@ -38,12 +38,33 @@ def unique(pairs):
     return row
 
 
+def invoke(*args):
+    result = subprocess.run([sys.executable, "-IB", "-m", "gway_agent_ops", "recover-dispatch", *args],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=300, check=True)
+    require(len(result.stdout) <= 4096)
+    return json.loads(result.stdout, object_pairs_hook=unique)
+
+
+def initialize(root):
+    """Only a fresh, offline stage. Never pass an archive or old identity."""
+    from datetime import datetime
+
+    private(root)
+    require(not any(root.iterdir()))
+    row = invoke("initialize", str(root))
+    require(type(row) is dict and set(row) == {"format", "status", "automatic_resume", "cutoff"}
+            and row["format"] == "agentops-dispatch-cut-v1" and row["status"] == "initialized"
+            and row["automatic_resume"] is False and type(row["cutoff"]) is str)
+    datetime.strptime(row["cutoff"], "%Y-%m-%dT%H:%M:%S.%fZ")
+    return row
+
+
 def provider(operation, root, archive, expected=None):
     private(root)
     private(archive.parent)
     require(not archive.is_relative_to(root))
-    argv = [sys.executable, "-IB", "-m", "gway_agent_ops", "recover-dispatch",
-            operation, str(root), str(archive)]
+    argv = [operation, str(root), str(archive)]
     fields = {"format", "status", "sha256", "identities"}
     status = "inventory_captured"
     if operation == "restore":
@@ -54,10 +75,7 @@ def provider(operation, root, archive, expected=None):
         status = "replay_suppressed"
     else:
         require(not archive.exists() and not archive.is_symlink())
-    result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=300, check=True)
-    require(len(result.stdout) <= 4096)
-    row = json.loads(result.stdout, object_pairs_hook=unique)
+    row = invoke(*argv)
     require(type(row) is dict and set(row) == fields and row["format"] == FORMAT
             and row["status"] == status and row["sha256"] == digest(archive)
             and type(row["identities"]) is int and 0 < row["identities"] <= 100000)
@@ -89,6 +107,8 @@ def restore(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
+    commands.add_parser("initialize", help="Stage fresh dispatch at cutover").add_argument(
+        "root", type=Path)
     for name in ("capture", "restore"):
         cmd = commands.add_parser(name)
         cmd.add_argument("root", type=Path)
@@ -102,8 +122,12 @@ def main():
     args = parser.parse_args()
     try:
         require(os.geteuid() == os.getuid() != 0)
-        row = (provider("capture", args.root, args.archive)
-               if args.operation == "capture" else restore(args))
+        if args.operation == "initialize":
+            row = initialize(args.root)
+        elif args.operation == "capture":
+            row = provider("capture", args.root, args.archive)
+        else:
+            row = restore(args)
     except (ValueError, TypeError, OSError, subprocess.SubprocessError, RecursionError):
         row = {"status": "unverified"}
     print(json.dumps(dict(row, resource="agentops-dispatch", activation_authorized=False)))
