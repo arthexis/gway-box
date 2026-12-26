@@ -483,12 +483,6 @@ def _authorities(bundle,bindings,builder,legacy_check,dispatch_sha256):
     def rootscope(pins):
         with authority["root_scope"](pins) as root:
             class Held:
-                def generation_receipts(self, deadline):
-                    observe = getattr(root, "generation_receipts", None)
-                    if not callable(observe):
-                        raise Deferred("application generation evidence unavailable")
-                    return observe(deadline)
-
                 def prepare_archive_base(self, path, deadline, guard):
                     if legacy_check() is not True:
                         raise Deferred("legacy backup exclusion unavailable")

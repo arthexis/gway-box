@@ -412,14 +412,6 @@ class Group:
     def recheck(self):
         return self.check()
 
-    def generation_receipts(self, deadline):
-        """Authenticated site integration owns its native generation reads."""
-        observe = getattr(self.admission, "generation_receipts", None)
-        require(callable(observe))
-        rows = observe(MappingProxyType(dict(self.pins)), deadline)
-        require(type(rows) is dict and set(rows) == set(self.members))
-        return rows
-
     def prepare_archive_base(self, root, deadline, guard):
         require(self.archive and self.admission is not None
                 and "base_capture" in self.bundle["plan"]

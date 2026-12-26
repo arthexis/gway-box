@@ -175,14 +175,6 @@ class GroupTests(unittest.TestCase):
                     return dict(**pins, installed_identity_verified=True,
                                 owner_coverage_verified=True, customer_impact_clear=outer.live)
 
-                def generation_receipts(self, review, limit):
-                    outer.assertEqual(dict(review), dict(pins))
-                    return {name: dict(group=group, resource=name,
-                               selected_user="fixture", review_sha256=pins["review_sha256"],
-                               status="committed", generation_sha256=digest([name, 1]),
-                               receipt_sha256=digest([group, name, "native"]))
-                            for name in outer.groups[group]}
-
                 def verify_dispositions(self, rows, deadline):
                     outer.assertEqual(group, "system-rebuild")
                     return dict(request_id=pins["request_id"],
@@ -677,9 +669,6 @@ class GroupTests(unittest.TestCase):
              patch.object(principal, "_reviewed_policy", return_value=content), \
              patch.object(principal, "_client_only", return_value=True), \
              patch.object(runtime.card, "assembly", return_value=observed), auth["root_scope"](pins) as held:
-            with runtime._application_view(held, self.groups, pins["review_sha256"], {},
-                                           selected_user="fixture", deadline=self.deadline) as view:
-                self.assertTrue(view.recheck()["provider_generations_verified"])
             if client:
                 flags = held.recheck()
                 self.assertTrue(flags["postgres_client_only_verified"])

@@ -42,7 +42,8 @@ class LiveCapture(unittest.TestCase):
         self.pending = self.operator / "publication.pending"
         self.archive = f.w.root / "var/lib/recovery/fixture-history"
         self.archive.write_bytes(b"preserved fixture bytes")
-        f.kw["owner_scope"] = self.owner
+        self.original_root = f.root_scope
+        f.root_scope = self.owner
         self.native_build = coordinator.assembly.base_capture.build
         bundle = case.bundle
         bundle.update(schema_version=2, base_root=str(f.kw["base_root"]),
@@ -75,7 +76,7 @@ class LiveCapture(unittest.TestCase):
         # writer of its intent. Remote/AgentOps stay fixture authorities.
         fd = os.open(self.operator, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with reservation._hold_operator_lock(fd, os.geteuid()) as check, self.boundary() as remote, self.f.owner_scope(pins, **options) as scope:
+            with reservation._hold_operator_lock(fd, os.geteuid()) as check, self.boundary() as remote, self.original_root(pins, **options) as scope:
                 original = scope.recheck
                 def verify():
                     check()
@@ -95,7 +96,7 @@ class LiveCapture(unittest.TestCase):
 
     def build(self, *args, **options):
         f = self.f
-        self.assertIn("owner-enter", f.events)
+        self.assertIn("root-enter", f.events)
         self.assertNotIn("media-enter", f.events)
         f.events.append("base-build")
         self.blocked()
@@ -155,7 +156,7 @@ class LiveCapture(unittest.TestCase):
         self.assertEqual((f.w.dst_root/"etc/cursor").read_bytes(), b"1")
         with self.lock.open("rb") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.assertEqual(f.events.count("owner-enter"), 1)
+        self.assertEqual(f.events.count("root-enter"), 1)
         self.assertLess(f.events.index("base-build"), f.events.index("write"))
         with closing(sqlite3.connect((f.w.dst_root/f.f.db.relative_to("/")).as_uri()+"?mode=ro&immutable=1",uri=True)) as restored:
             self.assertEqual(restored.execute("select value from live").fetchall(), [(42,)])
@@ -189,7 +190,7 @@ class LiveCapture(unittest.TestCase):
         self.f.observation["blockdevices"][-1]["serial"] = "different"
         with self.assertRaises(ValueError):
             self.dispatch("scheduled")
-        self.assertNotIn("owner-enter", self.f.events)
+        self.assertNotIn("base-build", self.f.events)
         self.assertNotIn("write", self.f.events)
 
     def test_mutable_file_changed_before_set_seal(self):

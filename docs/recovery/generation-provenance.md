@@ -166,33 +166,23 @@ consistent capture, service recovery and media integrity checks.
 These criteria supersede contrary legacy descriptions. They specify the
 target architecture, not an assertion of rollout readiness.
 
-## Application publications for full capture
+## Provider consistency during full capture
 
-Manual and scheduled full capture read each enrolled group's authenticated
-site adapter. Its admission object implements
-`generation_receipts(read_only_group_pins, monotonic_deadline)`. Return a
-dictionary keyed by the exact approved resource names. Each value contains
-only group, resource, review_sha256, selected_user, status ("committed"),
-generation_sha256 and receipt_sha256. The last two fields are SHA-256 digests
-of the unique published generation and the application-verified native
-receipt. The trusted site adapter must authenticate and bind both to the
-resource and review before returning them. Digest syntax alone proves nothing.
+Manual and scheduled capture use each selected provider's existing capture,
+verification and restoration interfaces. A provider can use a transaction,
+a snapshot, private generation receipts or another resource-specific check.
+It must report a failure if it cannot supply a consistent capture. Box does
+not enumerate or compare publication receipts across providers. Independent
+captures do not establish one shared instant across applications.
 
-The producer must invalidate its current observation before the first
-mutation, cover every writer, and publish after the last durable effect.
-Reinstalling the same revision and rollback both require fresh generations.
-An uncertain effect, missing writer coverage or an unverified receipt must
-fail observation. No queue history is needed. Box compares observations
-through verification and keeps the existing resource-specific snapshot,
-package, service restoration, media and interrupted-operation controls.
-
-Rollout requires matching authenticated site implementations for every
-selected group. They are external to this source tree. Older adapters fail
-before maintenance.
+Box retains authenticated group coverage, exact source and destination
+bindings, package and capacity checks, offline verification and safeguards
+for interrupted media operations. The private base writer protects only
+its own resumable checkpoint.
 
 ## Restoring paused services
 
-A publication change invalidates capture. Service compensation does not
+A provider-reported consistency failure invalidates capture. Service compensation does not
 query publication receipts or compare generations. It requires the exact
 active local attempt, package protection, bounded restoration time and the
 affected group's own restoration authorization for the reviewed units.

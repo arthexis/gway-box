@@ -70,6 +70,8 @@ class InstalledTests(unittest.TestCase):
             outer=self
             class Scope:
                 def recheck(self):
+                    if getattr(outer, "provider_failed", False):
+                        raise ValueError("provider snapshot changed")
                     return existing.recheck()
                 def restoration_recheck(self,pins):
                     return {**pins,**dict.fromkeys(installed.RESTORE_FLAGS,outer.restore_ok)}
@@ -157,7 +159,7 @@ class InstalledTests(unittest.TestCase):
         f=self.f
         # Real coordinator and real captured/restored disposable payload plus
         # fixture mounts, ownership, pressure and offline checks only.
-        seams={k:f.kw[k] for k in ("package_scope","owner_scope","observe","offline","assemble","writer","budget_factory")}
+        seams={k:f.kw[k] for k in ("package_scope","observe","offline","assemble","writer","budget_factory")}
         return installed.coordinator._execute(**options,**seams)
 
     def dispatch(self):
@@ -191,76 +193,22 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertEqual(list(self.slot.iterdir()),[])
 
-    def native_receipts(self):
-        # Each fixture application publishes its own committed receipt.
-        # Re-read bytes on each observation, including after a replacement.
-        root = self.f.f.root / "app-receipts"
-        root.mkdir(mode=0o700)
-        review = self.bundle["review"]
-        for group in self.bundle["inventory"]["groups"]:
-            for name in group["members"]:
-                row = dict(group=group["id"], resource=name,
-                           review_sha256=installed.digest(review), selected_user=review["selected_user"],
-                           status="committed", generation_sha256=installed.digest([name, 1]),
-                           receipt_sha256=installed.digest([name, "verified"]))
-                (root / name).write_text(json.dumps(row))
-
-        def observe(limit):
-            return {g["id"]: {name: json.loads((root / name).read_bytes()) for name in g["members"]}
-                    for g in self.bundle["inventory"]["groups"]}
-
-        previous = self.f.root_scope
+    def test_private_generation_api_is_never_called(self):
+        original = self.f.root_scope
         @contextmanager
-        def scoped(pins):
-            with previous(pins) as proof:
-                proof.generation_receipts = observe
+        def private_scope(pins):
+            with original(pins) as proof:
+                proof.generation_receipts = lambda *args: self.fail("private provider API")
                 yield proof
-        self.f.root_scope = scoped
-        self.f.kw["owner_scope"] = None
-        return root
-
-    def test_native_manual_and_unrelated_deployment(self):
-        import fcntl
-        directory = self.native_receipts()
-        with (directory / "deploy.lock").open("wb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(self.dispatch()["status"], "candidate-offline-verified")
-        self.assertNotIn("owner-enter", self.f.events)
-
-    def test_native_scheduled(self):
-        self.scheduled()
-        self.native_receipts()
+        self.f.root_scope = private_scope
         self.assertEqual(self.dispatch()["status"], "candidate-offline-verified")
-        self.assertNotIn("owner-enter", self.f.events)
 
-    def test_native_missing_producer_fails_closed(self):
-        self.f.kw["owner_scope"] = None
-        with self.assertRaisesRegex(ValueError, "generation evidence unavailable"):
-            self.dispatch()
-        self.assertNotIn("write", self.f.events)
-
-    def test_native_pending_receipt_never_begins_maintenance(self):
-        path = self.native_receipts() / "database"
-        original = json.loads(path.read_bytes())
-        path.write_text(json.dumps({**original, "status": "pending"}))
-        with self.assertRaisesRegex(ValueError, "application publication unverified"):
-            self.dispatch()
-        installed.coordinator.journal.Journal(self.f.w.state).require_available(self.bundle["review"]["request_id"])
-        self.assertNotIn("write", self.f.events)
-
-    def test_native_republish_during_copy_is_rejected(self):
-        directory = self.native_receipts()
-        original = self.f.f.capture_history
-        def change(*args, **kwargs):
-            original(*args, **kwargs)
-            path = directory / "database"
-            row = json.loads(path.read_bytes())
-            row["generation_sha256"] = installed.digest(["database", 2])
-            tmp = directory / "next"
-            tmp.write_text(json.dumps(row))
-            tmp.replace(path)
-        self.f.f.capture_history = change
-        with self.assertRaisesRegex(ValueError, "application generation changed"):
+    def test_scheduled_provider_failure_stops_before_media(self):
+        self.scheduled()
+        def reject(*args, **kwargs):
+            raise ValueError("provider snapshot unavailable")
+        self.f.f.capture_history = reject
+        with self.assertRaisesRegex(ValueError, "provider snapshot unavailable"):
             self.dispatch()
         self.assertNotIn("write", self.f.events)
 
@@ -424,17 +372,14 @@ class InstalledTests(unittest.TestCase):
     def test_publication_change_aborts_capture_but_restores_paused_units(self):
         sf = self.manager()
         self.configure_reports(sf)
-        directory = self.native_receipts()
-        class Drift(fixture.Budget):
-            def observe(self, *args, **kwargs):
-                if ("stop", sf.service) in sf.effects:
-                    path = directory / "database"
-                    row = json.loads(path.read_bytes())
-                    row["generation_sha256"] = installed.digest(["database", 2])
-                    path.write_text(json.dumps(row))
-                return super().observe(*args, **kwargs)
-        self.f.kw["budget_factory"] = Drift
-        with self.assertRaisesRegex(ValueError, "application generation changed"):
+        original = installed.systemd._invoke.side_effect
+        def invoke(args, timeout):
+            result = original(args, timeout)
+            if args[0] == "stop" and args[-1] == sf.service:
+                self.provider_failed = True
+            return result
+        installed.systemd._invoke.side_effect = invoke
+        with self.assertRaisesRegex(ValueError, "provider snapshot changed"):
             self.dispatch()
         self.assertEqual(sf.effects, [("stop", sf.trigger), ("stop", sf.service),
                                       ("start", sf.service), ("start", sf.trigger)])
