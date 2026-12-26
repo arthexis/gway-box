@@ -140,6 +140,32 @@ not proof of a physical boot. No scheduler is activated by composing a draft.
   prevents purge. No cleanup, media format, timer activation or backup is
   performed by this phase.
 
+## Architecture and acceptance for #1262
+
+Remote transports authorized operations and reports the observed result.
+It does not decide application consistency, inspect private provider models,
+grant ownership or serialize unrelated publications. Each application owns
+its receipts, publication, rollback, recovery and resource transactions.
+A shared lock, reservation, lease or equivalent global approval is obsolete.
+Keep authentication, authorization, capacity limits, resource identity,
+consistent capture, service recovery and media integrity checks.
+
+* A provider schema change behind the same interface needs no Remote change.
+  Transport success alone cannot certify capture. Poll by the returned
+  identity. If correlation is lost, report unknown without resubmitting.
+* Cut over dispatch on install, upgrade and requested same-SHA reinstall.
+  Discard pending requests and dispatch history. Rollback must not resurrect
+  them. A deliberate authorized resend after the cut is new. Test immediate
+  dispatch without tombstones, independent inventory or manual reconciliation.
+* Exercise independent publications concurrently and interrupt publication
+  and rollback. Check native receipts and keep unrelated resources available.
+  Exercise manual and scheduled backup, reject incomplete or changing evidence,
+  and verify restoration and destination checks. An unsupported provider is a
+  rollout blocker, never permission to certify an inconsistent backup.
+
+These criteria supersede contrary legacy descriptions. They specify the
+target architecture, not an assertion of rollout readiness.
+
 ## Application publications for full capture
 
 Manual and scheduled full capture read each enrolled group's authenticated

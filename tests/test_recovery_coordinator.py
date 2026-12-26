@@ -345,8 +345,11 @@ class IntegrationTests(unittest.TestCase):
     def test_autonomous_base_generated_within_one_transaction(self):
         parent,builder=self.enable_autonomous_base()
         def checked_build(*args, **kwargs):
-            with self.assertRaisesRegex(ValueError, "busy or unreconciled"):
-                c.journal.Journal(self.w.state).reserve("e"*32, "maintenance")
+            with self.assertRaisesRegex(ValueError, "already being built"):
+                with c._private_base_writer(parent):
+                    self.fail("duplicate writer")
+            with c._private_base_writer(parent.with_name("base-once-other")):
+                pass
             return builder(*args, **kwargs)
         with patch.object(c.assembly.base_capture,"build",side_effect=checked_build):
             result=self.run_fixture()
@@ -393,11 +396,14 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("write",self.events)
 
     def test_autonomous_generation_failure_never_writes(self):
-        _,_=self.enable_autonomous_base()
+        parent,_=self.enable_autonomous_base()
         with patch.object(c.assembly.base_capture,"build",side_effect=ValueError("base fixture failure")):
             with self.assertRaisesRegex(ValueError,"base fixture failure"):
                 self.run_fixture()
         self.assertNotIn("write",self.events)
+        c.journal.Journal(self.w.state).require_available(self.review["request_id"])
+        with c._private_base_writer(parent):
+            pass
 
     def test_single_use_base_moves_pair_without_second_copy(self):
         base=self.enable_single_use_base()

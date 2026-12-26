@@ -6,6 +6,7 @@ or uncertain transaction leaves its durable reservation for reconciliation.
 """
 from contextlib import contextmanager, ExitStack, nullcontext
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -57,6 +58,28 @@ def _proof(held, pins, flags):
             or any(value.get(k) is not True for k in flags)):
         raise Deferred("live recovery authority unavailable")
     return value
+
+
+@contextmanager
+def _private_base_writer(parent):
+    """Protect only this resumable checkpoint, including before pair creation."""
+    directory = supervisor.private_directory(parent.parent)
+    path = directory / (".base-writer-" + digest(parent.name))
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise Deferred("unsafe private base writer")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Deferred("private base already being built") from exc
+        if not os.path.samestat(info, path.lstat()):
+            raise Deferred("private base writer changed")
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -404,6 +427,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 deadline=restoration_deadline))
             _proof(direct_owner,direct_pins,("provider_generations_verified",))
             ledger.require_available(request)
+            direct_scope.enter_context(_private_base_writer(base_root.parent))
+            ledger.require_available(request)
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
@@ -422,8 +447,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
-            # Journal the local media operation before modifying its shared private base.
-            token=ledger.reserve(request,"maintenance")
+            ledger.require_available(request)
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
@@ -458,9 +482,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "resource_pressure_clear","private_staging_storage_verified"))):
             raise Deferred("staging generation projection unavailable")
         unmounted()
-        if not autonomous:
-            ledger.require_available(request)
-            token=ledger.reserve(request,"maintenance")
+        ledger.require_available(request)
+        token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)
         supervisor.tree.sync_dir(workspace)
