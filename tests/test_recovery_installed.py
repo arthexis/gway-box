@@ -246,9 +246,12 @@ class InstalledTests(unittest.TestCase):
         fx.packages(b["inventory"],b["dependencies"])
         release = system/"etc/gway-box/fleet"
         import shutil
-        shutil.copytree(fx.root,release)
+        if not release.exists():
+            shutil.copytree(fx.root,release)
         decisions = release.parent/"node-profile.json"
-        decisions.write_bytes(raw_choices)
+        if not decisions.exists():
+            decisions.write_bytes(raw_choices)
+        self.assertEqual(decisions.read_bytes(),raw_choices)
         decisions.chmod(0o600)
         system.chmod(0o700)
         (release/"profile.json").chmod(0o600)
@@ -290,12 +293,20 @@ class InstalledTests(unittest.TestCase):
                     composer.compose_node(template,choices=raw_choices+b" ",**options)
                 document = composer.compose_node(template,choices=raw_choices,**options)
                 self.assertEqual(document["template"],b)
+                if hasattr(self,"saved_dispatch"):
+                    if self.saved_dispatch.exists():
+                        previous = json.loads(self.saved_dispatch.read_bytes())
+                        self.assertEqual(previous["template"]["fleet"],document["template"]["fleet"])
+                        document = previous
+                    else:
+                        self.saved_dispatch.write_bytes(installed.selected.supervisor.canonical_json(document))
                 self.pin = local.sha(installed.selected.supervisor.canonical_json(document))
+        authority_end = int(time.time())+600
         def read(path, **kwargs):
             if path==installed.AUTHORIZATION:
                 return json.dumps(dict(schema_version=1,dispatch_sha256=self.pin,enabled=True,
                     erase_enrollment_sha256=b["review"]["enrollment_sha256"],modes=["manual","scheduled"],
-                    valid_from=0,valid_until=int(time.time())+600)).encode()
+                    valid_from=0,valid_until=authority_end)).encode()
             if path==installed.DISPATCH:
                 return installed.selected.supervisor.canonical_json(document)
             if path==installed.POLICY:
