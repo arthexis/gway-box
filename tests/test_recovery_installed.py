@@ -212,6 +212,68 @@ class InstalledTests(unittest.TestCase):
             self.dispatch()
         self.assertNotIn("write", self.f.events)
 
+    def run_live_cli(self, mode, fault=None):
+        from contextlib import redirect_stdout
+        import io
+        f=self.f
+        def invoke():
+            b=self.bundle
+            b.update(schema_version=2,base_root=str(f.kw["base_root"]),base_firmware=str(f.kw["base_firmware"]))
+            b["provider_components"]={key:"a"*64 for key in
+                ("media","root","group-system-rebuild","group-developer-continuation")}
+            self.custody_review()
+            generation=b["plan"]["generation_evidence"]
+            b["custody"].update(prior_format="disposable-target-v1",prior_mount=None,prior_enrollment=None,
+                runtime_manifest_sha256=generation["runtime_manifest_sha256"],
+                machine_id_sha256=generation["baseline"]["source_identity"]["machine_sha256"])
+            b["review"]["budget"]["capacity_projection"]["metadata_bytes"]=100000
+            self.refresh()
+            f.media_scope=f.kw["media_scope"]
+            verifier=f.kw["assembled_verifier"]
+            def provider(raw):
+                def build(bundle):
+                    return {**self.builder(bundle),"assembled_verifier":verifier}
+                return build
+            spec=importlib.util.spec_from_file_location("stream_cli",ROOT/"scripts/gway-box.py")
+            cli=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cli)
+            output=io.StringIO()
+            # The synthetic native DB lives in a temporary fixture, not at
+            # its production absolute path. Exercise real dispatch, stage,
+            # SQLite restore, assembly, candidate and completion paths.
+            with patch.object(cli,"load_script",return_value=installed), \
+                 patch.object(installed,"_installed_inputs",return_value=(b,f.kw["policy_raw"],self.provider)), \
+                 patch.object(installed,"_sqlite_generation_coverage",return_value=set()), \
+                 patch.object(installed,"_provider",side_effect=provider), \
+                 patch.object(installed,"selected",fixture.c.selected), \
+                 patch.object(installed,"coordinator",fixture.c), \
+                 patch.object(installed,"OPPORTUNITIES",self.slot), \
+                 patch.object(installed.systemd,"verify_legacy_inactive",return_value=True), \
+                 patch.object(installed,"datetime",wraps=datetime) as clock, \
+                 patch.object(fixture.c,"execute_recovery",side_effect=self.execute),redirect_stdout(output):
+                clock.now.return_value=f.now
+                code=cli.main(["backup","run-installed","--mode",mode,"--dispatch-sha256",self.pin])
+                if fault:
+                    self.assertEqual(code,3)
+                    result=json.loads(output.getvalue())
+                    self.assertEqual(result["status"],"interrupted")
+                    self.assertTrue(result["target_may_have_changed"])
+                    self.assertFalse(result["restore_verified"])
+                    raise InterruptedError("fixture confirmed")
+                self.assertEqual(code,0,output.getvalue())
+            return json.loads(output.getvalue())
+        f.run_stream(mode=mode,invoke=invoke,fault=fault)
+
+    def test_cli_interrupted_target_is_not_an_admission_deferral(self):
+        with self.assertRaisesRegex(InterruptedError,"fixture confirmed"):
+            self.run_live_cli("manual",fault="interrupt")
+
+    def test_live_manual_cli(self):
+        self.run_live_cli("manual")
+
+    def test_live_scheduled_cli(self):
+        self.run_live_cli("scheduled")
+
     def test_manual_dispatch_real_coordinator(self):
         outcome=self.dispatch()
         self.assertEqual(outcome["status"],"candidate-offline-verified")

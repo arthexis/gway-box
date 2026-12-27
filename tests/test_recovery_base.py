@@ -211,6 +211,28 @@ else:
         self.assertTrue(any("--dry-run" in command and "--checksum" in command for command in self.commands))
 
     @unittest.skipUnless(Path("/usr/bin/rsync").is_file(),"real rsync unavailable")
+    def test_real_direct_transfer_counts_completed_files(self):
+        from unittest.mock import Mock
+        self.parent=self.top/"assembly"
+        for v in ("root","firmware"):
+            (self.parent/v).mkdir(parents=True)
+        progress=Mock()
+        def guard():return True
+        original=(self.source/"etc/fstab").read_bytes()
+        result=base.build(self.spec,root=self.parent/"root",firmware=self.parent/"firmware",
+            source_root=self.source,source_firmware=self.fw,exclusions=[],mappings=[],
+            enrollment=self.enrollment,source_identity=self.identity,guard=guard,
+            deadline=time.monotonic()+60,capture_pin="a"*64,on_target=True,progress=progress)
+        total=len(original)+len(b"durable")
+        progress.phase.assert_any_call("copy",total)
+        self.assertEqual(sum(a.args[0] for a in progress.advance.call_args_list),total)
+        self.assertEqual((self.source/"etc/fstab").read_bytes(),original)
+        self.assertFalse(self.parent.with_name("assembly.capture.json").exists())
+        self.assertEqual(result["status"],"base-generated")
+        with sqlite3.connect(self.parent/"root/state/active.sqlite") as db:
+            self.assertEqual(db.execute("select value from data").fetchone(),(42,))
+
+    @unittest.skipUnless(Path("/usr/bin/rsync").is_file(),"real rsync unavailable")
     def test_real_rsync_from_fixture(self):
         os.link(self.source/"state/ordinary",self.source/"state/hardlink")
         self.run_base(base._rsync)

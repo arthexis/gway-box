@@ -233,6 +233,53 @@ class GuardTests(unittest.TestCase):
             media._check_capacity(runtime, self.bundle, paths, projection, owner)
         self.assertEqual(previous.read_bytes(), b"changed")
 
+    def test_live_disposable_mount_binds_only_after_assembly_and_unwinds(self):
+        self.bundle["plan"]["base_capture"]={"max_bytes":1024,"max_inodes":10}
+        self.custody.update(prior_format="disposable-target-v1",prior_mount=None,prior_enrollment=None)
+        self.review.update(disposable_target=True,single_reader=True,prior_generation_sha256=None)
+        value=media.Custody(runtime,self.bundle,self.deadline,lambda:True)
+        value.live=value.ready=True
+        value.parts=("8:1","8:2")
+        value.devices={"partition_device_numbers":value.parts}
+        value.paths={}
+        value._inspect=lambda **kw:True
+        attempt=Path(self.bundle["workspace"])/("attempt-"+self.review["request_id"])
+        attempt.mkdir(mode=0o700)
+        pins={**value.devices,"disposable_target":True,**{k:self.review[k] for k in
+             ("request_id","policy_sha256","selection_sha256","enrollment_sha256","prior_generation_sha256")}}
+        @contextmanager
+        def pair(mode):
+            self.assertEqual(mode,"rw")
+            value.allowed={n:(None,None,mode,None) for n in value.parts}
+            try:
+                yield value.paths
+            finally:
+                value.allowed.clear()
+        value._pair=pair
+        with self.assertRaisesRegex(InterruptedError,"after binding"):
+            with value.writable(pins,self.deadline,lambda:True) as mount:
+                self.assertEqual(mount.target_root,attempt/"assembly/root")
+                self.assertEqual(mount.target_firmware,attempt/"assembly/firmware")
+                self.assertNotIn("assembly_sha256",mount.recheck())
+                observed={v:{"entries":1,"bytes":1} for v in ("root","firmware")}
+                result=dict(assembly_sha256=runtime.digest(observed),execution_sha256="e"*64)
+                value.bind_assembly(result,observed)
+                self.assertEqual(mount.recheck()["assembly_sha256"],result["assembly_sha256"])
+                with self.assertRaises(ValueError):
+                    value.bind_assembly(result,observed)
+                raise InterruptedError("after binding")
+        self.assertFalse((attempt/"assembly").exists())
+        self.assertFalse(value.allowed)
+        self.assertFalse(mount.live)
+
+    def test_live_root_limit_checked_before_any_writable_mount(self):
+        self.review.update(disposable_target=True,single_reader=True,prior_generation_sha256=None)
+        self.bundle["plan"]["base_capture"]={"max_bytes":2**60,"max_inodes":1}
+        owner=SimpleNamespace(disposable=True)
+        with self.assertRaises(ValueError):
+            media._check_capacity(runtime,self.bundle,{"root":self.fixture.w.dst_root},
+                                  self.custody["target_projection"],owner)
+
     def test_disposable_capacity_does_not_walk_or_hash_old_content(self):
         paths = {"root": self.fixture.w.dst_root, "firmware": self.fixture.w.dst_fw}
         old = paths["root"]/"unrelated"

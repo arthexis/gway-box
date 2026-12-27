@@ -10,6 +10,18 @@ notices = c.notices
 
 
 class NoticeTests(unittest.TestCase):
+    def test_live_copy_notice_uses_file_bytes_and_is_not_terminal(self):
+        seen=[]
+        def send(command,operation,payload):
+            self.assertEqual((command,operation),("lcd","notice"))
+            seen.append(json.loads(payload))
+        for sample in (("base",None,None),("copy",17,78),("copy",78,78),("check",1,78)):
+            notices.publish("gway-001","a"*32,30,90,sample,send)
+        self.assertEqual(seen[1]["subject"]["done_bytes"],17)
+        self.assertEqual(seen[1]["subject"]["total_bytes"],78)
+        self.assertTrue(all(r["state"]=="active" for r in seen))
+        self.assertEqual(seen[-1]["reason_code"],"BACKUP_CHECK")
+
     def test_coalescing_refresh_terminal_and_eof(self):
         for terminal, event in (("verified", "completed"), ("failed", "failed"),
                                 ("interrupted", "failed"), (None, None)):

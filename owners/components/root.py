@@ -133,6 +133,7 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
     expected = {key: review[key] for key in ("owner_runtime_sha256", "enrollment_sha256",
                                              "prior_generation_sha256")}
     expected["review_sha256"] = runtime.digest(review)
+    streaming = review.get("disposable_target") is True and "base_capture" in bundle["plan"]
     active = []
     assembled_receipt = None
     direct_verified = False
@@ -142,6 +143,7 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
         require(dict(pins) == expected and not active)
         deadline = time.monotonic() + review["estimated_seconds"]
         owners = []
+        admitted = False
         policy_content = _reviewed_policy(bundle, runtime)
         client_only = policy_content.get("postgres_client_only") is True
         dispositions = policy_content.get("dispositions", [])
@@ -159,8 +161,12 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             _power(bundle["custody"]["max_temperature_millicelsius"],
                    runtime.supervisor.remaining(deadline))
             require(_reviewed_policy(bundle, runtime) == policy_content)
-            if client_only:
+            if client_only and not (streaming and admitted):
                 require(_client_only(runtime) is True)
+            # Owner admission is not a renewable lease. Once admitted,
+            # group scopes enforce their own proof at capture/restore.
+            if streaming and admitted:
+                return True
             for proof, binding in owners:
                 runtime._proof(proof, binding, ("installed_identity_verified",
                     "owner_coverage_verified", "customer_impact_clear"))
@@ -180,12 +186,20 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                 scope = stack.enter_context(guards[name][0](binding, deadline))
                 owners.append((scope, binding))
             check()
+            admitted = True
             media = stack.enter_context(hold_custody(deadline, check))
 
             class Held:
+                def copy_health(self):
+                    require(streaming and active and active[0][0] is self)
+                    _power(bundle["custody"]["max_temperature_millicelsius"],
+                           runtime.supervisor.remaining(deadline))
+                    return True
+
                 def prepare_archive_base(self, path, limit, guard):
                     require(active and active[0][0] is self and "base_capture" in bundle["plan"]
-                            and Path(path) == Path(bundle["base_root"]) and limit <= deadline)
+                            and Path(path) == (media.paths["root"] if streaming else Path(bundle["base_root"]))
+                            and limit <= deadline)
                     self.recheck()
                     require(guard() is True)
                     group = next((proof for proof, binding in owners
@@ -261,6 +275,8 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             return True
         require(assembled_receipt is None and Path(directory) == expected_path ==
                 expected_path.resolve(strict=True))
+        if streaming:
+            require(media.used and media.paths == {v:expected_path/v for v in ("root","firmware")})
         for name in groups:
             held.recheck()
             require(guards[name][1](expected_path, result, deadline) is True)
