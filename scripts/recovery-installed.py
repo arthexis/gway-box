@@ -1280,6 +1280,9 @@ def _check_profile(bundle, policy_raw, mode):
             return fd
         plan = fleet.profile_plan(directory(FLEET_ROOT),directory(SYSTEM_ROOT),
                                   binding["profile_sha256"],mode,None)
+    choices = FLEET_ROOT.parent/fleet.NODE_PROFILE
+    if "node_profile_sha256" in profile or os.path.lexists(choices):
+        fleet.verify_choices(_read(choices,uid=0,private=True),plan,profile)
     fleet.bind_selection(plan,bundle["inventory"],bundle["dependencies"],
                          order_groups=selected.selection_module.contract.order_groups)
     review = bundle["review"]
@@ -1300,6 +1303,9 @@ def _verify_profile_copy(root, binding):
     for key in ("profile", "inventory"):
         raw = coordinator.card._boot_file(root, "etc/gway-box/fleet/"+key+".json", LIMIT)
         require(hashlib.sha256(raw).hexdigest()==binding[key+"_sha256"], "owner-contract-changed")
+        if key=="profile" and "node_profile_sha256" in (doc := _parse(raw)):
+            choices = coordinator.card._boot_file(root, "etc/gway-box/node-profile.json", LIMIT)
+            require(hashlib.sha256(choices).hexdigest()==doc["node_profile_sha256"], "node-profile-changed")
 
 
 def _installed_inputs(pin,mode):
@@ -1326,7 +1332,8 @@ def _installed_inputs(pin,mode):
         if requested is not None:
             if "fleet" in bundle:
                 _check_profile(bundle,policy_raw,requested)
-            elif os.path.lexists(FLEET_ROOT/"profile.json"):
+            elif (os.path.lexists(FLEET_ROOT/"profile.json")
+                  or os.path.lexists(FLEET_ROOT.parent/"node-profile.json")):
                 raise Deferred("profile-bound dispatch required")
     if bundle["schema_version"]==2:
         # Timer planning and initial admission verify component availability

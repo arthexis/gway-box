@@ -11,6 +11,7 @@
       ansible.builtin.assert:
         that:
           - (box_timer_install | default(false)) is boolean
+          - (box_profile_tools | default(false)) is boolean
           - (box_timer_stage_root is defined) != (box_timer_install | default(false))
         quiet: true
     - name: Fix target prefix
@@ -18,7 +19,7 @@
         box_timer_prefix: "{{ '' if (box_timer_install | default(false)) else box_timer_stage_root }}"
     - name: Preflight exact runtime paths and enumerate immutable source closure
       ansible.builtin.command:
-        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/check-timer-install-target.py', '--recovery-runtime-only'] + (['--fleet-profile-sha256', box_fleet_profile_sha256] if box_fleet_profile_sha256 is defined else []) + (['--install'] if (box_timer_install | default(false)) else ['--stage-root', box_timer_stage_root]) }}"
+        argv: "{{ [ansible_playbook_python, '-B', playbook_dir + '/../../scripts/check-timer-install-target.py', '--recovery-runtime-only'] + (['--profile-tools'] if box_profile_tools | default(false) else []) + (['--fleet-profile-sha256', box_fleet_profile_sha256] if box_fleet_profile_sha256 is defined else []) + (['--install'] if (box_timer_install | default(false)) else ['--stage-root', box_timer_stage_root]) }}"
       register: box_recovery_files
       changed_when: false
       check_mode: false

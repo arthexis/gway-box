@@ -66,6 +66,14 @@ def main(argv=None):
             print(json.dumps({"status": "profile-tools-unavailable", "admitted": False}))
             return 2
         return load_script("recovery-fleet.py").main(args[2:])
+    if args[:1] == ["profile"]:
+        if not Path(__file__).with_name("recovery-fleet.py").is_file():
+            if "-j" in args or "--json" in args:
+                print(json.dumps({"version":1,"status":"error","error":"profile-tools-unavailable"}))
+            else:
+                print("Install the inactive profile tools first.", file=sys.stderr)
+            return 2
+        return load_script("recovery-fleet.py").profile_cli(args[1:])
     if args[:2] == ["bundle", "build"]:
         return load_script("build-offline-bundle.py").main(args[2:])
     if args[:2] == ["bundle", "verify"]:
@@ -278,7 +286,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup profile | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup resume-closed | backup verify-copy | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup audit | backup provenance | backup prepare-generation | backup verify-contract | backup status | backup history")
+        print("gway-box profile init | profile update | bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup profile | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup resume-closed | backup verify-copy | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup audit | backup provenance | backup prepare-generation | backup verify-contract | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2
