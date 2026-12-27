@@ -84,10 +84,12 @@ def verify_ipc(spec, source_root=Path("/")):
         item=Path(source_root)/path(p).relative_to("/")
         require(item.parent.resolve(strict=False)==item.parent,
                 "runtime IPC parent changed")
-        if os.path.lexists(item):
+        try:
             info=item.lstat()
-            require(stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode),
-                    "runtime IPC became durable file")
+        except FileNotFoundError:
+            continue
+        require(stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode),
+                "runtime IPC became durable file")
     return True
 
 
@@ -192,8 +194,15 @@ def _sqlite(src, dst, guard, deadline):
     # Capture the DB and its sidecars as a stable local set in RAM; SQLite
     # recovery never opens live source databases or creates source auxiliaries.
     def family():
-        return [p for p in [src, *(Path(str(src)+s) for s in ("-wal", "-shm", "-journal"))]
-                if os.path.lexists(p)]
+        members=[src]
+        for suffix in ("-wal","-shm","-journal"):
+            member=Path(str(src)+suffix)
+            try:
+                member.lstat()
+            except FileNotFoundError:
+                continue
+            members.append(member)
+        return members
     files = family()
     before = {p: _stamp(p) for p in files}
     size = sum(s[6] for s in before.values())
@@ -349,11 +358,12 @@ def _independent_databases(root, source, native, guard, deadline, resumed, recor
                 if guarding or exc.__context__ is not None:
                     raise
                 if isinstance(exc,OSError):
-                    if exc.filename!=str(src):
+                    if exc.filename not in {str(src)+suffix for suffix in ("","-wal","-shm","-journal")}:
                         raise
-                    issue={"reason":"source-unavailable","errno":exc.errno}
+                    issue={"reason":"source-unavailable","errno":exc.errno,
+                           "member":str(Path(exc.filename).relative_to(source))}
                 else:
-                    if str(exc) not in ("native SQLite source set changed",
+                    if type(exc) is not Deferred or str(exc) not in ("native SQLite source set changed",
                                         "native SQLite source changed during capture",
                                         "typed base source changed during capture"):
                         raise

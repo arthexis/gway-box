@@ -289,7 +289,7 @@ class GuardTests(unittest.TestCase):
             workspace.rename(Path(d)/"old")
             workspace.mkdir(mode=0o700)
             with self.assertRaises(ValueError):
-                value._record_race("/proc/1/task/2/ns/mnt",2,0)
+                value._record_race("/proc/1/task/2/ns/mnt",2,0,113)
             value.runtime.supervisor.write_receipt.assert_not_called()
 
     def test_task_exit_rechecks_entire_namespace_proof(self):
@@ -299,7 +299,7 @@ class GuardTests(unittest.TestCase):
         with patch.object(media,"_namespace_scan",side_effect=[error,None]) as scan:
             media._namespaces({},{},"mnt",time.monotonic()+5,lambda *x:records.append(x))
         self.assertEqual(scan.call_count,2)
-        self.assertEqual(records,[(name,2,0)])  # callback index, receipt scan is one-based
+        self.assertEqual(records[0][:3],(name,2,0))  # callback index, receipt scan is one-based
         for exc,count in [(error,3),(PermissionError(13,"denied",name),1),
                           (FileNotFoundError(2,"gone","/proc/1/ns/mnt"),1),
                           (ValueError("mounted"),1)]:

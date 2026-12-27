@@ -75,6 +75,14 @@ def _check_mounts(rows, numbers, allowed):
     return seen
 
 
+def _proc_gone(path):
+    try:
+        path.lstat()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return False
+
+
 def _exited_task(task):
     # A zombie/exiting thread may retain its proc directory after release
     # of its mount namespace. Only a positively observed dead task (or a
@@ -82,7 +90,7 @@ def _exited_task(task):
     try:
         raw=_text(task/"stat")
     except (FileNotFoundError, ProcessLookupError):
-        return not task.exists()
+        return _proc_gone(task)
     tail=raw.rpartition(") ")[2].split()
     return len(tail)>0 and tail[0] in ("Z","X","x")
 
@@ -96,10 +104,15 @@ def _namespaces(numbers, allowed, namespace, deadline, report=None):
             return _namespace_scan(numbers, allowed, namespace, deadline)
         except (FileNotFoundError, ProcessLookupError) as exc:
             path = str(exc.filename or "")
-            if not re.fullmatch(r"/proc/[0-9]+/task(?:/[0-9]+/(?:ns/mnt|mountinfo|stat))?", path):
+            task = re.fullmatch(r"/proc/[0-9]+/task(?:/[0-9]+/(?:ns/mnt|mountinfo|stat))?", path)
+            if report is not None and (task or path in ("/proc","/proc/self/mountinfo",
+                                                        "/proc/self/ns/mnt","/proc/1/ns/mnt")):
+                trace=exc.__traceback__
+                while trace.tb_next and trace.tb_frame.f_code.co_name != "_namespace_scan":
+                    trace=trace.tb_next
+                report(path, exc.errno, attempt, trace.tb_lineno)
+            if not task:
                 raise
-            if report is not None:
-                report(path, exc.errno, attempt)
             delay = 0.025 * (attempt + 1)
             if attempt == 2 or time.monotonic() + delay >= deadline:
                 raise
@@ -122,7 +135,7 @@ def _namespace_scan(numbers, allowed, namespace, deadline):
         try:
             tasks = list((proc / "task").iterdir())
         except (FileNotFoundError, ProcessLookupError):
-            if proc.exists():
+            if not _proc_gone(proc):
                 raise
             continue
         for task in tasks:
@@ -427,7 +440,7 @@ class Custody:
     def _observe(self):
         return self.runtime._observe(self.deadline)
 
-    def _record_race(self, path, number, attempt):
+    def _record_race(self, path, number, attempt, line):
         count = getattr(self, "_race_count", 0)
         if count >= 16:
             return
@@ -439,7 +452,7 @@ class Custody:
         self._race_count = count + 1
         sv.write_receipt(workspace, f"namespace-{request}-{count+1}.json",
                          {"request_id":request,"operation":"task-namespace",
-                          "path":path,"errno":number,"scan":attempt+1})
+                          "path":path,"errno":number,"scan":attempt+1,"line":line})
 
     def _inspect(self, probe=False):
         require(self.live and self.guard() is True)

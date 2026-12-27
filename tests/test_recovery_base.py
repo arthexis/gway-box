@@ -220,6 +220,24 @@ else:
         self.assertTrue(os.path.samestat((root/"state/ordinary").stat(),(root/"state/hardlink").stat()))
         self.assertEqual((root/"state/cursor").read_bytes(),b"1")
 
+    def test_disappearing_sidecar_and_denied_read_isolate_only_owned_inputs(self):
+        from unittest.mock import patch
+        for name in ("aaa.sqlite","bbb.sqlite"):
+            shutil.copyfile(self.source/"state/active.sqlite",self.source/"state"/name)
+        original=base._sqlite
+        def capture(src,dst,*args):
+            if src.name=="aaa.sqlite":
+                raise FileNotFoundError(2,"gone",str(src)+"-wal")
+            if src.name=="bbb.sqlite":
+                raise PermissionError(13,"private",str(src))
+            return original(src,dst,*args)
+        with patch.object(base,"_sqlite",side_effect=capture):
+            result=self.run_base()
+        self.assertEqual(result["status"],"partial")
+        self.assertEqual([row.get("errno") for row in result["databases"]],[2,None,13])
+        self.assertEqual(result["databases"][0]["member"],"state/aaa.sqlite-wal")
+        self.assertTrue((self.parent/"root/state/active.sqlite").is_file())
+
     def test_independent_failures_do_not_publish_partial_databases(self):
         from unittest.mock import patch
         for db in ("aaa.sqlite","aab.sqlite","zzz.sqlite"):
