@@ -291,6 +291,9 @@ class InstalledTests(unittest.TestCase):
                     provider=self.provider,policy=self.f.kw["policy_raw"],modes=["manual","scheduled"],services={})
                 with self.assertRaisesRegex(ValueError,"node-profile-changed"):
                     composer.compose_node(template,choices=raw_choices+b" ",**options)
+                with self.assertRaises(ValueError):
+                    composer.compose_node(template,choices=raw_choices,
+                        **dict(options,components={**sources,"root":b"x"*(installed.LIMIT+1)}))
                 document = composer.compose_node(template,choices=raw_choices,**options)
                 self.assertEqual(document["template"],b)
                 if hasattr(self,"saved_dispatch"):
@@ -326,7 +329,13 @@ class InstalledTests(unittest.TestCase):
                     saved = installed._restoration_record(pin,current,template)
                     installed._history(current["review"]["request_id"]).write_text(json.dumps(saved))
                 stack.enter_context(patch.object(installed,"_remember",remember))
-                stack.enter_context(patch.object(installed,"refresh_baseline",return_value=None))
+                def refresh(evidence,request,deadline,native):
+                    # The fixture generated its current simulated observations before
+                    # entering the CLI. Use this request's baseline after a restart.
+                    self.assertEqual(generation["baseline"]["generation"],request)
+                    for key in ("baseline","baseline_sha256"):
+                        evidence[key] = generation[key]
+                stack.enter_context(patch.object(installed,"refresh_baseline",refresh))
                 stack.enter_context(patch.object(installed,"secrets",SimpleNamespace(
                     token_hex=lambda n:b["review"]["request_id"])))
             for target, name, value in ((installed,"__file__",str(runtime/"scripts/recovery-installed.py")),

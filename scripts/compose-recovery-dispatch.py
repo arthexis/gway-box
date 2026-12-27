@@ -260,6 +260,8 @@ def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, s
     result = copy.deepcopy(template)
     groups = {row["id"] for row in result["inventory"]["groups"]}
     require(set(components) == {"media","root"} | {"group-"+name for name in groups})
+    require(all(type(raw) is bytes and 0 < len(raw) <= installed.LIMIT
+                for raw in (provider,policy,profile_bytes,choices,*components.values())))
     result["provider_components"] = {k: raw_hash(v) for k,v in components.items()}
     require(all(components.values()) and provider and raw_hash(provider)==result["provider_sha256"])
     result["fleet"] = binding
@@ -267,6 +269,7 @@ def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, s
     envelope = dict(schema_version=3, template=result, modes=list(modes),
                     legacy_dispatch_sha256=raw_hash(source), services=copy.deepcopy(services))
     installed.validate_recurring(envelope)
+    require(len(selected.supervisor.canonical_json(envelope)) <= installed.LIMIT)
     with installed._node_scope(envelope):
         review = result["review"]
         installed._validate(result, policy, provider, review["mode"])
