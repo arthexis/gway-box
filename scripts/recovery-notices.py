@@ -68,12 +68,28 @@ class Episode:
                 self.worker.stdin.close()
             self.worker = None
 
-    def _send(self):
+    def waiting(self, sample, delay):
+        self._event("waiting",dict(sample,retry_seconds=delay))
+        if self.phase_name=="admission":
+            self._send("recheck")
+
+    def resumed(self):
+        self._event("load-cleared",{})
+        self._send()
+
+    def _event(self, state, fields):
+        try:
+            print(json.dumps(dict(fields,event=state,phase=self.phase_name,
+                                  waits=self.pacing_waits),sort_keys=True),file=sys.stderr,flush=True)
+        except (OSError,ValueError):
+            pass
+
+    def _send(self, display=None):
         if self.worker is None:
             return
         # A record fits in PIPE_BUF. Dropping telemetry is always safe.
         try:
-            data = json.dumps([self.phase_name, self.done, self.total]).encode() + b"\n"
+            data = json.dumps([display or self.phase_name, self.done, self.total]).encode() + b"\n"
             os.write(self.worker.stdin.fileno(), data)
         except OSError:
             pass
@@ -165,7 +181,7 @@ def serve(fd, node, episode, interval, began, send=local, clock=time.monotonic, 
                     emit(sample)
                     return
             continue
-        new_start = not started and sample[0] != "admission"
+        new_start = not started and sample[0] not in ("admission","recheck")
         emit(sample, start=new_start)
         started = started or new_start
         last_phase, last = sample[0], clock()

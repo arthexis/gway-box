@@ -550,6 +550,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     def confirm_missing(rel, ancestors):
         """Re-walk the live namespace only. Never infer absence from a failed open."""
         nonlocal vanished
+        report=getattr(guard,"record_missing",None)
+        if report is not None:
+            report(rel)
         _check(guard,deadline)
         flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC
         fd=os.open(source_root,flags)

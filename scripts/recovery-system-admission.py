@@ -46,6 +46,29 @@ class AggregateCPUDeferred(LoadPressure):
     """The reviewed whole-node CPU activity bound was exceeded."""
 
 
+def pressure_sample(exc):
+    # Public fields are fixed. No exception strings, paths or process names.
+    names = ("pgmajfault","pgscan_direct","pswpin","pswpout")
+    if type(exc) is PagingDeferred:
+        reason = "+".join(k for k,v in zip(names,exc.counters) if v)
+    elif type(exc) is SwapReadDeferred:
+        reason = "pswpin"
+    elif type(exc) is AggregateCPUDeferred:
+        reason = "cpu"
+    else:
+        reason = {"CPU I/O wait exceeds reviewed bound":"iowait",
+                  "block activity exceeds reviewed bound":"block",
+                  "instantaneous activity exceeds reviewed bound":"run-queue-or-disk",
+                  "resource pressure exceeds reviewed bound":"psi"}.get(
+                      exc.args[0] if exc.args and type(exc.args[0]) is str else "", "load")
+    result = {"reason":reason}
+    sample = getattr(exc,"sample",{})
+    for key in (*names,"sample_us","available_bytes","swap_used_bytes"):
+        if type(sample) is dict and type(sample.get(key)) is int and 0<=sample[key]<2**64:
+            result[key] = sample[key]
+    return result
+
+
 def _read(path):
     try:
         with Path(path).open("rb") as stream:
@@ -309,11 +332,14 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
         faults = delta["pgmajfault"]/elapsed > limits["major_faults_per_second"]
         reclaim = delta["pgscan_direct"]/elapsed > limits["direct_reclaim_pages_per_second"]
         swap = (delta["pswpin"]+delta["pswpout"])/elapsed > limits["swap_pages_per_second"]
-        if swap and not (reclaim or faults or delta["pswpout"] or delta["pgscan_direct"]):
-            raise SwapReadDeferred("swap reads exceed reviewed bound")
         if faults or reclaim or swap:
-            raise PagingDeferred(faults, reclaim, swap and delta["pswpin"] > 0,
-                                 swap and delta["pswpout"] > 0)
+            if not (reclaim or faults or delta["pswpout"] or delta["pgscan_direct"]):
+                error = SwapReadDeferred("swap reads exceed reviewed bound")
+            else:
+                error = PagingDeferred(faults, reclaim, swap and delta["pswpin"] > 0,
+                                       swap and delta["pswpout"] > 0)
+            error.sample = dict(delta,sample_us=round(elapsed*1_000_000))
+            raise error
 
 
 class ActivityGuard:
@@ -523,7 +549,13 @@ class ResourceBudget:
                             raise LoadPressure("resource pressure exceeds reviewed bound")
         except LoadPressure as exc:
             pressure = exc
-            if _memory(read("/proc/meminfo")) < self.min_memory:
+            raw = read("/proc/meminfo")
+            available = _memory(raw)
+            pressure.sample = dict(getattr(exc,"sample",{}),available_bytes=available)
+            swap = dict(re.findall(r"^(SwapTotal|SwapFree):\s+([0-9]{1,18}) kB$",raw,re.M))
+            if len(swap)==2:
+                pressure.sample["swap_used_bytes"] = (int(swap["SwapTotal"])-int(swap["SwapFree"]))*1024
+            if available < self.min_memory:
                 raise Deferred("available memory below reviewed bound") from None
         fs = statvfs(directory)
         available_bytes = fs.f_bavail * fs.f_frsize

@@ -253,6 +253,23 @@ class ActivityTests(unittest.TestCase):
         with self.assertRaisesRegex(system.Deferred, "block activity"):
             self.observe(initial=True)
 
+    def test_paging_evidence_reports_deltas_and_memory_floor_is_hard(self):
+        def cold():
+            self.vm["pswpin"]+=6
+            self.vm["pgmajfault"]+=8
+        self.advance_hook=cold
+        with self.assertRaises(system.PagingDeferred) as error:
+            self.observe(initial=True)
+        result=system.pressure_sample(error.exception)
+        self.assertEqual(result["reason"],"pgmajfault+pswpin")
+        self.assertEqual(result["sample_us"],1050000)
+        self.assertEqual(result["available_bytes"],2048*1024)
+        self.assertEqual((result["pgmajfault"],result["pswpin"]),(8,6))
+        self.budget.min_memory=2049*1024
+        with self.assertRaisesRegex(system.Deferred,"available memory") as failure:
+            self.observe(initial=True)
+        self.assertNotIsInstance(failure.exception,system.LoadPressure)
+
     def test_exact_paging_counters_and_capacity_precedence(self):
         for key,flags in (("pgmajfault",(True,False,False,False)),
                           ("pgscan_direct",(False,True,False,False)),

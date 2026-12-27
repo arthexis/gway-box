@@ -56,7 +56,7 @@ class InitialCPUWaitTests(unittest.TestCase):
         self.assertIs(c._initial_budget(budget, Path("/fixture"), deadline=180,
                      window_open=lambda: True, clock=lambda: now[0], sleep=sleep), passing)
         self.assertEqual(budget.observe.call_count, 3)
-        self.assertEqual(now[0], 14)
+        self.assertEqual(now[0], 13)
 
     def test_sustained_aggregate_cpu_defers_within_original_deadline(self):
         from unittest.mock import Mock
@@ -70,6 +70,31 @@ class InitialCPUWaitTests(unittest.TestCase):
                       window_open=lambda: True, clock=lambda: now[0], sleep=sleep)
         self.assertEqual(budget.observe.call_count, 3)
         self.assertLess(now[0], 17)
+
+    def test_combined_paging_waits_and_emits_typed_progress(self):
+        import io
+        from unittest.mock import Mock
+        now=[10.]
+        episode=c.notices.Episode()
+        episode.started=True
+        episode.phase_name="admission"
+        budget=Mock()
+        pressure=c.system.PagingDeferred(True,False,True,False)
+        pressure.sample={"sample_us":1050000,"pgmajfault":61,"pswpin":59,"private":"secret"}
+        budget.observe.side_effect=[pressure,pressure,{"initial_budget_verified":True}]
+        output=io.StringIO()
+        with contextlib.redirect_stderr(output), patch.object(episode,"_send") as display:
+            result=c._initial_budget(budget,Path("/fixture"),deadline=40,
+                window_open=lambda:True,progress=episode,clock=lambda:now[0],
+                sleep=lambda n:now.__setitem__(0,now[0]+n))
+        self.assertTrue(result["initial_budget_verified"])
+        self.assertEqual(episode.pacing_waits,2)
+        display.assert_any_call("recheck")
+        self.assertEqual(episode.phase_name,"admission")
+        self.assertIn("pgmajfault+pswpin",output.getvalue())
+        self.assertIn("1050000",output.getvalue())
+        self.assertIn("load-cleared",output.getvalue())
+        self.assertNotIn("secret",output.getvalue())
 
     def test_non_cpu_safety_failure_is_never_retried(self):
         from unittest.mock import Mock
@@ -360,6 +385,34 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(data["verified_databases"],1)
         self.assertIn("restore",data["blocked"])
         self.assertFalse(list(self.workspace.rglob("completion.json")))
+
+    def test_pressure_after_owner_admission_reuses_verified_scope(self):
+        events=self.events
+        class Cold(Budget):
+            def observe(self,*a,**kw):
+                if "root-enter" in events and "cold" not in events:
+                    events.append("cold")
+                    raise c.system.PagingDeferred(True,False,True,False)
+                return super().observe(*a,**kw)
+        self.kw["budget_factory"]=Cold
+        result=self.run_fixture()
+        self.assertEqual(result["status"],"candidate-offline-verified")
+        for event in ("cold","root-enter","write"):
+            self.assertEqual(events.count(event),1)
+
+    def test_private_missing_file_evidence_is_bounded_and_not_published(self):
+        parent,builder=self.enable_autonomous_base()
+        def build(*args,**kw):
+            for i in range(20):
+                kw["guard"].record_missing(Path("secret")/str(i))
+            return builder(*args,**kw)
+        with patch.object(c.assembly.base_capture,"build",side_effect=build):
+            result=self.run_fixture()
+        files=list(self.workspace.glob("missing-*.json"))
+        self.assertEqual(len(files),16)
+        self.assertTrue(all(p.stat().st_mode&0o777==0o600 for p in files))
+        self.assertTrue(any("/secret/1" in p.read_text() for p in files))
+        self.assertNotIn("secret",str(result))
 
     def test_transient_pressure_resumes_the_same_base(self):
         parent,builder=self.enable_autonomous_base()
