@@ -102,6 +102,76 @@ else:
         self.assertTrue(seen)
         self.assertEqual(marker.stat().st_size,80)
 
+    def disappearing(self, directory, remove):
+        from unittest.mock import patch
+        original=os.open
+        seen=[]
+        def open_directory(path,flags,*args,**kw):
+            if (path==directory.name and flags&os.O_DIRECTORY and not seen
+                    and kw.get("dir_fd") is not None and directory.parent.exists()
+                    and os.path.samestat(directory.parent.stat(),os.fstat(kw["dir_fd"]))):
+                seen.append(True)
+                remove()
+            return original(path,flags,*args,**kw)
+        with patch.object(base.os,"open",side_effect=open_directory):
+            result=self.run_base()
+        self.assertTrue(seen)
+        return result
+
+    def test_vanished_live_directory_rechecked_before_verified_copy(self):
+        transient=self.source/"temporary"
+        transient.mkdir()
+        result=self.disappearing(transient,transient.rmdir)
+        self.assertEqual(result["vanished_entries"],1)
+        self.assertEqual(result["status"],"base-generated")
+        self.assertFalse((self.parent/"root/temporary").exists())
+        self.assertTrue(any("--dry-run" in a and "--checksum" in a for a in self.commands))
+
+    def test_vanished_candidate_fails_even_for_unselected_directory(self):
+        (self.source/"transient").mkdir()
+        target=self.parent/"root/transient"
+        with self.assertRaises(FileNotFoundError):
+            self.disappearing(target,target.rmdir)
+
+    def test_missing_required_subtree_is_not_churn(self):
+        directory=self.source/"state"
+        with self.assertRaisesRegex(base.Deferred,"required base source disappeared"):
+            self.disappearing(directory,lambda:directory.rename(self.top/"moved"))
+        self.assertEqual(self.commands,[])
+
+    def test_ancestor_link_cannot_redirect_a_queued_directory(self):
+        from unittest.mock import patch
+        parent=self.source/"parent"
+        (parent/"leaf").mkdir(parents=True)
+        original=os.open
+        opened=[]
+        def replace_parent(path,flags,*args,**kw):
+            if path=="parent" and flags&os.O_DIRECTORY:
+                opened.append(True)
+                if len(opened)==2:
+                    parent.rename(self.top/"moved")
+                    parent.symlink_to(self.top/"moved")
+            return original(path,flags,*args,**kw)
+        with patch.object(base.os,"open",side_effect=replace_parent):
+            with self.assertRaises(OSError):
+                self.run_base()
+        self.assertEqual(len(opened),2)
+        self.assertEqual(self.commands,[])
+
+    def test_false_enoent_and_replacement_are_rejected(self):
+        directory=self.source/"temporary"
+        directory.mkdir()
+        def false_missing():
+            raise FileNotFoundError(2,"simulated")
+        with self.assertRaisesRegex(base.Deferred,"identity changed"):
+            self.disappearing(directory,false_missing)
+        def replace():
+            directory.rename(self.top/"old")
+            directory.mkdir()
+        with self.assertRaisesRegex(base.Deferred,"identity changed"):
+            self.disappearing(directory,replace)
+        self.assertEqual(self.commands,[])
+
     def test_generated_base_from_fresh_destination(self):
         result=self.run_base()
         self.assertEqual(result["status"],"base-generated")
