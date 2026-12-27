@@ -154,15 +154,24 @@ ARCHIVE_BASE = """need(root==Path(bundle["base_root"]) and root.name=="root"
                      and root.stat().st_dev==workspace.stat().st_dev)"""
 
 
-def migrate_archive_mount(raw):
+def migrate_archive_mount(raw, *, refresh=False):
     """Build a new reviewed site input without importing or installing private code."""
     require(type(raw) is bytes and 0<len(raw)<=c.installed.LIMIT)
     module=ast.parse(raw)
     methods=[fn for fn in ast.walk(module) if isinstance(fn,ast.FunctionDef)
              and fn.name=="prepare_archive_installation"]
+    if refresh and not methods:
+        return raw
     require(len(methods)==1 and [a.arg for a in methods[0].args.args]==["self","root","limit","guard"])
     expected=ast.dump(ast.parse(ARCHIVE_BASE).body[0])
     matches=[n for n in methods[0].body if ast.dump(n)==expected]
+    if refresh:
+        upgraded=ast.parse('if bundle["review"].get("disposable_target") is True:\n'
+                           '    need(guard.archive_mount(root) is True)\nelse:\n    '+ARCHIVE_BASE).body[0]
+        current=[n for n in methods[0].body if ast.dump(n)==ast.dump(upgraded)]
+        if current:
+            require(len(current)==1 and not matches)
+            return raw
     require(len(matches)==1)
     node=matches[0]
     lines=raw.splitlines(keepends=True)
@@ -377,6 +386,7 @@ def migrate(directory, pin, modes, write=False, *, refresh_runtime=False, agento
     else:
         require(agentops_release is None)
         site = migrate_site(files["site"], recurring)
+    site = migrate_archive_mount(site, refresh=True)
     bundle.update(provider_components={**public["public_components"], "site": c.raw_hash(site)},
                   provider_sha256=public["provider_sha256"])
     bundle["custody"]["runtime_manifest_sha256"] = public["runtime_manifest_sha256"]

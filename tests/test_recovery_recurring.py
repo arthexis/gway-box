@@ -48,6 +48,7 @@ def site_source():
     def archive_boundary_recheck(self):
         need(self.active and config['valid_from'] <= time.time() < config['valid_until'])
 """
+    archive += "    def prepare_archive_installation(self,root,limit,guard):\n        "+migration.ARCHIVE_BASE+"\n"
     return "".join(f"def _box_group_{i}(bundle, *, group):"+(ordinary if i < 8 else archive)
                    for i in range(9)).encode()
 
@@ -89,6 +90,7 @@ class RecurringTests(unittest.TestCase):
         result = migration.migrate(self.directory, self.old, self.modes, True)
         self.pin = result["dispatch_sha256"]
         pair = json.loads((self.directory/"recurring.draft.json").read_bytes())
+        self.draft_site = pair["site.py"].encode()
         self.raw = pair["recovery-dispatch.json"].encode()
         self.document = json.loads(self.raw)
         self.record = dict(schema_version=1, dispatch_sha256=self.pin, enabled=True,
@@ -140,6 +142,9 @@ class RecurringTests(unittest.TestCase):
 
     def test_preserve_private_history_and_reject_drift(self):
         self.assertEqual(self.pin, migration.migrate(self.directory, self.old, self.modes)["dispatch_sha256"])
+        self.assertIn(b"guard.archive_mount(root)", self.draft_site)
+        self.assertEqual(self.document["template"]["provider_components"]["site"], c.raw_hash(self.draft_site))
+        self.assertEqual(migration.migrate_archive_mount(self.draft_site, refresh=True), self.draft_site)
         self.assertEqual(self.document["template"]["approval"], self.bundle["approval"])
         self.assertEqual((self.directory/"site.py").read_bytes(), self.site)
         self.assertEqual(migration.migrate_site(self.site).count(b"receipt['valid_until']"), 8)
@@ -222,7 +227,7 @@ class RecurringTests(unittest.TestCase):
         draft = json.loads((self.directory/"recurring.draft.json").read_bytes())
         updated = json.loads(draft["recovery-dispatch.json"])
         self.assertEqual(updated, dict(self.document, legacy_dispatch_sha256=pin))
-        self.assertEqual(draft["site.py"].encode(), migration.migrate_site(self.site))
+        self.assertEqual(draft["site.py"].encode(), migration.migrate_archive_mount(migration.migrate_site(self.site)))
         self.assertEqual((self.directory/"dispatch.json").read_bytes(), encode(doc))
         self.assertEqual((self.directory/"site.py").read_bytes(), old)
         self.save("site.py", old+b"# tampered")
