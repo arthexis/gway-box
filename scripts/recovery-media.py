@@ -2,7 +2,7 @@
 
 Box owns this policy check, not partitioning/formatting primitives. Neither
 an enrollment record nor successful matching is a write authorization.
-The caller must separately establish reservation, complete mount/holder
+The caller must separately establish authority, complete mount/holder
 observation, generation preservation, capacity, and immediate revalidation.
 No command, mount or device open is performed by this module.
 """
@@ -50,11 +50,12 @@ def size(value):
     return value
 
 
-def normalize_enrollment(enrolled):
+def normalize_enrollment(enrolled, *, box_id="gway-001"):
     if (type(enrolled) is not dict or set(enrolled) != {
             "schema_version", "box_id", "size_bytes", "model", "reader_serial", "partitions"}
             or type(enrolled["schema_version"]) is not int or enrolled["schema_version"] != 1
-            or enrolled["box_id"] != "gway-001"):
+            or type(box_id) is not str or not re.fullmatch(r"gway-[0-9]{3}", box_id)
+            or enrolled["box_id"] != box_id):
         raise ValueError("invalid media enrollment")
     parts = enrolled["partitions"]
     if type(parts) is not list or len(parts) != 2:
@@ -73,7 +74,7 @@ def normalize_enrollment(enrolled):
         raise ValueError("invalid expected disk layout")
     if len({row["partuuid"] for row in out}) != 2:
         raise ValueError("duplicate enrolled partition identity")
-    return {"schema_version": 1, "box_id": "gway-001", "size_bytes": total,
+    return {"schema_version": 1, "box_id": box_id, "size_bytes": total,
             "model": text_id(enrolled["model"]), "reader_serial": text_id(enrolled["reader_serial"]),
             "partitions": out}
 
@@ -124,17 +125,26 @@ def flatten(observation):
 
 
 def match(enrolled, observation):
+    return match_profile(enrolled, observation, "gway-001", PROTECTED)
+
+
+def match_profile(enrolled, observation, box_id, mounts):
     """Return private candidate evidence, never permission to write.
 
     Expected observation is lsblk --json --bytes --tree --output
     PATH,TYPE,TRAN,SIZE,RO,MODEL,SERIAL,FSTYPE,UUID,PARTUUID,MAJ:MIN,MOUNTPOINTS.
-    Root and the Bastion unlock mount are required and must be independent.
+    Protect the selected source and every declared protected mount.
     Reject ambiguous topology and duplicate enrolled IDs anywhere in it.
     """
-    enrolled = normalize_enrollment(enrolled)
+    enrolled = normalize_enrollment(enrolled, box_id=box_id)
     rows = flatten(observation)
     protected = {}
-    for mount in PROTECTED:
+    mounts = set(mounts) | {"/"}
+    if box_id == "gway-001":
+        mounts.update(PROTECTED)
+    for row, _, _ in rows:
+        mounts.update(PROTECTED.intersection(row["mountpoints"]))
+    for mount in mounts:
         hits = [(row, root) for row, root, _ in rows if mount in row["mountpoints"]]
         if len(hits) != 1:
             raise ValueError("protected source or unlock device unresolved")
@@ -144,7 +154,8 @@ def match(enrolled, observation):
             raise ValueError("protected whole disk unresolved")
         protected[mount] = {"disk": root, "disk_number": disk["maj:min"],
                             "mounted_device": row["path"], "mounted_number": row["maj:min"]}
-    if len({row["disk"] for row in protected.values()}) != 2:
+    if ("/mnt/bastion-unlock" in protected and
+            protected["/"]["disk"] == protected["/mnt/bastion-unlock"]["disk"]):
         raise ValueError("protected devices not independent")
     candidates = []
     for disk, root, depth in rows:
