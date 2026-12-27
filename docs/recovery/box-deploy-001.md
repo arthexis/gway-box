@@ -17,7 +17,8 @@ or profile is provisioned. No live acceptance has taken place.
   Build offline with `python3 -IB packaging/build-box-deploy.py > candidate.tar`
   from a repository containing the pinned commit. Discard partial output on
   error. Authenticate the complete artifact through the existing release
-  process. Keep review/box.json out of the installed filesystem.
+  process. Keep review/ separate from installation. The two review files
+  are candidates only. Never extract the archive directly into the host.
   Publish by a trusted owner only. Use root-owned non-writable directories
   for the entire chain and regular root-owned files, mode 0755 for the
   runner and 0644 for inputs. Keep this versioned tree immutable. An
@@ -48,3 +49,24 @@ Run python3 -IB -m unittest discover -s tests -p test_box_deploy.py.
 Tests simulate the operator and installation boundaries without invoking
 sudo, systemd or Ansible. The regular offline Ansible suite covers the
 existing playbook. These tests cannot establish live operator authority.
+
+## Managed owner handoff
+
+The broker must already support the dedicated non-login identity
+`gway-box-deploy` without granting a shared operator the ability to impersonate
+it. The current shared user manager does not establish this isolation.
+Do not edit the proposed rule to name the shared account. Stop if the
+authenticated operator channel, dedicated identity or backend receipt is
+unavailable. Neither Box nor this package creates accounts or modifies Remote.
+
+After verifying the artifact and immutable owner paths, the approved
+configuration manager must validate review/gway-box-deploy with visudo,
+check for conflicting effective grants and provision only the digest-pinned
+zero-argument command on gway-001. The reviewed runner also checks the
+dedicated non-root identity. A sudo descriptor must resolve to the same
+installed inode. The review files are not automatic configuration inputs.
+The Box owner must publish review/box.json atomically as root-owned
+/etc/gway-mcp-providers/box.json via its managed installer only after those
+conditions hold. Check discovery and preview for the exact revision before
+any invocation. Keep the declaration absent if configuration is incomplete.
+No use of a shared shell, no timer changes and no media operations.
