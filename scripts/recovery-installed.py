@@ -1374,13 +1374,15 @@ def _remember(pin, bundle, template):
         raise Deferred("attempt evidence changed")
 
 
-def run(pin,mode):
+def run(pin,mode,resume_from=None):
+    if resume_from is not None and not selected.REQUEST.fullmatch(resume_from):
+        raise Deferred("exact interrupted request required")
     bundle,policy_raw,provider_raw=_installed_inputs(pin,mode)
     with _node_scope(bundle):
-        return _run_bound(bundle,policy_raw,provider_raw,pin,mode)
+        return _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from)
 
 
-def _run_bound(bundle,policy_raw,provider_raw,pin,mode):
+def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from):
     if bundle["schema_version"]==3:
         attempt=Attempt(bundle,pin,mode)
         try:
@@ -1390,7 +1392,7 @@ def _run_bound(bundle,policy_raw,provider_raw,pin,mode):
                 attempt.check()
                 _remember(pin,current,bundle["template"])
                 attempt.check()
-                return coordinator.execute_recovery(**options)
+                return coordinator.execute_recovery(**options, **({"resume_from":resume_from} if resume_from is not None else {}))
 
             return _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
                              slot_directory=OPPORTUNITIES,loader=partial(_provider,attempt=attempt),
@@ -1398,7 +1400,7 @@ def _run_bound(bundle,policy_raw,provider_raw,pin,mode):
         finally:
             attempt.closed=True
     return _dispatch(bundle,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
-                     slot_directory=OPPORTUNITIES,loader=_provider,execute=coordinator.execute_recovery,
+                     slot_directory=OPPORTUNITIES,loader=_provider,execute=partial(coordinator.execute_recovery,resume_from=resume_from) if resume_from else coordinator.execute_recovery,
                      legacy_check=systemd.verify_legacy_inactive)
 
 
@@ -1615,6 +1617,8 @@ _BASE_FAILURES = frozenset({
     "private base checkpoint parent required",
     "private base contains unsupported object",
     "nonempty direct mount",
+    "resume capacity exceeded", "source directory changed", "transfer directory changed",
+    "separate transfer volume required", "mount changed during transfer",
     "private base pair required",
     "private partial base exceeds reviewed capacity",
     "private staging binding changed",
@@ -1711,7 +1715,7 @@ def public_reason(exc):
     trace = exc.__traceback__
     while trace:
         frame = trace.tb_frame
-        if frame.f_code is coordinator._execute.__code__:
+        if frame.f_code is coordinator._locked_execute.__code__:
             phase = frame.f_locals.get("failure_phase")
             if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database",
                                                 "classify", "firmware", "metadata", "git", "boot", "flush", "unmount"):

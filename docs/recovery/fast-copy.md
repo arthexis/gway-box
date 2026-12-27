@@ -62,7 +62,53 @@ and committed maintenance row. Repetition returns the same historical outcome.
 It cannot assert that the device is still attached or unchanged. No new
 opportunity, media access, transfer or exhaustive review occurs.
 
-A killed process before journal commit is **not** a resumable live checkpoint.
-Partial transfers, active reservations, missing records or changed bindings
-require reconciliation. Do not infer service restoration or exclusive custody
-from progress notices, retained files or an old request identifier.
+### Restart after loss of a process before closure
+
+Use the installed recurring dispatch with a **fresh** eligible opportunity
+and the previous request ID recorded in private state/transfer.json. For
+example, when manual mode is authorized, the installed CLI arguments are
+
+    backup run-installed --mode manual --dispatch-sha256 PIN --resume-from OLD_REQUEST
+
+Scheduled mode uses the same option and requires a new eligible slot. A
+fixed one-shot request cannot authorize its own replay. A run without the
+option starts from scratch subject to normal admission and reservation checks.
+Neither path starts verification.
+
+The cursor is one checksummed operational record, atomically replaced and
+removed after commit. It contains no file inventory or reservation secret.
+It binds the dispatch, policy, source and destination identities, current
+boot and PID namespace, kernel disk sequence, transfer interval and original
+request. The prior PID must be absent. An exclusive directory lock, new
+package and provider admission, clean filesystem preflight, renewed media
+custody, capacity and resource checks are mandatory. Reboot, reinsertion,
+a different dispatch or an unrelated active reservation block adoption.
+
+| Interrupted point | Permitted recovery |
+| --- | --- |
+| Before the first successful root transfer and sync | No reusable checkpoint. A fresh attempt must rebuild the incomplete root. |
+| Root synced, firmware, native capture or base preparation | Retain eligible static root files and reconcile the current namespace. |
+| Inside a provider scope or with uncertain restoration | Refuse automatic takeover. Reconcile services and the reservation separately. |
+| Between restored groups, after provider exit, during assembly, Git, boot or final flush | Under fresh custody, retire only the exact abandoned maintenance row as failed. Reuse the static root interval. Repeat the consistency-dependent stages. |
+| After journal commit | Use resume-closed for publication only. |
+
+A phase label never certifies the named operation. The restart walk uses
+held directory descriptors. It prunes excluded, stale, linked, changed,
+partial and special entries. Only single-link regular files whose source
+predates the transfer, destination change time falls inside its interval
+and size and nanosecond mtime still agree are candidates for rsync reuse.
+A repeated restart cannot widen the interval. Rsync still checks names and
+metadata, reconciles omissions and must exit zero. This assumes a trusted
+clock and custody. Timestamp checks cannot detect latent byte corruption.
+
+Firmware on FAT lacks the required change-time guarantee. Recapture it and
+all mutable files, SQLite families, selected providers and direct Git under
+the fresh generation. Rebuild boot references and require both final syncs
+and normal clean unmount. No pre-closure cursor certifies a usable copy.
+Earlier private attempt material is left to the existing retention policy.
+
+Run the disposable restart benchmark with rsync installed using
+`PYTHONPATH=tests python3 -B tests/integration/benchmark_restart.py`.
+It reports median root transfer time, literal bytes and retry CLI time
+after one warmup. These are synthetic measurements, excluding physical
+card latency and system admission delays.
