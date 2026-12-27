@@ -1539,6 +1539,16 @@ def _failure_operation(exc):
     return operation if line is None else operation + "-line-" + str(line)
 
 
+def target_may_have_changed(exc):
+    trace=exc.__traceback__
+    while trace:
+        frame=trace.tb_frame
+        if frame.f_code is coordinator._transaction.__code__:
+            return frame.f_locals.get("target_may_have_changed") is True
+        trace=trace.tb_next
+    return False
+
+
 def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
     reason = _reason(exc)
@@ -1547,7 +1557,7 @@ def public_reason(exc):
         frame = trace.tb_frame
         if frame.f_code is coordinator._execute.__code__:
             phase = frame.f_locals.get("failure_phase")
-            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline"):
+            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database"):
                 waits = getattr(frame.f_locals.get("episode"), "pacing_waits", 0)
                 suffix = "-waits-"+str(waits) if type(waits) is int and 0 <= waits <= 999999 else ""
                 return reason + "-phase-" + phase + suffix

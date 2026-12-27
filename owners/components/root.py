@@ -143,6 +143,7 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
         require(dict(pins) == expected and not active)
         deadline = time.monotonic() + review["estimated_seconds"]
         owners = []
+        admitted = False
         policy_content = _reviewed_policy(bundle, runtime)
         client_only = policy_content.get("postgres_client_only") is True
         dispositions = policy_content.get("dispositions", [])
@@ -160,11 +161,11 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             _power(bundle["custody"]["max_temperature_millicelsius"],
                    runtime.supervisor.remaining(deadline))
             require(_reviewed_policy(bundle, runtime) == policy_content)
-            if client_only:
+            if client_only and not (streaming and admitted):
                 require(_client_only(runtime) is True)
             # Owner admission is not a renewable lease. Once admitted,
             # group scopes enforce their own proof at capture/restore.
-            if streaming and active:
+            if streaming and admitted:
                 return True
             for proof, binding in owners:
                 runtime._proof(proof, binding, ("installed_identity_verified",
@@ -185,6 +186,7 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                 scope = stack.enter_context(guards[name][0](binding, deadline))
                 owners.append((scope, binding))
             check()
+            admitted = True
             media = stack.enter_context(hold_custody(deadline, check))
 
             class Held:

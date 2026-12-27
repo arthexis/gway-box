@@ -212,7 +212,7 @@ class InstalledTests(unittest.TestCase):
             self.dispatch()
         self.assertNotIn("write", self.f.events)
 
-    def run_live_cli(self, mode):
+    def run_live_cli(self, mode, fault=None):
         from contextlib import redirect_stdout
         import io
         f=self.f
@@ -253,9 +253,20 @@ class InstalledTests(unittest.TestCase):
                  patch.object(fixture.c,"execute_recovery",side_effect=self.execute),redirect_stdout(output):
                 clock.now.return_value=f.now
                 code=cli.main(["backup","run-installed","--mode",mode,"--dispatch-sha256",self.pin])
+                if fault:
+                    self.assertEqual(code,3)
+                    result=json.loads(output.getvalue())
+                    self.assertEqual(result["status"],"interrupted")
+                    self.assertTrue(result["target_may_have_changed"])
+                    self.assertFalse(result["restore_verified"])
+                    raise InterruptedError("fixture confirmed")
                 self.assertEqual(code,0,output.getvalue())
             return json.loads(output.getvalue())
-        f.run_stream(mode=mode,invoke=invoke)
+        f.run_stream(mode=mode,invoke=invoke,fault=fault)
+
+    def test_cli_interrupted_target_is_not_an_admission_deferral(self):
+        with self.assertRaisesRegex(InterruptedError,"fixture confirmed"):
+            self.run_live_cli("manual",fault="interrupt")
 
     def test_live_manual_cli(self):
         self.run_live_cli("manual")

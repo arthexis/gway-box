@@ -531,10 +531,10 @@ def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sq
 
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
           enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None):
-    """Build privately during one admitted run; return only after stable copy.
+    """Copy into private mounts or a reviewed legacy base, then verify.
 
-    An existing partial is accepted only with the exact plan/inode checkpoint.
-    No unreviewed broad exclusions, media access or production files are written.
+    A direct mount is always empty after explicit disposable preparation.
+    Only a separate legacy stage can resume from a pinned checkpoint.
     """
     validate(spec)
     root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
@@ -833,5 +833,5 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     verify_ipc(spec,source_root)
     _check(guard,deadline)
     if errors or any(row["status"]=="omitted" for row in record):
-        return {"status":"partial","mutable_errors":errors,"vanished_entries":vanished,"databases":record,"media_written":False,"restore_verified":False}
-    return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":False}
+        return {"status":"partial","mutable_errors":errors,"vanished_entries":vanished,"databases":record,"media_written":on_target,"restore_verified":False}
+    return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":on_target}

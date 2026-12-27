@@ -434,6 +434,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 start_pins={**device_pins, "disposable_target": True, **{k:review[k] for k in
                     ("request_id","policy_sha256","selection_sha256","enrollment_sha256","prior_generation_sha256")}}
                 media_stack=direct_scope.enter_context(ExitStack())
+                target_may_have_changed=True
                 early=media_stack.enter_context(media_scope(MappingProxyType(start_pins),deadline,guard=stable_root))
                 base_root,base_firmware=map(Path,(early.target_root,early.target_firmware))
                 if (base_root!=attempt/"assembly/root" or base_firmware!=attempt/"assembly/firmware"

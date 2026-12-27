@@ -352,6 +352,12 @@ def _check_capacity(runtime, bundle, paths, projection, owner=None):
         for volume, path in paths.items():
             fs = os.statvfs(path)
             size = projection[volume]
+            spec = bundle.get("plan",{}).get("base_capture")
+            if volume=="root" and spec is not None:
+                # Account for both ceilings before any destructive preparation.
+                require((fs.f_blocks-(fs.f_bfree-fs.f_bavail))*fs.f_frsize >=
+                        spec["max_bytes"]+review["target_reserve_bytes"])
+                require(fs.f_files>=spec["max_inodes"]+review["target_reserve_inodes"])
             require(fs.f_frsize > 0 and (fs.f_blocks - (fs.f_bfree - fs.f_bavail)) * fs.f_frsize
                     >= size["bytes"] + size["entries"] * fs.f_frsize + review["target_reserve_bytes"])
             if volume == "root":
@@ -393,6 +399,12 @@ def _staging_evidence(bundle):
     """Validate existing or future private base paths without creating a base."""
     autonomous = "base_capture" in bundle.get("plan", {})
     base_root, base_firmware = (Path(bundle[k]) for k in ("base_root", "base_firmware"))
+    if autonomous and bundle.get("review",{}).get("disposable_target") is True:
+        for key in ("state","workspace"):
+            directory=Path(bundle[key])
+            require(directory.resolve(strict=True)==directory and directory.is_dir())
+            yield directory,directory
+        return
     virtual_base = autonomous and not os.path.lexists(base_root.parent)
     if virtual_base:
         staging=base_root.parent.parent
@@ -663,6 +675,10 @@ class Mounted:
             owner.runtime.card._empty(path,firmware=fat)
             owner.runtime.card._capacity(path,owner.actual[volume],review["target_reserve_bytes"],
                                          review["target_reserve_inodes"],firmware=fat)
+        spec=owner.bundle["plan"]["base_capture"]
+        fs=os.statvfs(self.target_root)
+        require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]+review["target_reserve_bytes"]
+                and fs.f_favail>=spec["max_inodes"]+review["target_reserve_inodes"])
         # An empty filesystem-created directory is not part of the source.
         lost=self.target_root/"lost+found"
         if os.path.lexists(lost):

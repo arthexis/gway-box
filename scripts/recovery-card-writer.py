@@ -609,7 +609,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 "enrollment_sha256": pins["enrollment_sha256"]}
     if progress:
         progress.phase("recheck")
-    if observed != expected or assembly(root, firmware, enrollment, deadline) != expected:
+    if observed != expected or (not on_target and assembly(root, firmware, enrollment, deadline) != expected):
         raise Deferred("candidate copy or assembled source verification failed")
     if direct is not None:
         check()

@@ -78,8 +78,10 @@ def main(argv=None):
             reason = "installed-recovery-runtime-load-failed"
             if installed is not None:
                 reason = installed.public_reason(exc)
-            print(json.dumps({"status":"deferred","reason":reason,
-                              "admitted":False},sort_keys=True))
+            result={"status":"deferred","reason":reason,"admitted":False}
+            if installed is not None and installed.target_may_have_changed(exc):
+                result.update(status="interrupted",target_may_have_changed=True,restore_verified=False)
+            print(json.dumps(result,sort_keys=True))
             return 3
         print(json.dumps(result,sort_keys=True))
         return 4 if result.get("status")=="partial" else 0
