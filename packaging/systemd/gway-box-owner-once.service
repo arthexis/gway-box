@@ -1,0 +1,15 @@
+[Unit]
+Description=Box 001 single authorized manual recovery copy
+ConditionHost=gway-001
+ConditionPathExists=/etc/gway-box/recovery-run-authority.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+StateDirectory=gway-box-owner-once
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -IB /opt/gway-box/scripts/recovery-installed.py --owner-once
+TimeoutStartSec=infinity
+Restart=no
