@@ -63,7 +63,7 @@ def _machine_digest(machine, generation):
 
 def _identity(bundle, runtime):
     require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and sys.dont_write_bytecode)
-    require(socket.gethostname().split(".", 1)[0] == bundle["review"]["box_id"] == "gway-001")
+    require(socket.gethostname().split(".", 1)[0] == bundle["review"]["box_id"] == runtime.card.media.local_node())
     spec = bundle["custody"]
     machine = _trusted_bytes(Path("/etc/machine-id"), runtime.card)
     # Generation evidence identifies the logical machine independent of the

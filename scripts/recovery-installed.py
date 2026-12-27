@@ -104,6 +104,8 @@ def _runtime_pin(bundle):
     if bundle.get("schema_version")==2:
         value["provider_components"]=bundle["provider_components"]
         value["custody"]=bundle["custody"]
+        if "fleet" in bundle:
+            value["fleet"]=bundle["fleet"]
     return digest(value)
 
 
@@ -221,11 +223,14 @@ def _sqlite_generation_coverage(plan, bindings, baseline):
 def _validate(bundle,policy_raw,provider_raw,mode):
     if (type(bundle) is not dict or type(bundle.get("schema_version")) is not int
             or bundle["schema_version"] not in (1,2)
-            or set(bundle)!=(BUNDLE_FIELDS|({"provider_components","custody"} if bundle["schema_version"]==2 else set()))
+            or set(bundle)!=(BUNDLE_FIELDS|({"fleet"} if "fleet" in bundle else set())|({"provider_components","custody"} if bundle["schema_version"]==2 else set()))
             or mode not in ("manual","scheduled")):
         raise Deferred("exact private dispatch required")
     review=bundle["review"]
     disposable = bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "disposable-target-v1"
+    if "fleet" in bundle and (not disposable or "base_capture" not in bundle["plan"]
+                              or "generation_evidence" not in bundle["plan"]):
+        raise Deferred("profile requires direct disposable generation")
     single = disposable or (bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "single-reader-v1")
     extra = ("single_reader","disposable_target") if disposable else (("single_reader","replacement_sha256") if single else ())
     selected.inv.fields(review,("schema_version","box_id","request_id","policy_sha256","inventory_sha256",
@@ -233,7 +238,7 @@ def _validate(bundle,policy_raw,provider_raw,mode):
         "enrollment_sha256","prior_generation_sha256","owner_runtime_sha256","scheduled_date","mode",
         "estimated_seconds","capture_seconds","selected_user","owner_import_paths_sha256",
         "budget","target_reserve_bytes","target_reserve_inodes")+extra)
-    if (type(review) is not dict or review.get("mode")!=mode or review.get("box_id")!="gway-001"
+    if (type(review) is not dict or review.get("mode")!=mode or review.get("box_id")!=coordinator.card.media.local_node()
             or review.get("policy_sha256")!=hashlib.sha256(policy_raw).hexdigest()
             or review.get("owner_runtime_sha256")!=_runtime_pin(bundle)
             or bundle["provider_sha256"]!=hashlib.sha256(provider_raw).hexdigest()):
@@ -280,7 +285,7 @@ def _validate(bundle,policy_raw,provider_raw,mode):
     selected.schedule.policy_module.validate(policy)
     if single != (policy["storage"]["generation_strategy"] == "single-reader"):
         raise Deferred("policy and custody disagree")
-    if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!="gway-001":
+    if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
         raise Deferred("private recovery policy not enabled")
     selected._policy_paths(policy,bindings)
     if "git_layout" in bindings.get("worktrees", {}):
@@ -397,7 +402,7 @@ def _provider(raw, *, attempt=None):
         for key in ("root","media","group-adapters"):
             if key in parts:
                 parts[key]=partial(parts[key],runtime=coordinator)
-        if attempt is not None:
+        if attempt is not None and "site" in parts:
             # Inject capabilities only into the exact authenticated private module.
             parts["site"].__globals__["_box_attempt"] = attempt
         authority = builder(bundle,MappingProxyType(parts),_capture_sqlite_set)
@@ -607,6 +612,17 @@ def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_dir
              policy_sha256=review["policy_sha256"],estimated_seconds=review["estimated_seconds"],
              dispatch_sha256=dispatch_sha256,request_id=review["request_id"])
     authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check,dispatch_sha256)
+    if "fleet" in bundle:
+        original = authority["assembled_verifier"]
+        def verify_profile(directory, result):
+            if original(directory,result) is not True:
+                return False
+            root = Path(directory)
+            if result["status"]!="direct-candidate":
+                root = root/"root"
+            _verify_profile_copy(root,bundle["fleet"])
+            return True
+        authority["assembled_verifier"] = verify_profile
     options={k:bundle[k] for k in ("inventory","dependencies","selection","approval","plan",
                     "enrollment","state","workspace","base_root","base_firmware","owner_import_paths")}
     if bundle["schema_version"]==2:
@@ -642,7 +658,7 @@ def validate_recurring(envelope):
     modes = envelope["modes"]
     selected._sha(envelope["legacy_dispatch_sha256"])
     require(type(envelope["schema_version"]) is int and envelope["schema_version"] == 3
-            and template["schema_version"] == 2 and "site" in template["provider_components"]
+            and template["schema_version"] == 2 and ("site" in template["provider_components"] or "fleet" in template)
             and type(modes) is list and template["review"]["mode"] in modes
             and len(set(modes)) == len(modes) and set(modes) <= {"manual", "scheduled"},
             "owner-contract-invalid")
@@ -1202,10 +1218,89 @@ def refresh_baseline(evidence, request, deadline, native=frozenset()):
     evidence.update(baseline=fresh, baseline_sha256=audit.digest(fresh))
 
 
+FLEET_ROOT = Path("/etc/gway-box/fleet")
+SYSTEM_ROOT = Path("/")
+FLEET_TOOLS = ("recovery_providers", "recovery_discovery", "recovery-fleet")
+
+
+def _fleet_tools(pins):
+    """Load only independently pinned fixed-name sources, never profile code."""
+    selected.inv.fields(pins, FLEET_TOOLS)
+    paths = {key: Path(__file__).with_name(key+".py") for key in FLEET_TOOLS}
+    sources = {key: _read(path, uid=0, private=False) for key,path in paths.items()}
+    require(all(hashlib.sha256(data).hexdigest() == pins[key] for key,data in sources.items()),
+            "owner-contract-changed")
+
+    def module(key, **deps):
+        result = ModuleType(key)
+        result.__file__ = str(paths[key])
+        result.__dict__.update(deps)
+        exec(compile(sources[key], result.__file__, "exec", dont_inherit=True), result.__dict__)
+        return result
+
+    discovery = module("recovery_discovery", contract=module("recovery_providers"))
+    return module("recovery-fleet", discovery=discovery, media=coordinator.card.media)
+
+
+@contextmanager
+def _node_scope(document):
+    template = document["template"] if document.get("schema_version")==3 else document
+    if "fleet" not in template:
+        yield
+        return
+    binding = template["fleet"]
+    selected.inv.fields(binding, ("profile_sha256","inventory_sha256","root_partuuid",
+                                  "protected_mounts","tools","exclusions"))
+    with coordinator.card.media.profile_scope(template["review"]["box_id"],
+            binding["root_partuuid"], binding["protected_mounts"]):
+        yield
+
+
+def _check_profile(bundle, policy_raw, mode):
+    binding = bundle["fleet"]
+    fleet = _fleet_tools(binding["tools"])
+    require(binding["root_partuuid"]==bundle["plan"]["generation_evidence"]["baseline"]
+            ["source_identity"]["root_partuuid"], "owner-contract-changed")
+    raw = _read(FLEET_ROOT/"profile.json", uid=0, private=True)
+    require(hashlib.sha256(raw).hexdigest()==binding["profile_sha256"], "owner-contract-changed")
+    profile = _parse(raw)
+    require(all(binding[k]==profile[k] for k in ("root_partuuid","protected_mounts","inventory_sha256"))
+            and profile["enrollment"]==bundle["enrollment"]
+            and profile["machine_sha256"]==bundle["custody"]["machine_id_sha256"],
+            "owner-contract-changed")
+    with ExitStack() as stack:
+        def directory(path):
+            fd = os.open(path, fleet.discovery.DIRECTORY)
+            stack.callback(os.close, fd)
+            return fd
+        plan = fleet.profile_plan(directory(FLEET_ROOT),directory(SYSTEM_ROOT),
+                                  binding["profile_sha256"],mode,None)
+    fleet.bind_selection(plan,bundle["inventory"],bundle["dependencies"],
+                         order_groups=selected.selection_module.contract.order_groups)
+    review = bundle["review"]
+    require(plan["purpose"]=="operational-recovery" and plan["box_id"]==review["box_id"]
+            and plan["stage"]=={"approved_sha256":review["approval_sha256"],
+                                "policy_sha256":review["policy_sha256"]}
+            and all(bundle["provider_components"]["group-"+name]==row["package_sha256"]
+                    for name,row in plan["pins"].items()), "owner-contract-changed")
+    excluded = binding["exclusions"]
+    policy = selected.schedule.policy_module.parse(policy_raw)
+    paths = {str(p) for p in selected.reviewed_exclusions(policy)}
+    require(type(excluded) is dict and set(excluded)==set(plan["exclusions"])
+            and len(paths)==len(excluded) and set(excluded.values())==paths,
+            "owner-contract-changed")
+
+
+def _verify_profile_copy(root, binding):
+    for key in ("profile", "inventory"):
+        raw = coordinator.card._boot_file(root, "etc/gway-box/fleet/"+key+".json", LIMIT)
+        require(hashlib.sha256(raw).hexdigest()==binding[key+"_sha256"], "owner-contract-changed")
+
+
 def _installed_inputs(pin,mode):
-    if (os.getresuid()!=(0,0,0) or not sys.flags.isolated
-            or socket.gethostname().split(".",1)[0]!="gway-001"):
-        raise Deferred("existing isolated root authority on gway-001 required")
+    if os.getresuid()!=(0,0,0) or not sys.flags.isolated:
+        raise Deferred("existing isolated root authority required")
+    requested = mode
     selected._sha(pin)
     raw=_read(DISPATCH,uid=0,private=True)
     if hashlib.sha256(raw).hexdigest()!=pin:
@@ -1219,7 +1314,15 @@ def _installed_inputs(pin,mode):
         mode=None  # Validate the immutable original first, then each derived run.
     policy_raw=_read(POLICY,uid=0,private=True)
     provider_raw=_read(PROVIDER,uid=0,private=False)
-    _validate(bundle,policy_raw,provider_raw,bundle["review"]["mode"] if mode is None else mode)
+    with _node_scope(document):
+        if socket.gethostname().split(".",1)[0]!=coordinator.card.media.local_node():
+            raise Deferred("installed recovery node differs")
+        _validate(bundle,policy_raw,provider_raw,bundle["review"]["mode"] if mode is None else mode)
+        if requested is not None:
+            if "fleet" in bundle:
+                _check_profile(bundle,policy_raw,requested)
+            elif os.path.lexists(FLEET_ROOT/"profile.json"):
+                raise Deferred("profile-bound dispatch required")
     if bundle["schema_version"]==2:
         # Timer planning and initial admission verify component availability
         # without importing anything. Reverify at the actual provider load.
@@ -1268,6 +1371,11 @@ def _remember(pin, bundle, template):
 
 def run(pin,mode):
     bundle,policy_raw,provider_raw=_installed_inputs(pin,mode)
+    with _node_scope(bundle):
+        return _run_bound(bundle,policy_raw,provider_raw,pin,mode)
+
+
+def _run_bound(bundle,policy_raw,provider_raw,pin,mode):
     if bundle["schema_version"]==3:
         attempt=Attempt(bundle,pin,mode)
         try:
@@ -1358,6 +1466,11 @@ def _reconcile(bundle,policy_raw,provider_raw,dispatch_sha256,name,*,loader,pack
 def resume_closed(pin, request):
     """Finish publication only. No provider, media, lease or opportunity replay."""
     bundle, _, _ = _installed_inputs(pin, None)
+    with _node_scope(bundle):
+        return _resume_bound(bundle,pin,request)
+
+
+def _resume_bound(bundle,pin,request):
     if bundle["schema_version"] == 3:
         saved = _parse(_read(_history(request),uid=0,private=True))
         bundle = verify_history(bundle,saved,pin,request)
@@ -1401,8 +1514,9 @@ def reconcile(pin,name,request=None):
         bundle=verify_history(bundle,saved,pin,request)
     elif request is not None:
         raise Deferred("unexpected request")
-    return _reconcile(bundle,policy_raw,provider_raw,pin,name,
-                      loader=_provider,package_scope=coordinator.system.hold_debian_packages)
+    with _node_scope(bundle):
+        return _reconcile(bundle,policy_raw,provider_raw,pin,name,
+                          loader=_provider,package_scope=coordinator.system.hold_debian_packages)
 
 
 def _timer_plan(bundle,policy_raw,pin,now):

@@ -147,7 +147,7 @@ class IntegrationTests(unittest.TestCase):
         self.addCleanup(self.w.doCleanups)
         f,w=self.f,self.w
         for obj in (f.inventory,f.graph,f.selection,f.approval,f.policy):
-            obj["box_id"]="gway-001"
+            obj["box_id"]=getattr(self,"fixture_node","gway-001")
         f.selection["inventory_sha256"]=c.digest(f.inventory)
         f.selection["dependencies_sha256"]=c.digest(f.graph)
         f.refresh_review()
@@ -163,7 +163,7 @@ class IntegrationTests(unittest.TestCase):
         self.plan={"schema_version":1,"box_id":f.inventory["box_id"],
                    "inventory_sha256":d(f.inventory),"dependencies_sha256":d(f.graph),
                    "selection_sha256":d(f.selection),"approval_sha256":d(f.approval),
-                   "base_sha256":d(self.base),"enrollment_sha256":c.card.media.digest(c.card.media.normalize_enrollment(self.enrollment)),
+                   "base_sha256":d(self.base),"enrollment_sha256":c.card.media.digest(c.card.media.normalize_enrollment(self.enrollment,box_id=f.inventory["box_id"])),
                    "mappings":[
                        {"group":"system-rebuild","resource":"config","source":".","volume":"root","destination":"var/lib/recovery/config"},
                        {"group":"developer-continuation","resource":"database","source":"db","volume":"root","destination":"var/lib/recovery/state.db"},
@@ -294,17 +294,17 @@ class IntegrationTests(unittest.TestCase):
     def enable_generation(self):
         a=c.assembly.generation.audit
         root=self.w.root
-        machine=b"fixture-machine"
+        machine=b"1"*32 if hasattr(self,"fixture_node") else b"fixture-machine"
         (root/"etc/machine-id").write_bytes(machine+b"\n")
         source=dict(machine_sha256=hashlib.sha256(machine).hexdigest(),root_uuid="old-root",
-                    boot_uuid="old-boot",root_partuuid="old-root-part",boot_partuuid="old-boot-part")
+                    boot_uuid="old-boot",root_partuuid="fabcde12-02" if hasattr(self,"fixture_node") else "old-root-part",boot_partuuid="old-boot-part")
         manifest={}
         for name in c.assembly.generation.MIN_RUNTIME:
             path=root/"opt/gway-box"/name
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(name.encode())
             manifest[name]=hashlib.sha256(name.encode()).hexdigest()
-        spec=dict(schema_version=1,source_node="gway-001",generation=self.review["request_id"],scope="partial",
+        spec=dict(schema_version=1,source_node=self.review["box_id"],generation=self.review["request_id"],scope="partial",
                   resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",
                        kind="path",selector={"path":"opt/gway-box/scripts/snapshot-sqlite.py"},disposition="required")])
         baseline={**spec,"source_identity":source,"spec_sha256":a.digest(spec),

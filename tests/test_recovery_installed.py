@@ -25,6 +25,8 @@ spec.loader.exec_module(installed)
 class InstalledTests(unittest.TestCase):
     def setUp(self):
         f=fixture.IntegrationTests("test_end_to_end_real_capture_assembly_payload_and_journal")
+        if hasattr(self, "fixture_node"):
+            f.fixture_node = self.fixture_node
         f.setUp()
         self.addCleanup(f.doCleanups)
         self.f=f
@@ -212,6 +214,54 @@ class InstalledTests(unittest.TestCase):
             self.dispatch()
         self.assertNotIn("write", self.f.events)
 
+    @contextmanager
+    def cli_inputs(self, b):
+        if not hasattr(self, "fixture_node"):
+            with patch.object(installed,"_installed_inputs",return_value=(b,self.f.kw["policy_raw"],self.provider)):
+                yield
+            return
+        import test_recovery_fleet as local
+        from types import SimpleNamespace
+        from contextlib import ExitStack
+        fx = local.Fleet()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        system = self.f.w.root
+        fx.system = system
+        (system/"boot").mkdir(exist_ok=True)
+        (system/"etc/hostname").write_text(self.fixture_node)
+        fx.profile.update(box_id=self.fixture_node, enrollment=b["enrollment"],
+                          stage=dict(policy_sha256=b["review"]["policy_sha256"],
+                                     approved_sha256=b["review"]["approval_sha256"]))
+        fx.packages(b["inventory"],b["dependencies"])
+        release = system/"etc/gway-box/fleet"
+        import shutil
+        shutil.copytree(fx.root,release)
+        b["fleet"] = local.fleet.dispatch_binding((release/"profile.json").read_bytes(),fx.pin,{})
+        sources = {key:key.encode() for key in b["provider_components"]}
+        for group in b["inventory"]["groups"]:
+            name = group["id"]
+            sources["group-"+name] = (release/"providers"/name/"package").read_bytes()
+        b["provider_components"] = {k:local.sha(v) for k,v in sources.items()}
+        self.refresh()
+        def read(path, **kwargs):
+            if path==installed.DISPATCH:
+                return installed.selected.supervisor.canonical_json(b)
+            if path==installed.POLICY:
+                return self.f.kw["policy_raw"]
+            if path==installed.PROVIDER:
+                return self.provider
+            if path.parent==installed.COMPONENTS:
+                return sources[path.stem]
+            return path.read_bytes()
+        with ExitStack() as stack:
+            for target, name, value in ((installed,"_read",read),(installed,"SYSTEM_ROOT",system),
+                    (installed,"FLEET_ROOT",release),(installed.socket,"gethostname",lambda:self.fixture_node),
+                    (installed.os,"getresuid",lambda:(0,0,0)),
+                    (installed,"sys",SimpleNamespace(flags=SimpleNamespace(isolated=True)))):
+                stack.enter_context(patch.object(target,name,value))
+            yield
+
     def run_live_cli(self, mode, fault=None):
         from contextlib import redirect_stdout
         import io
@@ -242,7 +292,7 @@ class InstalledTests(unittest.TestCase):
             # its production absolute path. Exercise real dispatch, stage,
             # SQLite restore, assembly, candidate and completion paths.
             with patch.object(cli,"load_script",return_value=installed), \
-                 patch.object(installed,"_installed_inputs",return_value=(b,f.kw["policy_raw"],self.provider)), \
+                 self.cli_inputs(b), \
                  patch.object(installed,"_sqlite_generation_coverage",return_value=set()), \
                  patch.object(installed,"_provider",side_effect=provider), \
                  patch.object(installed,"selected",fixture.c.selected), \
@@ -822,6 +872,25 @@ class LiveSQLiteBaseline(unittest.TestCase):
         self.path.with_name("work.db-journal").touch()
         with self.assertRaises(installed.SQLiteBaselineRefused):
             self.refresh(self.native)
+
+
+class FleetWriterTests(unittest.TestCase):
+    def attempt(self, node, mode):
+        case = InstalledTests()
+        case.fixture_node = node
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.run_live_cli(mode)
+        self.assertEqual(fixture.c.card.media.local_node(),"gway-001")
+
+    def test_004_manual(self):
+        self.attempt("gway-004","manual")
+
+    def test_004_scheduled(self):
+        self.attempt("gway-004","scheduled")
+
+    def test_001_cutover(self):
+        self.attempt("gway-001","manual")
 
 
 if __name__=="__main__":

@@ -6,6 +6,8 @@ The caller must separately establish authority, complete mount/holder
 observation, generation preservation, capacity, and immediate revalidation.
 No command, mount or device open is performed by this module.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import re
@@ -50,7 +52,28 @@ def size(value):
     return value
 
 
-def normalize_enrollment(enrolled, *, box_id="gway-001"):
+_profile = ContextVar("box_media_profile", default=None)
+
+
+@contextmanager
+def profile_scope(node, source, protected):
+    """Bind match and recheck to one approved attempt, including nested writer calls."""
+    if not ID.fullmatch(source) or "/" not in protected:
+        raise ValueError("invalid protected source")
+    token = _profile.set((node, source, frozenset(protected)))
+    try:
+        yield
+    finally:
+        _profile.reset(token)
+
+
+def local_node():
+    return _profile.get()[0] if _profile.get() else "gway-001"
+
+
+def normalize_enrollment(enrolled, *, box_id=None):
+    if box_id is None:
+        box_id = local_node()
     if (type(enrolled) is not dict or set(enrolled) != {
             "schema_version", "box_id", "size_bytes", "model", "reader_serial", "partitions"}
             or type(enrolled["schema_version"]) is not int or enrolled["schema_version"] != 1
@@ -125,10 +148,14 @@ def flatten(observation):
 
 
 def match(enrolled, observation):
-    return match_profile(enrolled, observation, "gway-001", PROTECTED)
+    binding = _profile.get()
+    if binding is None:
+        return match_profile(enrolled, observation, "gway-001", PROTECTED)
+    node, source, mounts = binding
+    return match_profile(enrolled, observation, node, mounts, source=source)
 
 
-def match_profile(enrolled, observation, box_id, mounts):
+def match_profile(enrolled, observation, box_id, mounts, *, source=None):
     """Return private candidate evidence, never permission to write.
 
     Expected observation is lsblk --json --bytes --tree --output
@@ -138,6 +165,10 @@ def match_profile(enrolled, observation, box_id, mounts):
     """
     enrolled = normalize_enrollment(enrolled, box_id=box_id)
     rows = flatten(observation)
+    if source is not None:
+        roots = [r for r, _, _ in rows if (r["partuuid"] or "").lower() == source]
+        if len(roots) != 1 or "/" not in roots[0]["mountpoints"] or roots[0]["type"] != "part":
+            raise ValueError("foreign or ambiguous root")
     protected = {}
     mounts = set(mounts) | {"/"}
     if box_id == "gway-001":

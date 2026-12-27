@@ -9,9 +9,10 @@ import sys
 import importlib.util
 from pathlib import Path
 
-_spec = importlib.util.spec_from_file_location("contract", Path(__file__).with_name("recovery_providers.py"))
-contract = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(contract)
+if "contract" not in globals():
+    _spec = importlib.util.spec_from_file_location("contract", Path(__file__).with_name("recovery_providers.py"))
+    contract = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(contract)
 
 require = contract.require
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
