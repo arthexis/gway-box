@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import stat
 import subprocess
@@ -88,6 +89,31 @@ def main():
                            str(recovery_prefix/"scripts"/(module+".py"))], check=True)
         assert not (recovery_stage / "etc").exists() and not (recovery_stage / "var").exists()
         assert "changed=0" in run_recovery().stdout
+
+        # Upgrade an existing inactive package using the owner workflow flag.
+        # The only deployment target here remains the private stage.
+        tools = {"scripts/recovery-fleet.py", "scripts/recovery_discovery.py",
+                 "scripts/recovery_providers.py"}
+        assert len(set(sources)) == 34 and not tools.intersection(sources)
+        recovery[-1] = json.dumps({**json.loads(recovery[-1]), "box_profile_tools": True})
+        run_recovery()
+        expected = set(sources) | tools
+        candidate = runpy.run_path(str(ROOT / "packaging/box-deploy.py"))
+        assert expected == {name for name in candidate["PINS"]
+                            if not name.startswith("packaging/")
+                            and name != "scripts/check-timer-install-target.py"}
+        assert {p.relative_to(recovery_stage).as_posix()
+                for p in recovery_stage.rglob("*") if not p.is_dir() or p.is_symlink()} == {
+                    "opt/gway-box/" + name for name in expected}
+        verify = runpy.run_path(str(ROOT / "scripts/verify-inactive-release.py"))["check"]
+        revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                           text=True).strip()
+        assert verify(ROOT, revision, recovery_prefix) == 37
+        assert "changed=0" in run_recovery().stdout
+        assert verify(ROOT, revision, recovery_prefix) == 37
+        assert not (recovery_stage / "etc").exists()
+        assert not (recovery_stage / "var").exists()
+        print("Verified 37 inactive runtime files including three profile tools")
         run()
         installed_policy = stage / "etc/gway-box/recovery-policy.json"
         assert installed_policy.read_bytes() == raw

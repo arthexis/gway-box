@@ -97,6 +97,26 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Check the tested release tree and owner delivery job contract
+        env:
+          TESTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          head_tree="$(git rev-parse "$TESTED_HEAD^{tree}")"
+          echo "Box tested head $TESTED_HEAD tree $head_tree integration tree $tree"
+          ruby -ryaml - <<'RUBY'
+          jobs = YAML.safe_load_file(".github/workflows/offline-contract.yml").fetch("jobs")
+          expected = %w[unit offline-integrity postgres-offline native-resolver-offline
+                        ansible-offline arm64-offline real-components-arm64-offline
+                        remaining-public-arm64-offline owner-components-arm64-offline
+                        bastion-arm64-offline owner-boundary-offline codex-native-offline
+                        box-operator-policy]
+          abort "owner delivery job drift" unless jobs.keys.sort == expected.sort &&
+            jobs.values.none? { |job| job.key?("name") || job.key?("strategy") }
+          puts "Verified all 13 fixed owner delivery job names"
+          RUBY
       - name: Real Ansible local staging without network
         run: |
           PYTHON="$(command -v python3)"

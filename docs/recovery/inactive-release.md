@@ -39,3 +39,23 @@ dependencies and pending items before any explicit application. Keep proposal
 details private. Rebind private provider and release pins separately. No timer,
 media operation, backup, automatic profile mutation or permission change is part
 of this handoff.
+
+## Choose the authorized delivery path
+
+The Remote owner workflow (gway-remote #1294) uses the existing 001
+Actions runner and local installation operator. It accepts the current Box
+main SHA and associated merged PR only when the full tree matches the
+successful tested head, including all 13 offline jobs. Keep the branch
+current before review. If main advances and changes the tree, update the
+branch and repeat CI. Compare the merged tree before dispatch.
+
+The owner workflow invokes only install-recovery-runtime.yml with
+box_timer_install and box_profile_tools true. Its receipt covers 37 files.
+The workflow neither registers a provider nor grants access. Verify the
+existing managed policy for the fixed command separately. The hosted CI
+job checks the source contract and disposable local stage only.
+
+The [dedicated broker candidate](box-deploy-001.md) has a separate
+revision, isolated identity and enrollment procedure. Its policy test
+does not authorize the owner workflow. Neither path initializes a profile
+or authorizes a backup. An unresolved broker outcome remains with its owner.
