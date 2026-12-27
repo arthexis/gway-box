@@ -34,7 +34,8 @@ temporary file, never a partially written active profile. No timer is enabled.
 The exact fields are version (1), box_id (gway-NNN), purpose, modes,
 machine_sha256 (trimmed machine-id bytes), root_partuuid, protected_mounts
 (including /), inventory_sha256, enrollment (two-partition Box v1 for this
-node), exclusions (IDs mapped to excluded or regenerable). Keep all private
+node), stage (null for planning only, otherwise exact policy_sha256 and
+approved_sha256 for the reviewed private selection), exclusions (IDs mapped to excluded or regenerable). Keep all private
 values off Git. Purpose is operational-recovery, full-archive or clean-rebuild.
 Only operational recovery has a rehearsal path. Neither alternative silently
 inherits its restore contract. The synthetic releases in test_recovery_fleet.py
@@ -52,6 +53,14 @@ A protected mounted Bastion remains protected even when omitted by a profile.
 no writes. The live executor must independently hold source and target,
 check holder and mount namespaces, generation protection, real capacity and
 window, and validate package authority at the point of use.
+
+The provisioning role only seeds the initial selection. Subsequent changes
+belong to the private node release. Include profile.json and inventory.json
+in a protected baseline configuration tree with the owner approval pin.
+The selected-stage fixture restores both files and verifies their byte
+digests before accepting replay. Keep the independent trusted release pin
+outside the candidate. Compare the previous selection and re-review drift
+rather than adding resources found during a scan.
 
 The baseline owner declares boot/firmware, package and OS configuration,
 users and numeric ownership, ACLs, units, networking and durable system state.
@@ -76,7 +85,18 @@ synthetic packages. 004 is a minimal *test fixture*, not a field inventory.
 | [Borg](https://borgbackup.readthedocs.io/en/stable/usage/create.html), BSD-3-Clause | Deduplicated encrypted file archives, hard links and metadata. | Budget repository index/cache RAM and SD writes. Need offline ARM64 client, keys, extraction space and boot rebuild. |
 | [restic](https://restic.readthedocs.io/en/stable/050_restore.html), BSD-2-Clause | Encrypted content snapshots and selective restore. | Test metadata parity and pack cache costs. Requires separate restore, repo credentials and retention policy. |
 | [Kopia](https://kopia.io/docs/features/), Apache-2.0 | Encrypted deduplication and policy snapshots. | Budget cache and maintenance, verify ARM64 restore fidelity. Snapshot mount alone cannot boot a Pi. |
+| [raspiBackup clone](https://framps.github.io/raspiBackupDoc/how-to-enable-clone.html) and [restore](https://framps.github.io/raspiBackupDoc/restore-options.html) | Pi-specific rsync delta restore, partition selection, external root and resizing. | A backup then clone needs extra storage. Device plus PARTUUID alone cannot replace Box custody. Review hooks for charger continuity before any adoption. |
 | [ReaR](https://relax-and-recover.org/documentation/), GPL-3.0 | Rescue environment and bare-metal layout reconstruction. | Validate board firmware, ARM64 rescue path and networking before adopting. Greater packaging burden than an existing Pi baseline. |
+
+The operator already booted a prior 001 replacement SD. The gap is portable
+selection and reproducible recovery across boards. Keep independent UUIDs
+and PARTUUIDs for coexisting media, check labels for ambiguity and bind
+cmdline and fstab to the actual restored partitions. The two-partition
+matcher neither repartitions nor resizes. Defer split boot/root on USB,
+SSD or NVMe, selective partition restore and different target layouts until
+each boot device can be protected, references rewritten offline and free
+space, firmware compatibility and rollback rehearsed together. Never infer
+device identity from the source node's USB letter.
 
 Retain rsync and native SQLite online backup and PostgreSQL logical export.
 A repository snapshot cannot make a live database coherent or establish

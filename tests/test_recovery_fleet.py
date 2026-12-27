@@ -36,7 +36,7 @@ class Fleet(unittest.TestCase):
         etc.mkdir()
         (etc/"hostname").write_text("gway-004\n")
         (etc/"machine-id").write_bytes(b"1"*32+b"\n")
-        self.profile = dict(version=1, box_id="gway-004", purpose="operational-recovery",
+        self.profile = dict(version=1, stage=None, box_id="gway-004", purpose="operational-recovery",
                             modes=["manual", "scheduled"], machine_sha256=sha(b"1"*32),
                             root_partuuid=self.source["partuuid"], protected_mounts=["/"],
                             exclusions={"cache":"regenerable", "private-home":"excluded"},
@@ -181,7 +181,17 @@ class Fleet(unittest.TestCase):
                             dependencies_sha256=native.digest(fx.graph))
         fx.refresh_review()
         fx.policy_pins()
+        self.profile["stage"] = {k: fx.kw[k] for k in ("policy_sha256","approved_sha256")}
         self.packages(fx.inventory, fx.graph)
+        # The baseline includes the private manifest as selected configuration.
+        for name in ("profile.json", "inventory.json"):
+            (fx.source/"config-one"/name).write_bytes((self.root/name).read_bytes())
+        original = fx.kw["verifiers"]["system-rebuild"]
+        def restored_config(restored, deps):
+            tree = restored["config"]/"one"
+            return (original(restored, deps) and sha((tree/"profile.json").read_bytes()) == self.pin
+                    and sha((tree/"inventory.json").read_bytes()) == self.profile["inventory_sha256"])
+        fx.kw["verifiers"]["system-rebuild"] = restored_config
         plan = self.run_plan()
         root = os.open(self.root, fleet.discovery.DIRECTORY)
         system = os.open(self.system, fleet.discovery.DIRECTORY)
@@ -194,6 +204,13 @@ class Fleet(unittest.TestCase):
         with self.assertRaises(ValueError):
             execute({})
         self.assertFalse(fx.dest.exists())
+        fx.policy["schedule"]["window_end"] = "15:00"
+        fx.policy_pins()
+        with self.assertRaises(ValueError):
+            execute(plan["pins"])
+        self.assertFalse(fx.dest.exists())
+        fx.policy["schedule"]["window_end"] = "16:00"
+        fx.policy_pins()
         result = execute(plan["pins"])
         self.assertEqual(result["status"], "selected-stage-verified")
         self.assertFalse(result["backup_admitted"])
@@ -241,9 +258,15 @@ class Fleet(unittest.TestCase):
         compiled = self.run_plan()
         self.assertEqual(compiled, self.run_plan("scheduled"))
         fleet.bind_selection(compiled, inv, read("dependencies"))
-        for key in ("claims", "requires"):
-            with self.assertRaises(ValueError):
-                fleet.bind_selection(dict(compiled, **{key:{}}), inv, read("dependencies"))
+        import copy
+        changed = copy.deepcopy(compiled)
+        changed["claims"]["boot-root"]["method"] = "sqlite"
+        with self.assertRaises(ValueError):
+            fleet.bind_selection(changed, inv, read("dependencies"))
+        changed = copy.deepcopy(compiled)
+        changed["requires"]["reports-replay"].remove("charging-recovery")
+        with self.assertRaises(ValueError):
+            fleet.bind_selection(changed, inv, read("dependencies"))
         self.assertEqual(set(compiled["order"]), set(graph))
         self.assertEqual({k:v["method"] for k,v in compiled["claims"].items()}, methods)
         self.dev.obs["blockdevices"].pop(1)

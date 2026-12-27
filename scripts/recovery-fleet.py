@@ -38,10 +38,15 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
     require(contract.digest(raw) == pin, "profile pin")
     profile = decode(raw)
     contract.fields(profile, "version box_id purpose modes machine_sha256 root_partuuid "
-                             "protected_mounts inventory_sha256 enrollment exclusions")
+                             "protected_mounts inventory_sha256 enrollment exclusions stage")
     require(type(profile["version"]) is int and profile["version"] == 1, "profile version")
     require(profile["purpose"] in ("operational-recovery", "full-archive", "clean-rebuild"),
             "unknown purpose")
+    stage = profile["stage"]
+    if stage is not None:
+        contract.fields(stage, "policy_sha256 approved_sha256")
+        require(all(type(v) is str and re.fullmatch("[0-9a-f]{64}", v) for v in stage.values()),
+                "invalid private approval pins")
     modes = contract.ids(profile["modes"])
     require(mode in modes <= {"manual", "scheduled"}, "disabled mode")
     node = profile["box_id"]
@@ -76,7 +81,7 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
                 "conflicting disposition")
     if candidate is None:
         require(read(root, "profile.json") == raw, "profile changed")
-    return dict(plan, box_id=node, purpose=profile["purpose"], profile_sha256=pin,
+    return dict(plan, stage=stage, box_id=node, purpose=profile["purpose"], profile_sha256=pin,
                 media=media.redacted(evidence), required=selection["required"],
                 optional=selection["optional"], exclusions=exclusions, restore_verified=False)
 
@@ -143,6 +148,8 @@ def execute_profile_stage(root, system, pin, mode, observation, *, selected, des
     plan = profile_plan(root, system, pin, mode, observation)
     require(plan["purpose"] == "operational-recovery" and plan["pins"] == provider_pins,
             "wrong recovery purpose or owner packages")
+    require(plan["stage"] == {key: inputs[key] for key in ("policy_sha256", "approved_sha256")},
+            "private selector or policy drift")
     bind_selection(plan, inputs["inventory"], inputs["dependencies"])
     # Preserve every existing selector, owner review, capacity, native snapshot,
     # isolated replay, policy, window and admission check in the selected engine.
