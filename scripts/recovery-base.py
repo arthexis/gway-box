@@ -132,6 +132,8 @@ def _rsync(args, guard, deadline):
                         pass
                     proc.wait()
             code = proc.returncode
+        size = out.tell()
+        require(size <= 16 * 1024 * 1024, "base verification output bound exceeded")
         report = getattr(guard, "record_transfer", None)
         if report and (code or out.tell()):
             for stream, kind in ((err,"transfer-error"),(out,"verification-change")):
@@ -151,8 +153,6 @@ def _rsync(args, guard, deadline):
                             continue
                         name=name[12:]
                     report(name,kind,code)
-        size = out.tell()
-        require(size <= 16 * 1024 * 1024, "base verification output bound exceeded")
         return code, size
 
 

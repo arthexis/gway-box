@@ -435,6 +435,7 @@ class Custody:
         require(re.fullmatch("[a-f0-9]{32}", request))
         sv = self.runtime.supervisor
         workspace = sv.private_directory(self.bundle["workspace"])
+        require(os.path.samestat(self.workspace_info, workspace.lstat()))
         self._race_count = count + 1
         sv.write_receipt(workspace, f"namespace-{request}-{count+1}.json",
                          {"request_id":request,"operation":"task-namespace",
@@ -551,6 +552,7 @@ class Custody:
     @contextmanager
     def hold(self):
         require(os.getresuid() == (0, 0, 0) and not self.live and self.guard() is True)
+        self.workspace_info = self.runtime.supervisor.private_directory(self.bundle["workspace"]).lstat()
         self.namespace = os.readlink("/proc/self/ns/mnt")
         require(self.namespace != os.readlink("/proc/1/ns/mnt"))
         observation = self._observe()

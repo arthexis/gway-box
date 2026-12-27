@@ -118,6 +118,23 @@ else:
         self.assertTrue(seen)
         return result
 
+    def test_transfer_diagnostics_preserve_output_limit(self):
+        from unittest.mock import patch, MagicMock
+        def start(args, **kw):
+            out=kw["stdout"]
+            out.seek(16*1024*1024)
+            out.write(b"x")
+            proc=MagicMock()
+            proc.returncode=0
+            proc.poll.return_value=0
+            proc.__enter__.return_value=proc
+            return proc
+        def guard():return True
+        guard.record_transfer=lambda *args:None
+        with patch.object(base.subprocess,"Popen",side_effect=start):
+            with self.assertRaisesRegex(base.Deferred,"output bound"):
+                base._rsync([],guard,time.monotonic()+15)
+
     def test_required_mutable_missing_keeps_independent_sqlite(self):
         (self.source/"state/cursor").unlink()
         result=self.run_base()
