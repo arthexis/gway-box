@@ -164,6 +164,50 @@ class RecurringTests(unittest.TestCase):
             self.assertEqual(json.loads(terminal)["request_id"],
                              json.loads((self.directory / "consumed.json").read_bytes())["request_id"])
 
+    def test_owner_unit_entry_to_durable_pending_boot_and_duplicate(self):
+        import io
+        from contextlib import ExitStack, redirect_stdout
+        self.pilot_grant()
+        def candidate(**options):
+            self.assertNotIn("resume_from", options)
+            self.assertIs(options["owner_target_check"], installed._pilot_recheck)
+            options["owner_target_check"]({}, {})
+            request = options["review"]["request_id"]
+            self.assertEqual(json.loads((self.directory/"consumed.json").read_bytes())["request_id"], request)
+            return dict(request_id=request, status="copy-completed-pending-boot",
+                        copy_complete=True, flushed=True, unmounted=True,
+                        boot_reference_verified=True, boot_tested=False, restore_verified=False)
+        with ExitStack() as stack:
+            def replace(obj, name, *args, **kw):
+                return stack.enter_context(patch.object(obj, name, *args, **kw))
+            replace(installed.os, "getresuid", return_value=(0, 0, 0))
+            replace(installed, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True),
+                                                      dont_write_bytecode=True))
+            replace(installed.socket, "gethostname", return_value=c.BOX)
+            replace(installed, "PILOT_STATE", self.directory)
+            replace(installed, "_component_bytes")
+            replace(installed, "_remember")
+            replace(installed, "_pilot_selection")
+            replace(installed, "_pilot_idle")
+            target = replace(installed, "_pilot_target")
+            replace(c.runtime, "_observe", return_value={})
+            replace(c.runtime.card.media, "match", return_value={})
+            replace(installed, "_provider", side_effect=lambda raw, attempt: attempt)
+            replace(installed, "_authorities", return_value={})
+            replace(installed.systemd, "verify_legacy_inactive", return_value=True)
+            replace(installed, "datetime", wraps=datetime).now.return_value = self.now
+            writer = replace(c.runtime, "execute_recovery", side_effect=candidate)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(installed.pilot_main(), 0, output.getvalue())
+                self.assertEqual(installed.pilot_main(), 3)
+            writer.assert_called_once()
+            self.assertEqual(target.call_count, 2)
+            status = json.loads((self.directory / "terminal.json").read_bytes())
+            self.assertEqual(status["status"], "pending-boot")
+            self.assertIs(status["restore_verified"], False)
+            self.assertNotIn(self.pin, output.getvalue())
+
     def test_fixed_system_and_archive_scope(self):
         rows = [{"id": key} for key in sorted(installed.PILOT_RESOURCES - {"kindle-state"})]
         rows.append({"id": "kindle-state", "kindle_disposition": "archive-only-v1"})
