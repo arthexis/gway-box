@@ -1455,6 +1455,7 @@ _BASE_FAILURES = frozenset({
     "private base accounting unavailable",
     "private base checkpoint parent required",
     "private base contains unsupported object",
+    "nonempty direct mount",
     "private base pair required",
     "private partial base exceeds reviewed capacity",
     "private staging binding changed",

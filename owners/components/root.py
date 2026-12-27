@@ -156,16 +156,16 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
 
         def check():
             runtime.supervisor.remaining(deadline)
-            if streaming and active:
-                # Provider contracts were checked at admission. Each selected
-                # group owns capture, compensation and verification thereafter.
-                return True
             _identity(bundle, runtime)
             _power(bundle["custody"]["max_temperature_millicelsius"],
                    runtime.supervisor.remaining(deadline))
             require(_reviewed_policy(bundle, runtime) == policy_content)
             if client_only:
                 require(_client_only(runtime) is True)
+            # Owner admission is not a renewable lease. Once admitted,
+            # group scopes enforce their own proof at capture/restore.
+            if streaming and active:
+                return True
             for proof, binding in owners:
                 runtime._proof(proof, binding, ("installed_identity_verified",
                     "owner_coverage_verified", "customer_impact_clear"))

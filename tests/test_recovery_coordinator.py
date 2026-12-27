@@ -497,7 +497,10 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"lost custody"):
                 c._paced_sample(budget,".",50,validate,clock=lambda:now[0],sleep=sleep)
 
-    def run_stream(self, fault=None, mode="manual"):
+    def run_stream(self, fault=None, mode="manual", invoke=None):
+        if mode=="scheduled":
+            self.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
+            self.review["request_id"]=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32]
         parent,builder=self.enable_autonomous_base()
         self.prior=None
         self.kw["guarded_mounts"]=True
@@ -568,7 +571,7 @@ class IntegrationTests(unittest.TestCase):
             with patch.object(c.assembly.base_capture,"build",side_effect=build), patch.object(
                     c.assembly.base_capture,"_make_pair",side_effect=AssertionError("SD base")), patch.object(
                     self.w,"copy",side_effect=AssertionError("second copy")):
-                result=self.run_fixture()
+                result=invoke() if invoke else self.run_fixture()
         finally:
             self.assertEqual((self.w.root/"etc/fstab").read_bytes(),source)
             self.assertFalse(parent.exists())
@@ -580,6 +583,9 @@ class IntegrationTests(unittest.TestCase):
 
     def test_stream_into_authorized_partitions(self):
         self.run_stream()
+
+    def test_stream_scheduled(self):
+        self.run_stream(mode="scheduled")
 
     def test_stream_mount_changed_before_first_effect(self):
         with self.assertRaisesRegex(ValueError,"mount or window"):

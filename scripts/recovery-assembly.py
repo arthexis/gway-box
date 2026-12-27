@@ -557,7 +557,8 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         check()
         reviewed,raw,baseline,parent=validate_plan(plan,enrollment=enrollment,request_id=pins["request_id"])
         reviewed.update(staging_root=str(roots["root"]),staging_firmware=str(roots["firmware"]))
-        prepared=generation.prepare_verified(roots["root"],roots["firmware"],reviewed,plan_sha256,raw,baseline,parent)
+        prepared=generation.prepare_verified(roots["root"],roots["firmware"],reviewed,plan_sha256,raw,baseline,parent,
+                                             **({"mounted":on_target} if on_target else {}))
         check()
     actual=card.assembly(roots["root"],roots["firmware"],enrollment,deadline)
     check()

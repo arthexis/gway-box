@@ -171,10 +171,22 @@ def prepare(root,firmware,review,review_pin,baseline_path,*,parent_marker=None,n
     return prepare_verified(root,firmware,review,review_pin,raw,b,parent,now=now)
 
 
-def prepare_verified(root,firmware,review,review_pin,raw,b,parent,*,now=None):
+def prepare_verified(root,firmware,review,review_pin,raw,b,parent,*,now=None,mounted=None):
     """Use already authenticated baseline/parent evidence from the reviewed run."""
     validate_review(review)
-    root,firmware=private_stage(root),private_stage(firmware)
+    if mounted is None:
+        root,firmware=private_stage(root),private_stage(firmware)
+    else:
+        # Installed owner capability only. No CLI input can select this route.
+        root,firmware=Path(root),Path(firmware)
+        require(mounted.started and mounted.copy_boundary() is True)
+        require(root==mounted.target_root==root.resolve(strict=True)
+                and firmware==mounted.target_firmware==firmware.resolve(strict=True)
+                and root.name=="root" and firmware==root.parent/"firmware"
+                and root.parent.name=="assembly" and root.parent.is_absolute())
+        holder=root.parent.lstat()
+        require(stat.S_ISDIR(holder.st_mode) and holder.st_uid==os.geteuid()
+                and stat.S_IMODE(holder.st_mode)==0o700)
     require(str(root)==review["staging_root"] and str(firmware)==review["staging_firmware"])
     require(root!=firmware and root not in firmware.parents and firmware not in root.parents)
     tree=audit.Tree(root,firmware)
@@ -209,7 +221,7 @@ def prepare_verified(root,firmware,review,review_pin,raw,b,parent,*,now=None):
             "baseline_sha256":marker["baseline_sha256"],
             "marker_sha256":hashlib.sha256(marker_raw).hexdigest(),
             "runtime_manifest_sha256":marker["runtime_manifest_sha256"],
-            "source_scope":b["scope"],"backup_admitted":False,"media_written":False,
+            "source_scope":b["scope"],"backup_admitted":False,"media_written":mounted is not None,
             "offline_verified":False,"boot_tested":False}
 
 def status(tree,identity,marker_pin=None):

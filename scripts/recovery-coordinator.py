@@ -406,6 +406,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             card.media.recheck(device,enrollment,observation)
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
+        def mounted_boundary():
+            stable_root()
+            transfer_guard()
+            assembly.base_capture.verify_ipc(plan["base_capture"])
+            assembly.verify_generation_source(plan,enrollment,request,observe(deadline))
+            return True
+
         def unmounted():
             if early is not None:
                 return transfer_guard()
@@ -440,8 +447,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     if not opening<=datetime.now(timezone.utc)<closing or early.copy_boundary() is not True:
                         raise Deferred("candidate mount or window lost")
                     return True
-                stable_root()
-                transfer_guard()
+                mounted_boundary()
                 journal_dir=state/("candidate-"+request)
                 journal_dir.mkdir(mode=0o700)
                 supervisor.tree.sync_dir(state)
@@ -499,6 +505,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
                 capture_pin=review_sha256,selected_sqlite=selected_sqlite,
                 **({"on_target":True,"progress":episode} if stream else {}))
+            if stream:
+                mounted_boundary()
             if base_result["status"] == "partial":
                 rows=base_result["databases"]
                 missing=[row for row in rows if row["status"]=="omitted"]
@@ -590,6 +598,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             nonlocal in_group
             if len(active)!=1:
                 raise Deferred("selected provider evidence unavailable")
+            if stream:
+                mounted_boundary()
             active[0].recheck()
             in_group = True
             try:
@@ -608,12 +618,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 progress=episode, **({"direct":direct} if direct else {}))
         execution=result["execution_receipt_sha256"]
         unmounted()
+        if stream:
+            mounted_boundary()
         episode.phase("assemble")
         assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
                 base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted,seals=seals,
-                **({"on_target":True} if stream else {}),
+                **({"on_target":early} if stream else {}),
                 **({"base_seal_sha256":base_seal} if autonomous else {}))
         del seals
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
