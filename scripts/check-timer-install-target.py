@@ -67,10 +67,12 @@ def fleet_node(root, pin):
     return profile["box_id"]
 
 
-def preflight_recovery_runtime(*, stage_root=None, install=False, fleet_pin=None):
-    preflight(stage_root=stage_root, install=install, runtime_only=True, fleet_pin=fleet_pin)
+def preflight_recovery_runtime(*, stage_root=None, install=False, fleet_pin=None, profile_tools=False):
+    preflight(stage_root=stage_root, install=install, runtime_only=True, fleet_pin=fleet_pin, recovery_runtime=True)
     root = Path("/") if install else canonical(stage_root)
-    files = RECOVERY_RUNTIME_FILES + (FLEET_FILES if fleet_pin is not None else ())
+    # Install inactive commands on satellites before the first local selection.
+    satellite = install and socket.gethostname().split(".",1)[0] != "gway-001"
+    files = RECOVERY_RUNTIME_FILES + (FLEET_FILES if satellite or profile_tools or fleet_pin is not None else ())
     for relative in files:
         inspect(root / "opt/gway-box" / relative, optional=True)
     return files
@@ -97,7 +99,7 @@ def inspect(path, *, directory=False, private=False, optional=False):
         raise ValueError("unsafe destination or policy ownership/mode")
 
 
-def preflight(policy=None, *, stage_root=None, install=False, runtime_only=False, fleet_pin=None):
+def preflight(policy=None, *, stage_root=None, install=False, runtime_only=False, fleet_pin=None, recovery_runtime=False):
     if install == (stage_root is not None):
         raise ValueError("choose explicit install or private stage")
     if runtime_only != (policy is None):
@@ -108,8 +110,14 @@ def preflight(policy=None, *, stage_root=None, install=False, runtime_only=False
     if install:
         if os.geteuid() != 0:
             raise ValueError("system installation requires an authorized root operator")
-        expected = "gway-001" if fleet_pin is None else fleet_node(Path("/"), fleet_pin)
-        if socket.gethostname().split(".", 1)[0] != expected:
+        node = socket.gethostname().split(".", 1)[0]
+        if fleet_pin is not None:
+            expected = fleet_node(Path("/"), fleet_pin)
+        elif recovery_runtime and runtime_only and re.fullmatch(r"gway-[0-9]{3}", node):
+            expected = node
+        else:
+            expected = "gway-001"
+        if node != expected:
             raise ValueError("system installation requires the reviewed local node")
         root = Path("/")
         for anchor in ("opt", "etc", "etc/systemd", "etc/systemd/system", "var", "var/lib"):
@@ -145,13 +153,14 @@ def main(argv=None):
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--stage-root", type=Path)
     target.add_argument("--install", action="store_true")
+    parser.add_argument("--profile-tools",action="store_true")
     parser.add_argument("--fleet-profile-sha256")
     args = parser.parse_args(argv)
-    if args.fleet_profile_sha256 is not None and not args.recovery_runtime_only:
+    if (args.profile_tools or args.fleet_profile_sha256 is not None) and not args.recovery_runtime_only:
         parser.error("profile requires inactive recovery runtime")
     try:
         if args.recovery_runtime_only:
-            files = preflight_recovery_runtime(stage_root=args.stage_root, install=args.install, fleet_pin=args.fleet_profile_sha256)
+            files = preflight_recovery_runtime(stage_root=args.stage_root, install=args.install, fleet_pin=args.fleet_profile_sha256, profile_tools=args.profile_tools)
             print(json.dumps(list(files)))
             return 0
         preflight(args.policy, stage_root=args.stage_root, install=args.install,
