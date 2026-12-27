@@ -533,10 +533,19 @@ class IntegrationTests(unittest.TestCase):
                 proof.started=True
                 self.events.append("prepare-target")
             proof.prepare_disposable=prepare
+            proof.transfer_identity=lambda: [["8:0",1048576,1]]
             proof.copy_boundary=lambda: fault!="mount"
             proof.copy_health=proof.copy_boundary
             self.root_proof.copy_health=lambda: True
-            def capacity():
+            def resume(pin,check,limit):
+                check()
+                old = self.workspace/("attempt-"+self.resume_from)/"assembly"
+                proof.target_root.rmdir()
+                (old/"root").rename(proof.target_root)
+                proof.started=True
+                self.events.append("prepare-target")
+            proof.prepare_resume=resume
+            def capacity(retained=None):
                 if fault=="capacity":
                     raise ValueError("capacity")
             proof.require_capacity=capacity
@@ -564,7 +573,10 @@ class IntegrationTests(unittest.TestCase):
             if "--dry-run" not in args:
                 src,dst=map(Path,args[-2:])
                 self.assertIn(dst,[directory/"root",directory/"firmware"])
-                shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
+                if hasattr(self,"transfer_runner"):
+                    self.transfer_runner(args,src,dst)
+                else:
+                    shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
                 self.events.append("usb")
                 if fault in (23, 24):
                     return fault, 0
@@ -848,9 +860,7 @@ class IntegrationTests(unittest.TestCase):
     def test_direct_identity_loss_after_assembly_cannot_reach_media(self):
         self.direct_git_fixture(generation=False, lose_identity=True)
 
-    def direct_git_fixture(self, *, generation, lose_identity=False, consume=False):
-        import json
-        import tempfile
+    def configure_direct_git(self):
         import test_git_layout
 
         f, w = self.f, self.w
@@ -879,6 +889,13 @@ class IntegrationTests(unittest.TestCase):
             key = name + "_sha256"
             self.plan[key] = self.review[key] = c.digest(getattr(f,name))
         self.review["assembly_plan_sha256"] = c.digest(self.plan)
+        return relative
+
+    def direct_git_fixture(self, *, generation, lose_identity=False, consume=False):
+        import json
+        import tempfile
+        f, w = self.f, self.w
+        relative = self.configure_direct_git()
         base_once=None
         if consume:
             self.assertTrue(generation)

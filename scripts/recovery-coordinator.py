@@ -184,7 +184,115 @@ def _initial_budget(budget, workspace, *, deadline, window_open, progress=None,
     return result
 
 
+class Transfer:
+    """One replaceable restart cursor under the private state-directory lock."""
+
+    def __init__(self, state, prior, request, contract):
+        self.state = state
+        self.path = state/"transfer.json"
+        self.request = request
+        self.contract = contract
+        self.prior = prior
+        self.previous = None
+        self.pid = os.getpid()
+        self.reservation = None
+        if prior is None:
+            return
+        if not isinstance(prior,str) or not selected.REQUEST.fullmatch(prior) or prior == request:
+            raise Deferred("fresh request required")
+        raw = card._boot_file(state, self.path.name, 4096)
+        saved = json.loads(raw, object_pairs_hook=selected.inv.unique_pairs)
+        row = saved["cursor"]
+        if (saved["seal"] != digest(row) or row["request"] != prior or
+                row["contract"] != contract or row["phase"] not in
+                ("root", "firmware", "base", "between-groups", "providers-restored", "assembly", "git", "boot", "flush")
+                or not 0 < row["start"] < row["end"] <= time.time_ns()
+                or type(row["pid"]) is not int or row["pid"] <= 0):
+            raise Deferred("unsafe transfer checkpoint")
+        try:
+            os.kill(row["pid"], 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise Deferred("previous process still present")
+        self.previous = row
+
+    def available(self, ledger):
+        if self.previous is None:
+            return ledger.require_available(self.request)
+        with ledger.transaction(read_only=True) as db:
+            self._check_rows(db)
+
+    def _check_rows(self, db):
+        rows = db.execute("SELECT request_id,kind,state FROM requests WHERE "
+                          "state='active' OR request_id IN (?,?)",
+                          (self.request,self.prior)).fetchall()
+        if self.previous["phase"] in ("root","firmware","base"):
+            valid = not rows
+        else:
+            valid = rows == [(self.prior,"maintenance","active")]
+            if valid:
+                old, = db.execute("SELECT token_digest FROM requests WHERE request_id=?", (self.prior,)).fetchone()
+                valid = bool(old) and digest(old) == self.previous["reservation"]
+        if not valid:
+            raise Deferred("transfer reservation differs")
+
+    def bind(self, media, ledger):
+        self.disk = media.transfer_identity()
+        self.start = self.previous["start"] if self.previous else time.time_ns()
+        if self.previous is not None:
+            if self.disk != self.previous["disk"]:
+                raise Deferred("transfer device changed")
+            # Only after fresh admission, package locks, clean preflight,
+            # exclusive media custody and checking the exact disk instance.
+            with ledger.transaction() as db:
+                self._check_rows(db)
+                db.execute("UPDATE requests SET state='failed', finished_ns=?, token_digest=NULL "
+                           "WHERE request_id=? AND kind='maintenance' AND state='active'",
+                           (time.time_ns(),self.prior))
+        ledger.require_available(self.request)
+        if self.previous:
+            # If interrupted again, keep the original static interval, never
+            # widen it to admit files from an incomplete overlay or transfer.
+            self.save("root")
+        else:
+            self.remove()
+
+    def remove(self):
+        self.path.unlink(missing_ok=True)
+        supervisor.tree.sync_dir(self.state)
+
+    def save(self, phase):
+        if phase == "root":
+            self.end = self.previous["end"] if self.previous else time.time_ns()
+            if self.end <= self.start:
+                raise Deferred("transfer clock changed")
+        row = dict(request=self.request, contract=self.contract, disk=self.disk,
+                   pid=self.pid, start=self.start, end=self.end, phase=phase, reservation=self.reservation)
+        pending = self.path.with_suffix(".next")
+        pending.unlink(missing_ok=True)
+        fd = os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(supervisor.canonical_json(dict(cursor=row,seal=digest(row))))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending,self.path)
+        supervisor.tree.sync_dir(self.state)
+
+
 def _execute(**kwargs):
+    if not kwargs.get("review",{}).get("disposable_target"):
+        return _locked_execute(**kwargs)
+    state = supervisor.private_directory(kwargs["state"])
+    fd = os.open(state, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return _locked_execute(**kwargs)
+    finally:
+        os.close(fd)
+
+
+def _locked_execute(**kwargs):
     episode = notices.Episode()
     try:
         result = _transaction(episode=episode, **kwargs)
@@ -204,7 +312,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
              root_scope, media_scope, assembled_verifier, group_scope_factory,
              verifiers, owner_adapters, owner_import_paths, package_scope,
              observe, offline, assemble, writer, budget_factory, dispatch_sha256=None,
-             guarded_mounts=False):
+             guarded_mounts=False, resume_from=None):
     review,inventory,dependencies,selection,approval,plan,enrollment=(
         selected._freeze(v) for v in (review,inventory,dependencies,selection,approval,plan,enrollment))
     selected._sha(review_sha256)
@@ -304,6 +412,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         raise Deferred("assembly review differs")
     autonomous = "base_capture" in plan
     stream = autonomous and disposable
+    if resume_from is not None and (not stream or not dispatch_sha256):
+        raise Deferred("installed disposable transfer required")
     early = None
     if not autonomous:
         selected._sha(plan["base_sha256"])
@@ -330,7 +440,21 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     # Work checks still use only the original deadline/window.
     restoration_deadline=deadline+RESTORATION_SECONDS
     ledger=journal.Journal(state)
-    ledger.require_available(request)  # Read-only: never announce a replay.
+    cursor = None
+    if stream:
+        generation, *_ = assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
+        contract = digest(dict(pid_namespace=os.readlink("/proc/self/ns/pid"),boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            dispatch=dispatch_sha256,source=generation["source_identity"],
+            target=generation["candidate_identity"],spec=plan["base_capture"],mappings=plan["mappings"],
+            pins={k:review[k] for k in ("policy_sha256","owner_runtime_sha256","selection_sha256",
+                                        "enrollment_sha256","approval_sha256","inventory_sha256","dependencies_sha256")}))
+        cursor = Transfer(state,resume_from,request,contract)
+    def available():
+        if cursor is None:
+            ledger.require_available(request)
+        else:
+            cursor.available(ledger)
+    available()
     episode.start(review, initial_phase="admission")
     budget=budget_factory(**review["budget"])
     initial=_initial_budget(budget,workspace,deadline=deadline,progress=episode,
@@ -420,11 +544,11 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             stable_root()
             return verify_source_and_media()
         unmounted()
-        ledger.require_available(request)
+        available()
         if autonomous:
             if not stream:
                 direct_scope.enter_context(_private_base_writer(base_root.parent))
-            ledger.require_available(request)
+            available()
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
@@ -456,9 +580,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 supervisor.write_receipt(journal_dir,"intent.json",{
                     "schema_version":1,"operation":"disposable-target-candidate",
                     "review_sha256":review_sha256,**start_pins})
-                early.prepare_disposable(exact["enrollment_sha256"],transfer_guard,deadline)
                 transfer_guard()
-                early.require_capacity()
+                cursor.bind(early,ledger)
+                if cursor.previous is None:
+                    early.prepare_disposable(exact["enrollment_sha256"],transfer_guard,deadline)
+                    early.require_capacity()
+                else:
+                    early.prepare_resume(exact["enrollment_sha256"],transfer_guard,deadline)
+                transfer_guard()
                 partial_bytes,partial_inodes=0,0
             else:
                 partial_bytes,partial_inodes=assembly.base_capture.partial_allocation(base_root,base_firmware,review_sha256)
@@ -484,6 +613,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
 
                     def phase(self, name, total=None):
                         notices_sink.phase(name, total)
+                        if name in ("git","boot","flush"):
+                            cursor.save(name)
                         # Always let cleanup proceed after the final sync.
                         if name == "unmount":
                             return
@@ -537,7 +668,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 mappings=plan["mappings"],enrollment=enrollment,
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
                 capture_pin=review_sha256,selected_sqlite=selected_sqlite,
-                **({"on_target":True,"progress":episode} if stream else {}))
+                **({"on_target":True,"progress":episode,"checkpoint":cursor,
+                    "sync_root":card._syncfs,"capacity":early.require_capacity} if stream else {}))
             if stream:
                 mounted_boundary()
             if base_result["status"] == "partial":
@@ -557,6 +689,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 raise Deferred("unverified base result")
             if not stream:
                 assembly.private_base_parent(base_root,base_firmware,workspace)
+            if stream:
+                cursor.save("base")
             _prepare_archive_base(root,bindings,base_root,deadline,base_guard)
         if stream:
             episode.phase("metadata")
@@ -592,6 +726,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         unmounted()
         ledger.require_available(request)
         token=ledger.reserve(request,"maintenance")
+        if stream:
+            cursor.reservation = digest(hashlib.sha256(token.encode()).hexdigest())
+            cursor.save("between-groups")
         if not stream:
             attempt=workspace/("attempt-"+request)
             attempt.mkdir(mode=0o700)
@@ -640,8 +777,12 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             active[0].recheck()
             in_group = True
             try:
+                if stream:
+                    cursor.save("providers-active")
                 with group_scope_factory(name,directory,attempt_digest,active[0]) as scope:
                     yield scope
+                if stream:
+                    cursor.save("between-groups")
             finally:
                 in_group = False
         seals = {}
@@ -654,6 +795,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 verifiers=verifiers,owner_adapters=owner_adapters,selected_user=review["selected_user"],
                 progress=episode, **({"direct":direct} if direct else {}))
         execution=result["execution_receipt_sha256"]
+        if stream:
+            cursor.save("providers-restored")
         unmounted()
         if stream:
             mounted_boundary()
@@ -683,6 +826,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if assembled_verifier(attempt/"assembly",MappingProxyType(dict(assembled))) is not True:
             raise Deferred("assembled owner restoration not verified")
         unmounted()
+        if stream:
+            cursor.save("assembly")
         writer_pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256",
                                         "enrollment_sha256","prior_generation_sha256")}
         writer_pins.update(execution_sha256=execution,assembly_sha256=assembled["assembly_sha256"])
@@ -795,6 +940,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         prepared = attempt/("closed-"+seal+".json")
         supervisor.write_receipt(attempt,prepared.name,outcome)
         ledger.finish(request,token,"completed")
+        cursor.remove()
         return publish_closed(attempt, outcome)
     ledger.finish(request,token,"completed")
     return {**outcome,"receipt_sha256":supervisor.write_receipt(attempt,"completion.json",outcome)}

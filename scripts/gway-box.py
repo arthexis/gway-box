@@ -96,6 +96,7 @@ def main(argv=None):
         if args[1] == "resume-closed":
             parser.add_argument("--request-id", required=True)
         elif args[1] == "run-installed":
+            parser.add_argument("--resume-from")
             parser.add_argument("--mode", choices=("manual","scheduled"), required=True)
         elif args[1] == "reconcile-installed":
             parser.add_argument("--request-id")
@@ -111,7 +112,7 @@ def main(argv=None):
             elif args[1] == "reconcile-installed":
                 result = installed.reconcile(options.dispatch_sha256, options.group, options.request_id)
             else:
-                result = installed.run(options.dispatch_sha256, options.mode)
+                result = installed.run(options.dispatch_sha256, options.mode, **({"resume_from":options.resume_from} if options.resume_from is not None else {}))
         except Exception as exc:
             # Do not send private selection, provider exceptions, paths,
             # device identities or partial authority into the system journal.

@@ -682,19 +682,41 @@ class Mounted:
         self.target_root = paths["root"]
         self.started = False
 
-    def require_capacity(self):
+    def transfer_identity(self):
+        require(self.copy_boundary())
+        return [[n,size,seq] for n,(_,_,size,seq) in sorted(self.custodian.opened.items())]
+
+    def prepare_resume(self, pin, check, deadline):
+        owner = self.custodian
+        require(owner.disposable and not self.started and pin == owner.binding["enrollment_sha256"]
+                and owner.binding["disposable_target"] is True)
+        self.recheck()
+        owner.runtime.supervisor.remaining(deadline)
+        self.started = True
+        check()
+        # FAT timestamps cannot establish continuity. Rebuild firmware.
+        _volume(self.target_firmware,owner.parts[0],check,remove=True,disposable=True)
+        check()
+
+    def require_capacity(self, retained=None):
         owner=self.custodian
         require(self.started and self.copy_boundary())
         review=owner.bundle["review"]
         for volume,path in owner.paths.items():
             fat=volume=="firmware"
-            owner.runtime.card._empty(path,firmware=fat)
-            owner.runtime.card._capacity(path,owner.actual[volume],review["target_reserve_bytes"],
+            expected = owner.actual[volume]
+            if retained is None or fat:
+                owner.runtime.card._empty(path,firmware=fat)
+            else:
+                expected = dict(bytes=max(0,expected["bytes"]-retained[0]),
+                                entries=max(0,expected["entries"]-retained[1]))
+            owner.runtime.card._capacity(path,expected,review["target_reserve_bytes"],
                                          review["target_reserve_inodes"],firmware=fat)
         spec=owner.bundle["plan"]["base_capture"]
         fs=os.statvfs(self.target_root)
-        require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]+review["target_reserve_bytes"]
-                and fs.f_favail>=spec["max_inodes"]+review["target_reserve_inodes"])
+        used, count = retained or (0,0)
+        require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]-used+review["target_reserve_bytes"]
+                and fs.f_favail>=spec["max_inodes"]-count+review["target_reserve_inodes"])
         # An empty filesystem-created directory is not part of the source.
         lost=self.target_root/"lost+found"
         if os.path.lexists(lost):
