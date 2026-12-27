@@ -211,12 +211,32 @@ class ActivityTests(unittest.TestCase):
             system._activity_delta(before, after((0,0,0,80,20,0,0,0),
                                                  (0,0,0,100,0,0,0,0)), 1.05, self.limits)
 
+    def test_rejected_sample_proves_only_continuity(self):
+        self.advance_hook = lambda: self.vm.update(pswpin=1)
+        with self.assertRaises(system.SwapReadDeferred):
+            self.observe(initial=True)
+        self.t += 0.2
+        self.vm["pswpin"] = 0
+        with self.assertRaisesRegex(system.Deferred, "counter reset"):
+            self.observe(initial=True)
+        self.vm["pswpin"] = 1
+        self.devnos.append((999,999))
+        with self.assertRaisesRegex(system.Deferred, "topology changed"):
+            self.observe(initial=True)
+        self.devnos.pop()
+        start = self.t
+        result = self.observe(initial=True)
+        self.assertTrue(result["initial_budget_verified"])
+        self.assertGreaterEqual(self.t-start, 1)
+        self.assertIsNone(self.budget.activity.rejected)
+
     def test_only_isolated_swap_reads_are_eligible_for_resampling(self):
         def cold():
             self.vm["pswpin"] += 1
         self.advance_hook = cold
         with self.assertRaises(system.SwapReadDeferred):
             self.observe(initial=True)
+        self.t += 0.2
         for key in ("pswpout", "pgscan_direct", "pgmajfault"):
             def combined():
                 cold()

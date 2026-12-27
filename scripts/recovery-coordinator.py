@@ -150,9 +150,9 @@ def _admission_sample(budget, workspace, deadline, *, clock=time.monotonic,
         try:
             result = budget.observe(workspace, **options)
         except system.SwapReadDeferred:
-            if attempt == 2 or clock() + 5.2 >= deadline:
+            if attempt == 2 or clock() + 2.5 >= deadline:
                 raise
-            sleep(3.1)
+            sleep(0.25)
             continue
         if clock() >= deadline:
             raise Deferred("reviewed run window ended")
@@ -172,7 +172,7 @@ def _initial_budget(budget, workspace, *, deadline, window_open,
         if not window_open() or clock() >= deadline:
             raise Deferred("reviewed run window ended")
         try:
-            result = _admission_sample(budget, workspace, deadline, clock=clock, sleep=sleep, initial=True)
+            result = _admission_sample(budget, workspace, cutoff, clock=clock, sleep=sleep, initial=True)
         except system.AggregateCPUDeferred:
             # Two seconds plus the full measured sample (including both
             # bounded snapshot reads) must fit in the remaining interval.

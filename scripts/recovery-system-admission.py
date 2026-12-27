@@ -324,6 +324,7 @@ class ActivityGuard:
                 raise ValueError("invalid independent activity bound")
         self.limits=dict(limits)
         self.last=None
+        self.rejected=None
 
     def _sample(self,read,clock,required_devices):
         start=clock()
@@ -343,7 +344,12 @@ class ActivityGuard:
     def observe(self,read,staging_device,*,clock=time.monotonic,sleep=time.sleep):
         required={(os.major(d),os.minor(d)) for d in (staging_device,os.stat("/").st_dev)}
         now,sample=self._sample(read,clock,required)
-        if self.last is not None:
+        # A rejected sample can prove continuity only. Never use it as
+        # a recent successful observation or skip the next full interval.
+        if self.rejected is not None:
+            then,old=self.rejected
+            _activity_delta(old,sample,now-then,self.limits,continuity_only=True)
+        elif self.last is not None:
             then,old=self.last
             elapsed=now-then
             # Reject topology/counter discontinuity even for rapid rechecks.
@@ -352,7 +358,11 @@ class ActivityGuard:
             if elapsed<=0 or not math.isfinite(elapsed):
                 raise Deferred("kernel activity clock did not advance")
             if elapsed<=3:
-                _activity_delta(old,sample,elapsed,self.limits)
+                try:
+                    _activity_delta(old,sample,elapsed,self.limits)
+                except SwapReadDeferred:
+                    self.rejected=(now,sample)
+                    raise
                 if elapsed>=1:
                     self.last=(now,sample)
                 # The previous verified window is at most one second old.
@@ -364,7 +374,12 @@ class ActivityGuard:
         later,new=self._sample(read,clock,required)
         if later-now<1:
             raise Deferred("kernel activity sample too short")
-        _activity_delta(sample,new,later-now,self.limits)
+        try:
+            _activity_delta(sample,new,later-now,self.limits)
+        except SwapReadDeferred:
+            self.rejected=(later,new)
+            raise
+        self.rejected=None
         self.last=(later,new)
 
 
