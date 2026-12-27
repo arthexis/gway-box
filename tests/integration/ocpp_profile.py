@@ -117,5 +117,260 @@ class Laboratory(unittest.TestCase):
         self.assertFalse(result["admitted"] or result["restore_verified"])
 
 
+
+from contextlib import contextmanager, ExitStack, redirect_stdout
+from types import SimpleNamespace
+import io
+import os
+import sys
+import time
+import test_recovery_installed as installed_case
+import test_transfer_resume as restart_case
+
+
+class InstalledOwner:
+    def prepare(self, case):
+        source = case.f.f.source
+        self.storage = source/"csms"
+        active = self.storage/"schemas"/str(backup.CURRENT_SCHEMA_VERSION)
+        store = EventStore(active)
+        store.commit_start("fixture",dict(connector_id=1,id_tag="fixture",
+            meter_start=0,timestamp="2026-12-16T00:00:00Z"))
+        self.lock = source/"deploy.lock"
+        self.lock.touch(mode=0o600)
+        self.receipt = redirect.RedirectReceipt(interface="eth0",listen_port=9000,
+            source_ip="192.168.129.182",destination_ips=["203.0.113.10"],
+            requests=[redirect.WebSocketRequest("203.0.113.10","cloud.example","/ocpp/TEST")],
+            captured_at="2026-10-04T04:00:00+00:00")
+        self.paths = {"csms":store.path,
+                      "discover":handoff.persist_discovered(source/"discover",self.receipt)}
+        for ctx in (patch.object(backup,"_owner_deploy_lock",return_value=self.lock),
+                    patch.object(backup,"active_storage",return_value=store.data_dir)):
+            ctx.start()
+            case.addCleanup(ctx.stop)
+        self.checked = []
+
+    def configure(self,case):
+        f = case.f
+        fx = f.f
+        f.typed_database = True
+        b = case.bundle
+        d = installed_case.installed.digest
+        # Replace the generic fixture app. No simulated meter remains selected.
+        fx.inventory["resources"][1:] = []
+        fx.inventory["groups"][1:] = []
+        fx.graph["groups"][:] = [dict(id="system-rebuild",requires=[])]
+        fx.selection["bindings"][1:] = []
+        fx.approval["resources"][1:] = []
+        fx.approval["groups"][:] = [row for row in fx.approval["groups"] if row["id"]=="system-rebuild"]
+        f.plan["mappings"][1:] = []
+        budget = f.review["budget"]["capacity_projection"]["resources"]
+        budget.pop("database")
+        budget.pop("history")
+        for name,path in self.paths.items():
+            group = "ocpp-"+name
+            sqlite = name=="csms"
+            fx.inventory["resources"].append(dict(id=name,owner=group,method="owner-contract",scope="native"))
+            fx.inventory["groups"].append(dict(id=group,members=[name],required_evidence="native replay"))
+            fx.graph["groups"].append(dict(id=group,requires=["system-rebuild"]))
+            fx.selection["bindings"].append(dict(id=name,owner=group,method="owner-contract",
+                basis=dict(kind="owner-source",repository="arthexis/ocpp-csms",revision="faf50593118ce395b34b606ee295e0ecc303abbd"),
+                selectors=[dict(id="active-store" if sqlite else "receipt",kind="sqlite" if sqlite else "file",
+                                path=str(path))],unresolved=["lab only"]))
+            fx.approval["groups"].append(dict(id=group,owner_restore_evidence_sha256="c"*64))
+            fx.approval["resources"].append(dict(id=name,owner_evidence_sha256="b"*64))
+            f.plan["mappings"].append(dict(group=group,resource=name,volume="root",
+                source="active-store" if sqlite else path.name,destination=str(path.relative_to("/"))))
+            budget[name] = dict(budget["config"],capture_bytes=2000000,restore_bytes=2000000)
+            (f.w.root/path.relative_to("/")).parent.mkdir(parents=True,exist_ok=True)
+        fx.selection.update(inventory_sha256=d(fx.inventory),dependencies_sha256=d(fx.graph))
+        fx.refresh_review()
+        for row in (f.review,f.plan):
+            row.update(inventory_sha256=d(fx.inventory),dependencies_sha256=d(fx.graph),
+                       selection_sha256=d(fx.selection),approval_sha256=d(fx.approval))
+        generation = f.plan["generation_evidence"]
+        baseline = generation["baseline"]
+        audit = installed_case.fixture.c.assembly.generation.audit
+        real_tree = audit.Tree
+        def tree(root,firmware):
+            if root==Path("/"):
+                case.assertEqual(firmware,Path("/boot/firmware"))
+                return real_tree(f.w.root,f.w.firmware)
+            return real_tree(root,firmware)
+        override = patch.object(audit,"Tree",side_effect=tree)
+        override.start()
+        case.addCleanup(override.stop)
+        item = dict(id="csms",owner="ocpp-csms",category="databases",stage="offline",kind="sqlite",
+                    selector={"path":str(self.paths["csms"].relative_to("/"))},disposition="required")
+        spec = {key:baseline[key] for key in ("schema_version","source_node","scope","generation")}
+        baseline.update(resources=[dict(item,expected=None)],spec_sha256=audit.digest(dict(spec,resources=[item])))
+        generation["baseline_sha256"] = audit.digest(baseline)
+        f.review["assembly_plan_sha256"] = d(f.plan)
+        mappings = f.plan["mappings"]
+        native = {r["id"]:r for r in fx.selection["bindings"]}
+        coverage = installed_case.installed._sqlite_generation_coverage
+        self_path = str(self.paths["csms"].relative_to("/"))
+        case.assertEqual(coverage(f.plan,native,baseline),set())
+        with case.assertRaisesRegex(installed_case.installed.Deferred,"pending offline"):
+            coverage(f.plan,native,dict(resources=[dict(item,expected={"integrity":"ok"})]))
+        with case.assertRaisesRegex(installed_case.installed.Deferred,"pending offline"):
+            coverage(f.plan,native,dict(resources=baseline["resources"]+[dict(item,expected={},stage="live")]))
+        with case.assertRaises(installed_case.installed.Deferred):
+            coverage(dict(mappings=mappings[:1]+mappings[2:]),native,baseline)
+        with case.assertRaises(installed_case.installed.Deferred):
+            coverage(f.plan,native,dict(resources=[]))
+        filters = installed_case.fixture.c.assembly.base_capture.capture_filters(
+            f.plan["base_capture"],f.w.root,f.workspace,[],mappings,[str(self.paths["csms"])])
+        for suffix in ("","-wal","-shm","-journal"):
+            case.assertIn(self_path+suffix,filters[0])
+        self.f = f
+        self.case = case
+        f.assembled = self.assembled
+
+    def choices(self,system,bundle):
+        # Exercise the normal inactive runtime file list before creating choices.
+        import shutil
+        runtime = system/"opt/gway-box"
+        checker = module("check-timer-install-target")
+        files = checker.preflight_recovery_runtime(stage_root=system,profile_tools=True)
+        folder = system/"etc/gway-box"
+        profile = folder/"node-profile.json"
+        if not profile.exists():
+            for name in files:
+                dest = runtime/name
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(Installed.runtime/name,dest)
+            self.case.assertFalse(profile.exists())
+        spec = importlib.util.spec_from_file_location("lab_cli",runtime/"scripts/gway-box.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        fleet = cli.load_script("recovery-fleet.py")
+        fleet.NODE_ROOT = system
+        declarations = folder/"providers.d"
+        declarations.mkdir(parents=True,exist_ok=True)
+        for group in bundle["inventory"]["groups"]:
+            key, = group["members"]
+            name = group["id"]
+            path = declarations/(name+".json")
+            marker = system/("var/lib/"+name)
+            marker.mkdir(parents=True,exist_ok=True)
+            if not path.exists():
+                path.write_text(json.dumps(dict(version=1,id=name,
+                    requires=[] if name=="system-rebuild" else ["system-rebuild"],
+                    resources={key:dict(marker="var/lib/"+name,
+                        method="stable-tree" if key=="config" else "owner-contract")})))
+        def command(*args):
+            out = io.StringIO()
+            with patch.object(cli,"load_script",return_value=fleet), redirect_stdout(out):
+                self.case.assertEqual(cli.main(["profile",*args,"-j"]),0,out.getvalue())
+            return json.loads(out.getvalue())
+        if not profile.exists():
+            opts = ("init","--include","config")
+            proposal = command(*opts)
+            self.case.assertFalse(profile.exists())
+            command(*opts,"--apply",proposal["proposal_sha256"])
+            opts = ("update","--include","csms","--include","discover")
+            change = command(*opts)
+            self.case.assertEqual(set(change["diff"]),{"csms","discover"})
+            command(*opts,"--apply",change["proposal_sha256"])
+        data = profile.read_bytes()
+        self.case.assertEqual(command("update","-M")["diff"],{})
+        self.case.assertEqual(data,profile.read_bytes())
+        return data
+
+    def components(self):
+        return {"group-"+name:Path(adapter.__file__).read_bytes()+(
+            "\nfrom fixture_owner import app\n"
+            "def owner_services(bundle,group):\n"
+            "    return app.services(bundle,group)\n").encode()
+            for name in ("ocpp-csms","ocpp-discover")}
+
+    def services(self,bundle,name):
+        return dict(owner=backup if name=="ocpp-csms" else handoff,
+                       admission=self.admission,restore_sqlite=module("restore-sqlite").restore)
+
+    @contextmanager
+    def admission(self,pins,limit):
+        # No systemd or charger. Substitute only the site's health witness.
+        yield SimpleNamespace(recheck=lambda:dict(pins,installed_identity_verified=True,
+            owner_coverage_verified=True,customer_impact_clear=True))
+
+    def authorities(self,f,bundle,guards):
+        @contextmanager
+        def root(pins):
+            with f.root_scope(pins) as held, ExitStack() as stack:
+                for name in ("ocpp-csms","ocpp-discover"):
+                    stack.enter_context(guards[name][0](dict(group=name,
+                        request_id=bundle["review"]["request_id"]),time.monotonic()+60))
+                yield held
+        self.guards = guards
+        return dict(root_scope=root,assembled_verifier=f.kw["assembled_verifier"])
+
+    def assembled(self,path,result):
+        for name in ("ocpp-csms","ocpp-discover"):
+            self.case.assertTrue(self.guards[name][1](path,result,time.monotonic()+30))
+            self.checked.append(name)
+        return True
+
+
+class Installed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import subprocess
+        stage = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(stage.cleanup)
+        root = Path(stage.name)
+        env = dict(os.environ)
+        env.pop("PYTHONPATH",None)
+        subprocess.run(["ansible-playbook","-i","localhost,",
+                        str(Path(adapter.__file__).parents[1]/"packaging/ansible/install-recovery-runtime.yml"),
+                        "-e",json.dumps(dict(box_timer_stage_root=str(root),box_profile_tools=True))],
+                       env=env,check=True,timeout=180)
+        if (root/"etc").exists() or (root/"var").exists():
+            raise AssertionError("inactive install wrote profile or state")
+        cls.runtime = root/"opt/gway-box"
+
+    def test_run(self):
+        for mode in ("manual","scheduled"):
+            with self.subTest(mode=mode):
+                case = installed_case.InstalledTests()
+                case.fixture_node,case.recurring = "gway-004",True
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                app = case.application = InstalledOwner()
+                app.prepare(case)
+                try:
+                    case.run_live_cli(mode)
+                    self.assertEqual(set(app.checked),{"ocpp-csms","ocpp-discover"})
+                finally:
+                    case.doCleanups()
+
+    def test_permission_drift_during_snapshot(self):
+        case = installed_case.InstalledTests()
+        case.fixture_node,case.recurring = "gway-004",True
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        app = case.application = InstalledOwner()
+        app.prepare(case)
+        original = backup.snapshot_active_evidence
+        def changed(*args,**kwargs):
+            proof = original(*args,**kwargs)
+            db = app.paths["csms"]
+            db.chmod((db.stat().st_mode & 0o777)^0o040)
+            return proof
+        with patch.object(backup,"snapshot_active_evidence",side_effect=changed) as snapshot:
+            with self.assertRaisesRegex(ValueError,"OCPP owner binding"):
+                case.run_live_cli("manual")
+        snapshot.assert_called_once()
+        self.assertFalse(app.checked)
+
+    def test_resume(self):
+        runner = restart_case.Restart()
+        self.addCleanup(runner.doCleanups)
+        app = InstalledOwner()
+        runner.run_case("root",recurring=True,application=app)
+        self.assertEqual(set(app.checked),{"ocpp-csms","ocpp-discover"})
+
+
 if __name__=="__main__":
     unittest.main()

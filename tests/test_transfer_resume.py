@@ -16,12 +16,15 @@ c = installed.fixture.c
 
 
 class Restart(unittest.TestCase):
-    def run_case(self, phase, mode="manual", size=65536, recurring=False):
+    def run_case(self, phase, mode="manual", size=65536, recurring=False, application=None):
         t = installed.InstalledTests()
         if recurring:
             t.fixture_node = "gway-004"
             t.recurring = True
         t.setUp()
+        if application:
+            t.application = application
+            application.prepare(t)
         self.addCleanup(t.doCleanups)
         if recurring:
             t.saved_dispatch = t.slot/"approved.json"

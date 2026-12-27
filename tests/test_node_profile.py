@@ -151,7 +151,7 @@ class NodeProfile(unittest.TestCase):
         spec.loader.exec_module(fleet)
         _, marker = self.provider("meter","events")
         marker.unlink()
-        plan = dict(box_id="gway-004",claims={"boot-root":dict(owner="system-rebuild",method="stable-tree")})
+        plan = dict(box_id="gway-004",requires={"system-rebuild":[]},claims={"boot-root":dict(owner="system-rebuild",method="stable-tree")})
         def binding():
             data = self.profile.read_bytes()
             return data,dict(node_profile_sha256=hashlib.sha256(data).hexdigest(),
@@ -169,3 +169,7 @@ class NodeProfile(unittest.TestCase):
             fleet.verify_choices(raw,plan,new)
         new["exclusions"]["events"]="excluded"
         fleet.verify_choices(raw,plan,new)
+
+        plan["requires"]["system-rebuild"]=["meter"]
+        with self.assertRaisesRegex(ValueError,"node-dependencies-changed"):
+            fleet.verify_choices(raw,plan,new)
