@@ -1466,6 +1466,7 @@ def _failure_kind(exc):
 def _failure_operation(exc):
     base = coordinator.assembly.base_capture
     operation = "dispatch"
+    line = None
     trace = exc.__traceback__
     while trace:
         frame = trace.tb_frame
@@ -1478,12 +1479,14 @@ def _failure_operation(exc):
                 "selected_databases", "capture_filters", "build", "sqlite_header", "verify_link",
                 "scan_specials", "copy"}:
             operation = name.lstrip("_").replace("_", "-")
+            line = trace.tb_lineno
         elif frame.f_globals is vars(coordinator) and name in {
                 "_transaction", "_proof", "_offline", "_paced_sample", "measure", "authority",
                 "check", "stable_evidence", "verify_source_and_media", "base_guard", "copy_guard"}:
             operation = name.lstrip("_").replace("_", "-")
+            line = trace.tb_lineno
         trace = trace.tb_next
-    return operation
+    return operation if line is None else operation + "-line-" + str(line)
 
 
 def public_reason(exc):
@@ -1587,13 +1590,16 @@ def _reason(exc):
             and exc.args[0] in _BASE_FAILURES):
         return "installed-recovery-"+exc.args[0].lower().replace("/", "-").replace(" ", "-")
     reason = _failure_operation(exc)+"-"+_failure_kind(exc)
+    component = False
     trace=exc.__traceback__
     while trace:
         code=trace.tb_frame.f_code
         if code.co_filename==str(COMPONENTS/"root.py"):
+            component = True
             reason = {"_power":"board-health", "_identity":"runtime-identity",
                       "_client_only":"postgres-client"}.get(code.co_name, "root-evidence-unavailable")
         if code.co_filename==str(COMPONENTS/"media.py"):
+            component = True
             reason = {"_namespaces":"media-namespace", "_probe":"partition-probe",
                       "_check_capacity":"target-capacity"}.get(code.co_name, "media-custody-unavailable")
         if code.co_filename==str(COMPONENTS/"site.py"):
@@ -1602,4 +1608,6 @@ def _reason(exc):
             if code.co_name in ("cfg","authority","recheck","archive_boundary_recheck"):
                 reason="owner-contract-or-evidence-invalid"
         trace=trace.tb_next
+    if component:
+        reason += "-"+_failure_kind(exc)
     return "installed-recovery-"+reason

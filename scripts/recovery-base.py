@@ -323,26 +323,22 @@ def _independent_databases(root, source, native, guard, deadline, resumed, recor
             scratch=Path(name)
             tmp=scratch/"snapshot"
             try:
+                # Separate missing live input from actual scratch exhaustion.
+                src.lstat()
                 _sqlite(src,tmp,checked,deadline)
-            except Exception as exc:
-                if guarding or isinstance(exc,(MemoryError,TimeoutError,RecursionError,
-                                                sqlite3.Error,AssertionError)):
+            except (FileNotFoundError,PermissionError,Deferred) as exc:
+                if guarding or exc.__context__ is not None:
                     raise
                 if isinstance(exc,OSError):
-                    if not (isinstance(exc,(FileNotFoundError,PermissionError))
-                            and exc.filename==str(src)):
+                    if exc.filename!=str(src):
                         raise
                     issue={"reason":"source-unavailable","errno":exc.errno}
-                elif isinstance(exc,Deferred):
+                else:
                     if str(exc) not in ("native SQLite source set changed",
                                         "native SQLite source changed during capture",
                                         "typed base source changed during capture"):
                         raise
                     issue={"reason":"source-changed"}
-                else:
-                    # No live writes or pending owner operations here. Keep
-                    # bounded frame evidence, never messages or trace locals.
-                    issue={"reason":"snapshot-exception"}
                 issue["exception"]=type(exc).__name__[:64]
                 trace=exc.__traceback__
                 lines=[]

@@ -132,7 +132,9 @@ else:
         def capture(src,dst,*args):
             if src.name.startswith("aa"):
                 dst.write_bytes(b"unfinished")
-                raise RuntimeError("private credential")
+                if src.name=="aaa.sqlite":
+                    raise FileNotFoundError(2,"private credential",str(src))
+                raise base.Deferred("native SQLite source set changed")
             original(src,dst,*args)
         with patch.object(base,"_sqlite",side_effect=capture):
             result=self.run_base()
@@ -148,12 +150,15 @@ else:
 
     def test_hard_fault_stops_independent_capture(self):
         from unittest.mock import patch
-        for error in (sqlite3.DatabaseError("corrupt"),OSError(28,"full"),
+        target=self.top/"private"
+        (target/"state").mkdir(parents=True)
+        for error in (TypeError("defect"),NameError("bug"),RuntimeError("unknown"),
+                      sqlite3.DatabaseError("corrupt"),OSError(28,"full"),
                       base.Deferred("native SQLite source integrity failed")):
             with patch.object(base,"_sqlite",side_effect=error):
                 with self.assertRaises(type(error)):
-                    base._independent_databases(self.source,self.source,
-                        [Path("state/new.sqlite")],lambda:True,time.monotonic()+1,False,[])
+                    base._independent_databases(target,self.source,
+                        [Path("state/active.sqlite")],lambda:True,time.monotonic()+1,False,[])
 
     def test_automatic_sqlite_discovery_and_explicit_archive(self):
         self.spec["native_sqlite"]=[]
