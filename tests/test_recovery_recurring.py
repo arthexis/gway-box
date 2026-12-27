@@ -16,7 +16,7 @@ encode = c.runtime.supervisor.canonical_json
 A, B = fixtures.A, fixtures.B
 
 
-def site_source():
+def site_source(*, archive_install=False):
     ordinary = """
     def validate_identity():
         for name, x in cfg['executables'].items():
@@ -48,7 +48,8 @@ def site_source():
     def archive_boundary_recheck(self):
         need(self.active and config['valid_from'] <= time.time() < config['valid_until'])
 """
-    archive += "    def prepare_archive_installation(self,root,limit,guard):\n        "+migration.ARCHIVE_BASE+"\n"
+    if archive_install:
+        archive += "    def prepare_archive_installation(self,root,limit,guard):\n        "+migration.ARCHIVE_BASE+"\n"
     return "".join(f"def _box_group_{i}(bundle, *, group):"+(ordinary if i < 8 else archive)
                    for i in range(9)).encode()
 
@@ -62,7 +63,7 @@ class RecurringTests(unittest.TestCase):
         self.now = fixture.now.replace(hour=18)
         data = fixture.data
         self.policy = data["policy"]
-        self.site = site_source()
+        self.site = site_source(archive_install=True)
         fixture.review["site_sha256"] = c.raw_hash(self.site)
         approval = json.loads(data["approval"])
         members = {r["id"]: r["members"] for r in c.source_inputs()[0]["groups"]}
@@ -212,7 +213,7 @@ class RecurringTests(unittest.TestCase):
                 attempt.check()
 
     def test_upgrade_recurring_preserves_scope_and_history(self):
-        old = self.site
+        old = site_source()
         for _, before, after in migration.RULES:
             old = old.replace(before.encode(), after.encode())
         doc = json.loads(self.raw)
@@ -355,7 +356,7 @@ def exports():
         for _, before, after in migration.RESOURCE_RULES:
             old = old.replace(before.encode(), after.encode())
         upgraded = migration.migrate_site(old, recurring=True)
-        self.assertEqual(upgraded, migration.migrate_site(self.site))
+        self.assertEqual(upgraded, migration.migrate_site(site_source()))
         self.assertNotIn(b".resolve(", upgraded)
         self.assertNotIn(b"sha(restored", upgraded)
 
