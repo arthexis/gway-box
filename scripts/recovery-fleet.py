@@ -476,6 +476,13 @@ def verify_choices(raw, plan, profile):
     ensure(selected==plan["claims"] and excluded==profile["exclusions"],"node-selection-changed")
     ensure(not any(r["choice"]=="pending" for r in rows.values()),
            "unreviewed-local-resources")
+    declarations = decode(raw)["providers"]
+    for name in {claim["owner"] for claim in selected.values()}:
+        ensure(name in declarations,"missing-owner-declaration")
+        declared = contract.ids(declarations[name]["requires"])
+        if name!=contract.BASE:
+            declared.add(contract.BASE)
+        ensure(declared==set(plan["requires"][name]),"node-dependencies-changed")
 
 
 def main(argv=None):

@@ -206,6 +206,19 @@ class InstalledOwner:
         baseline.update(resources=[dict(item,expected=None)],spec_sha256=audit.digest(dict(spec,resources=[item])))
         generation["baseline_sha256"] = audit.digest(baseline)
         f.review["assembly_plan_sha256"] = d(f.plan)
+        mappings = f.plan["mappings"]
+        native = {r["id"]:r for r in fx.selection["bindings"]}
+        coverage = installed_case.installed._sqlite_generation_coverage
+        self_path = str(self.paths["csms"].relative_to("/"))
+        case.assertEqual(coverage(f.plan,native,baseline),{("ocpp-csms",self_path)})
+        with case.assertRaises(installed_case.installed.Deferred):
+            coverage(dict(mappings=mappings[:1]+mappings[2:]),native,baseline)
+        with case.assertRaises(installed_case.installed.Deferred):
+            coverage(f.plan,native,dict(resources=[]))
+        filters = installed_case.fixture.c.assembly.base_capture.capture_filters(
+            f.plan["base_capture"],f.w.root,f.workspace,[],mappings,[str(self.paths["csms"])])
+        for suffix in ("","-wal","-shm","-journal"):
+            case.assertIn(self_path+suffix,filters[0])
         self.f = f
         self.case = case
         f.assembled = self.assembled
@@ -222,7 +235,7 @@ class InstalledOwner:
             for name in files:
                 dest = runtime/name
                 dest.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copyfile(Path(adapter.__file__).parents[1]/name,dest)
+                shutil.copyfile(Installed.runtime/name,dest)
             self.case.assertFalse(profile.exists())
         spec = importlib.util.spec_from_file_location("lab_cli",runtime/"scripts/gway-box.py")
         cli = importlib.util.module_from_spec(spec)
@@ -248,10 +261,14 @@ class InstalledOwner:
                 self.case.assertEqual(cli.main(["profile",*args,"-j"]),0,out.getvalue())
             return json.loads(out.getvalue())
         if not profile.exists():
-            opts = ("init","--include","config","--include","csms","--include","discover")
+            opts = ("init","--include","config")
             proposal = command(*opts)
             self.case.assertFalse(profile.exists())
             command(*opts,"--apply",proposal["proposal_sha256"])
+            opts = ("update","--include","csms","--include","discover")
+            change = command(*opts)
+            self.case.assertEqual(set(change["diff"]),{"csms","discover"})
+            command(*opts,"--apply",change["proposal_sha256"])
         data = profile.read_bytes()
         self.case.assertEqual(command("update","-M")["diff"],{})
         self.case.assertEqual(data,profile.read_bytes())
@@ -260,12 +277,12 @@ class InstalledOwner:
     def components(self):
         return {"group-"+name:Path(adapter.__file__).read_bytes()+(
             "\nfrom fixture_owner import app\n"
-            "def build_authorities(bundle):\n"
-            f"    return app.group(installed_group,bundle,{name!r})\n").encode()
+            "def owner_services(bundle,group):\n"
+            "    return app.services(bundle,group)\n").encode()
             for name in ("ocpp-csms","ocpp-discover")}
 
-    def group(self,builder,bundle,name):
-        return builder(bundle,name,owner=backup if name=="ocpp-csms" else handoff,
+    def services(self,bundle,name):
+        return dict(owner=backup if name=="ocpp-csms" else handoff,
                        admission=self.admission,restore_sqlite=module("restore-sqlite").restore)
 
     @contextmanager
@@ -293,6 +310,22 @@ class InstalledOwner:
 
 
 class Installed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import subprocess
+        stage = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(stage.cleanup)
+        root = Path(stage.name)
+        env = dict(os.environ)
+        env.pop("PYTHONPATH",None)
+        subprocess.run(["ansible-playbook","-i","localhost,",
+                        str(Path(adapter.__file__).parents[1]/"packaging/ansible/install-recovery-runtime.yml"),
+                        "-e",json.dumps(dict(box_timer_stage_root=str(root),box_profile_tools=True))],
+                       env=env,check=True,timeout=180)
+        if (root/"etc").exists() or (root/"var").exists():
+            raise AssertionError("inactive install wrote profile or state")
+        cls.runtime = root/"opt/gway-box"
+
     def test_run(self):
         for mode in ("manual","scheduled"):
             with self.subTest(mode=mode):

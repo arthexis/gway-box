@@ -240,7 +240,8 @@ class InstalledTests(unittest.TestCase):
                                      approved_sha256=b["review"]["approval_sha256"]))
         claims = local.fleet.legacy_selection(b["inventory"],b["dependencies"])["claims"]
         raw_choices = json.dumps(dict(version=1,box_id=self.fixture_node,
-            machine_sha256=fx.profile["machine_sha256"],providers={},
+            machine_sha256=fx.profile["machine_sha256"],
+            providers={g["id"]:dict(requires=g["requires"]) for g in b["dependencies"]["groups"]},
             resources={key:dict(row,choice="include",present=True) for key,row in claims.items()})).encode()
         app = getattr(self,"application",None)
         if app:

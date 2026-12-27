@@ -256,3 +256,16 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
 
     return dict(hold_admission=hold,scope=scope,captures={name:capture},sqlite_sets=[],
                 verify=verify,verify_assembled=assembled)
+
+
+def build_authorities(bundle):
+    """Installed component entry point for either authenticated OCPP package.
+
+    A separately reviewed site fragment supplies owner_services in these
+    same pinned bytes. Never resolve code from a profile or a selector.
+    """
+    group = Path(__file__).stem.removeprefix("group-")
+    services = globals().get("owner_services")
+    if group not in ("ocpp-csms","ocpp-discover") or not callable(services):
+        raise ValueError("reviewed OCPP owner services required")
+    return installed_group(bundle,group,**services(bundle,group))
