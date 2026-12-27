@@ -15,8 +15,9 @@ def load(name):
     return module
 
 
-discovery = load("recovery_discovery")
-media = load("recovery-media")
+if "discovery" not in globals():
+    discovery = load("recovery_discovery")
+    media = load("recovery-media")
 contract = discovery.contract
 require = contract.require
 
@@ -38,7 +39,15 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
     require(contract.digest(raw) == pin, "profile pin")
     profile = decode(raw)
     contract.fields(profile, "version box_id purpose modes machine_sha256 root_partuuid "
-                             "protected_mounts inventory_sha256 enrollment exclusions stage")
+                             "protected_mounts inventory_sha256 enrollment exclusions stage"
+                             + (" direct" if "direct" in profile else ""))
+    if "direct" in profile:
+        direct = profile["direct"]
+        contract.fields(direct, "scope base_capture_sha256 paths")
+        require(direct["scope"]=="root-and-firmware" and type(direct["paths"]) is dict
+                and type(direct["base_capture_sha256"]) is str
+                and re.fullmatch("[0-9a-f]{64}",direct["base_capture_sha256"]),
+                "invalid direct capture profile")
     require(type(profile["version"]) is int and profile["version"] == 1, "profile version")
     require(profile["purpose"] in ("operational-recovery", "full-archive", "clean-rebuild"),
             "unknown purpose")
@@ -62,11 +71,13 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
             "invalid protected mounts")
     source = profile["root_partuuid"]
     require(type(source) is str and media.ID.fullmatch(source), "source identity")
-    rows = [r for r, _, _ in media.flatten(observation)
-            if (r["partuuid"] or "").lower() == source]
-    require(len(rows) == 1 and "/" in rows[0]["mountpoints"] and rows[0]["type"] == "part",
-            "foreign or ambiguous root")
-    evidence = media.match_profile(profile["enrollment"], observation, node, mounts)
+    if observation is None:
+        # Planning an installed timer does not require a card. The actual
+        # writer repeats the same matcher on its live, held observation.
+        media.normalize_enrollment(profile["enrollment"], box_id=node)
+        evidence = None
+    else:
+        evidence = media.match_profile(profile["enrollment"], observation, node, mounts, source=source)
     plan = discovery.discover(root, profile["inventory_sha256"], system)
     inventory = read(root, "inventory.json")
     require(contract.digest(inventory) == plan["inventory_sha256"], "inventory changed")
@@ -82,7 +93,7 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
     if candidate is None:
         require(read(root, "profile.json") == raw, "profile changed")
     return dict(plan, stage=stage, box_id=node, purpose=profile["purpose"], profile_sha256=pin,
-                media=media.redacted(evidence), required=selection["required"],
+                media=media.redacted(evidence) if evidence else None, required=selection["required"],
                 optional=selection["optional"], exclusions=exclusions, restore_verified=False)
 
 
@@ -122,9 +133,9 @@ def publish(root, raw):
         os.fsync(root)
 
 
-def legacy_selection(inventory, graph):
+def legacy_selection(inventory, graph, *, order_groups=None):
     """Extract existing decisions without importing site code or minting approval."""
-    order = load("verify-recovery-contract").order_groups(inventory, graph)
+    order = (order_groups or load("verify-recovery-contract").order_groups)(inventory, graph)
     members = {row["id"]: row["members"] for row in inventory["groups"]}
     require(contract.BASE in order, "missing baseline")
     methods = {r["id"]: r["method"] for r in inventory["resources"]}
@@ -135,8 +146,8 @@ def legacy_selection(inventory, graph):
                 requires={r["id"]: sorted(r["requires"]) for r in graph["groups"]})
 
 
-def bind_selection(plan, inventory, graph):
-    expected = legacy_selection(inventory, graph)
+def bind_selection(plan, inventory, graph, *, order_groups=None):
+    expected = legacy_selection(inventory, graph, order_groups=order_groups)
     require(plan["box_id"] == expected["box_id"] and plan["claims"] == expected["claims"]
             and {k: sorted(v) for k, v in plan["requires"].items()} == expected["requires"],
             "private selection differs from approved node profile")
@@ -173,6 +184,20 @@ def rehearse(plan, providers):
     return dict(exercised=order, admitted=False, restore_verified=False)
 
 
+def dispatch_binding(profile_bytes, pin, exclusions):
+    """Offline input for a new owner review. Never edit an installed dispatch."""
+    require(contract.digest(profile_bytes)==pin, "profile pin")
+    profile = decode(profile_bytes)
+    require(profile["stage"] is not None and profile["purpose"]=="operational-recovery",
+            "profile lacks private stage review")
+    require("direct" in profile and profile["direct"]["paths"]==exclusions
+            and set(exclusions)==set(profile["exclusions"]), "incomplete exclusion mapping")
+    tools = {name: contract.digest(Path(__file__).with_name(name+".py").read_bytes())
+             for name in ("recovery_providers","recovery_discovery","recovery-fleet")}
+    return dict(profile_sha256=pin, tools=tools, exclusions=dict(exclusions),
+                **{k:profile[k] for k in ("inventory_sha256","protected_mounts","root_partuuid")})
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release")
@@ -186,6 +211,7 @@ def main(argv=None):
         with args.observation.open("rb") as stream:
             raw = stream.read(discovery.MIB + 1)
         require(len(raw) <= discovery.MIB, "oversize observation")
+        require(type(decode(raw)) is dict, "device observation required")
         root = os.open(args.release, discovery.DIRECTORY)
         try:
             system = os.open(args.system_root, discovery.DIRECTORY)

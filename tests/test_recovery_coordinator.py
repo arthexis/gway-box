@@ -147,7 +147,15 @@ class IntegrationTests(unittest.TestCase):
         self.addCleanup(self.w.doCleanups)
         f,w=self.f,self.w
         for obj in (f.inventory,f.graph,f.selection,f.approval,f.policy):
-            obj["box_id"]="gway-001"
+            obj["box_id"]=getattr(self,"fixture_node","gway-001")
+        app = "developer-continuation"
+        if f.inventory["box_id"]=="gway-004":
+            app = "meter-recovery"
+            for doc in (f.inventory,f.graph,f.approval):
+                for row in doc["groups"]:
+                    if row["id"]=="developer-continuation":
+                        row["id"]=app
+            f.kw["verifiers"][app]=f.kw["verifiers"].pop("developer-continuation")
         f.selection["inventory_sha256"]=c.digest(f.inventory)
         f.selection["dependencies_sha256"]=c.digest(f.graph)
         f.refresh_review()
@@ -163,11 +171,11 @@ class IntegrationTests(unittest.TestCase):
         self.plan={"schema_version":1,"box_id":f.inventory["box_id"],
                    "inventory_sha256":d(f.inventory),"dependencies_sha256":d(f.graph),
                    "selection_sha256":d(f.selection),"approval_sha256":d(f.approval),
-                   "base_sha256":d(self.base),"enrollment_sha256":c.card.media.digest(c.card.media.normalize_enrollment(self.enrollment)),
+                   "base_sha256":d(self.base),"enrollment_sha256":c.card.media.digest(c.card.media.normalize_enrollment(self.enrollment,box_id=f.inventory["box_id"])),
                    "mappings":[
                        {"group":"system-rebuild","resource":"config","source":".","volume":"root","destination":"var/lib/recovery/config"},
-                       {"group":"developer-continuation","resource":"database","source":"db","volume":"root","destination":"var/lib/recovery/state.db"},
-                       {"group":"developer-continuation","resource":"history","source":".","volume":"root","destination":"var/lib/recovery/history"}]}
+                       {"group":app,"resource":"database","source":"db","volume":"root","destination":"var/lib/recovery/state.db"},
+                       {"group":app,"resource":"history","source":".","volume":"root","destination":"var/lib/recovery/history"}]}
         self.review={"schema_version":1,"box_id":f.inventory["box_id"],"request_id":"d"*32,
                "policy_sha256":f.kw["policy_sha256"],"inventory_sha256":d(f.inventory),
                "dependencies_sha256":d(f.graph),"selection_sha256":d(f.selection),
@@ -240,7 +248,8 @@ class IntegrationTests(unittest.TestCase):
         self.events.append("root-enter")
         self.root_proof = Proof({**pins,**self.root_flags,"prior_device_number":self.prior,
                      "target_device_number":"8:16","partition_device_numbers":("8:1","8:2"),
-                     "protected_device_numbers":("179:0","179:2","8:0","8:9")})
+                     "protected_device_numbers":(("179:0","179:2") if self.review["box_id"]=="gway-004"
+                                                 else ("179:0","179:2","8:0","8:9"))})
         yield self.root_proof
         self.events.append("root-exit")
 
@@ -294,17 +303,17 @@ class IntegrationTests(unittest.TestCase):
     def enable_generation(self):
         a=c.assembly.generation.audit
         root=self.w.root
-        machine=b"fixture-machine"
+        machine=b"1"*32 if hasattr(self,"fixture_node") else b"fixture-machine"
         (root/"etc/machine-id").write_bytes(machine+b"\n")
         source=dict(machine_sha256=hashlib.sha256(machine).hexdigest(),root_uuid="old-root",
-                    boot_uuid="old-boot",root_partuuid="old-root-part",boot_partuuid="old-boot-part")
+                    boot_uuid="old-boot",root_partuuid="fabcde12-02" if hasattr(self,"fixture_node") else "old-root-part",boot_partuuid="old-boot-part")
         manifest={}
         for name in c.assembly.generation.MIN_RUNTIME:
             path=root/"opt/gway-box"/name
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(name.encode())
             manifest[name]=hashlib.sha256(name.encode()).hexdigest()
-        spec=dict(schema_version=1,source_node="gway-001",generation=self.review["request_id"],scope="partial",
+        spec=dict(schema_version=1,source_node=self.review["box_id"],generation=self.review["request_id"],scope="partial",
                   resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",
                        kind="path",selector={"path":"opt/gway-box/scripts/snapshot-sqlite.py"},disposition="required")])
         baseline={**spec,"source_identity":source,"spec_sha256":a.digest(spec),

@@ -63,7 +63,7 @@ def _machine_digest(machine, generation):
 
 def _identity(bundle, runtime):
     require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and sys.dont_write_bytecode)
-    require(socket.gethostname().split(".", 1)[0] == bundle["review"]["box_id"] == "gway-001")
+    require(socket.gethostname().split(".", 1)[0] == bundle["review"]["box_id"] == runtime.card.media.local_node())
     spec = bundle["custody"]
     machine = _trusted_bytes(Path("/etc/machine-id"), runtime.card)
     # Generation evidence identifies the logical machine independent of the
@@ -75,6 +75,12 @@ def _identity(bundle, runtime):
     for name in RECOVERY_RUNTIME_FILES:
         data = _trusted_bytes(directory / name, runtime.card)
         manifest[name] = hashlib.sha256(data).hexdigest()
+    if "fleet" in bundle:
+        for key in ("recovery-fleet","recovery_discovery","recovery_providers"):
+            name = "scripts/"+key+".py"
+            data = _trusted_bytes(directory / name, runtime.card)
+            manifest[name] = hashlib.sha256(data).hexdigest()
+            require(manifest[name] == bundle["fleet"]["tools"][key])
     raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
     require(hashlib.sha256(raw).hexdigest() == spec["runtime_manifest_sha256"])
     for name, digest in bundle["provider_components"].items():
