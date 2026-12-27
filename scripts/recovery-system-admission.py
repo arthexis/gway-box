@@ -342,6 +342,21 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
             raise error
 
 
+# Only isolated, low-rate paging is eligible for one additional measurement.
+# 64 KiB/s includes one 64 KiB page or sixteen 4 KiB pages per second.
+PAGING_CONFIRM_BYTES_PER_SECOND = 64 * 1024
+PAGING_HEADROOM = 512 * 1024**2
+
+
+def _small_paging_burst(exc):
+    if isinstance(exc, PagingDeferred) and exc.counters[0]:
+        return False  # A major fault rate violation still pauses immediately.
+    delta = exc.sample
+    pages = delta["pswpin"] + delta["pswpout"] + delta["pgscan_direct"]
+    return (pages * os.sysconf("SC_PAGE_SIZE") * 1_000_000
+            <= PAGING_CONFIRM_BYTES_PER_SECOND * delta["sample_us"])
+
+
 class ActivityGuard:
     """Explicit independent alternative for hosts without enabled PSI.
 
@@ -413,6 +428,15 @@ class ActivityGuard:
             # Verify continuity without treating a long-window average as
             # evidence about current activity.
             _activity_delta(old,sample,elapsed,self.limits,continuity_only=True)
+        self._window(now, sample, read, required, clock, sleep)
+
+    def confirm(self, read, staging_device, clock, sleep):
+        # Start at the rejected observation itself so the two intervals
+        # are contiguous. Only a completely clear window can admit work.
+        required = {(os.major(d), os.minor(d)) for d in (staging_device, os.stat("/").st_dev)}
+        self._window(*self.rejected, read, required, clock, sleep)
+
+    def _window(self, now, sample, read, required, clock, sleep):
         sleep(1.05)
         later,new=self._sample(read,clock,required)
         if later-now<1:
@@ -531,14 +555,45 @@ class ResourceBudget:
         current = (info.st_dev, info.st_ino)
         if binding is not None and current != binding:
             raise Deferred("private staging binding changed")
-        if _memory(read("/proc/meminfo")) < self.min_memory:
-            raise Deferred("available memory below reviewed bound")
+
+        def check_capacity():
+            fs = statvfs(directory)
+            available_bytes = fs.f_bavail * fs.f_frsize
+            available_inodes = fs.f_favail
+            if (fs.f_frsize <= 0 or available_bytes < self.reserve_bytes + (self.required_bytes if initial else 0)
+                    or available_inodes < self.reserve_inodes + (self.required_inodes if initial else 0)):
+                raise Deferred("measured staging capacity below reviewed bound")
+            after = directory.lstat()
+            if (after.st_dev, after.st_ino) != current:
+                raise Deferred("private staging binding changed")
+
+        def check_memory():
+            available = _memory(read("/proc/meminfo"))
+            if available < self.min_memory:
+                raise Deferred("available memory below reviewed bound")
+            return available
+
+        available = check_memory()
         pressure = None
         try:
             if self.activity is not None:
-                self.activity.observe(read,info.st_dev,clock=clock,sleep=sleep)
-                if _memory(read("/proc/meminfo")) < self.min_memory:
-                    raise Deferred("available memory below reviewed bound")
+                recovering = self.activity.rejected is not None
+                try:
+                    self.activity.observe(read, info.st_dev, clock=clock, sleep=sleep)
+                except (PagingDeferred, SwapReadDeferred) as burst:
+                    # During a pause, require the usual fresh clear sample.
+                    # Keep hard failures and higher rates immediate.
+                    floor = self.min_memory + PAGING_HEADROOM
+                    if (recovering or available < floor or not _small_paging_burst(burst)
+                            or check_memory() < floor):
+                        raise
+                    check_capacity()
+                    self.activity.confirm(read, info.st_dev, clock, sleep)
+                    if check_memory() < floor:
+                        self.activity.rejected = self.activity.last
+                        raise
+                else:
+                    check_memory()
             else:
                 for resource, limits in self.limits.items():
                     observed = _pressure(read("/proc/pressure/" + resource))
@@ -557,15 +612,7 @@ class ResourceBudget:
                 pressure.sample["swap_used_bytes"] = (int(swap["SwapTotal"])-int(swap["SwapFree"]))*1024
             if available < self.min_memory:
                 raise Deferred("available memory below reviewed bound") from None
-        fs = statvfs(directory)
-        available_bytes = fs.f_bavail * fs.f_frsize
-        available_inodes = fs.f_favail
-        if (fs.f_frsize <= 0 or available_bytes < self.reserve_bytes + (self.required_bytes if initial else 0)
-                or available_inodes < self.reserve_inodes + (self.required_inodes if initial else 0)):
-            raise Deferred("measured staging capacity below reviewed bound")
-        after = directory.lstat()
-        if (after.st_dev, after.st_ino) != current:
-            raise Deferred("private staging binding changed")
+        check_capacity()
         if pressure is not None:
             raise pressure
         return {"resource_pressure_clear": True, "private_staging_storage_verified": True,

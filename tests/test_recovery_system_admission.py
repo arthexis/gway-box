@@ -164,6 +164,101 @@ class ActivityTests(unittest.TestCase):
         return self.budget.observe(self.stage,read=self.read,statvfs=lambda _:self.fs,
                  clock=lambda:self.t,sleep=self.advance,**kw)
 
+    def paging_windows(self, windows, *, spare=system.PAGING_HEADROOM):
+        # High swap occupancy is deliberately constant across all samples.
+        self.budget.min_memory = 1024**3
+        self.available = self.budget.min_memory + spare
+        read = self.read
+        def synthetic(path):
+            if path == "/proc/meminfo":
+                return (f"MemAvailable: {self.available // 1024} kB\n"
+                        "SwapTotal: 4194304 kB\nSwapFree: 996147 kB\n")
+            return read(path)
+        self.read = synthetic
+        self.windows = 0
+        def advance():
+            row = windows[self.windows]
+            self.windows += 1
+            if callable(row):
+                row()
+            else:
+                for name, delta in row.items():
+                    self.vm[name] += delta
+        self.advance_hook = advance
+
+    def test_spare_ram_isolated_activity_needs_one_clear_confirmation(self):
+        self.paging_windows([{"pswpin": 1}, {}, {"pswpout": 1}, {}, {"pgscan_direct": 1}, {}, {}])
+        for windows in (2, 4, 6, 7):
+            self.t += 15
+            self.assertTrue(self.observe()["resource_pressure_clear"])
+            self.assertEqual(self.windows, windows)
+            self.assertIsNone(self.budget.activity.rejected)
+
+    def test_two_adjacent_breaches_pause_and_recovery_requires_clear_sample(self):
+        self.paging_windows([{"pswpin": 1}, {"pgscan_direct": 1}, {"pswpout": 1}, {}])
+        with self.assertRaises(system.PagingDeferred) as error:
+            self.observe()
+        self.assertEqual(system.pressure_sample(error.exception)["reason"], "pgscan_direct")
+        self.assertEqual(self.windows, 2)
+        self.t += 1
+        with self.assertRaises(system.PagingDeferred):
+            self.observe()
+        self.assertEqual(self.windows, 3)
+        self.t += 2
+        self.assertTrue(self.observe()["resource_pressure_clear"])
+
+    def test_rate_uses_kernel_page_size(self):
+        with patch.object(system.os, "sysconf", return_value=65536):
+            self.paging_windows([{"pswpin": 1}, {}, {"pswpin": 2}])
+            self.assertTrue(self.observe()["resource_pressure_clear"])
+            self.t += 15
+            with self.assertRaises(system.SwapReadDeferred):
+                self.observe()
+            self.assertEqual(self.windows, 3)
+
+    def test_no_confirmation_without_spare_ram(self):
+        self.paging_windows([{"pswpout": 1}], spare=system.PAGING_HEADROOM - 1024)
+        with self.assertRaises(system.PagingDeferred):
+            self.observe()
+
+    def test_confirmation_requires_headroom_throughout(self):
+        self.paging_windows([{"pswpin": 1}, lambda: setattr(self, "available", self.available-1024)])
+        with self.assertRaises(system.SwapReadDeferred):
+            self.observe()
+        self.assertIsNotNone(self.budget.activity.rejected)
+
+    def test_confirmation_cannot_bypass_memory_floor(self):
+        self.paging_windows([{"pswpin": 1}, lambda: setattr(self, "available", 0)])
+        with self.assertRaisesRegex(system.Deferred, "available memory") as error:
+            self.observe()
+        self.assertNotIsInstance(error.exception, system.LoadPressure)
+
+    def test_high_combined_rate_or_major_faults_pause_immediately(self):
+        self.paging_windows([{"pswpin": 9, "pswpout": 8, "pgscan_direct": 1}])
+        with patch.object(system.os, "sysconf", return_value=4096):
+            with self.assertRaises(system.PagingDeferred):
+                self.observe()
+        self.assertEqual(self.windows, 1)
+        self.budget.activity = system.ActivityGuard(self.limits)
+        self.paging_windows([{"pgmajfault": 6, "pswpin": 1}])
+        with self.assertRaises(system.PagingDeferred):
+            self.observe()
+
+    def test_capacity_precedes_confirmation(self):
+        self.paging_windows([{"pswpin": 1}])
+        self.fs.f_favail = 0
+        with self.assertRaisesRegex(system.Deferred, "capacity"):
+            self.observe()
+
+    def test_confirmation_rejects_counter_reset_and_new_disk_pressure(self):
+        self.paging_windows([{"pswpin": 1}, {"pswpin": -1}])
+        with self.assertRaisesRegex(system.Deferred, "counter reset"):
+            self.observe()
+        self.budget.activity = system.ActivityGuard(self.limits)
+        self.paging_windows([{"pswpin": 1}, lambda: setattr(self, "disk_busy", 10000)])
+        with self.assertRaisesRegex(system.LoadPressure, "block activity"):
+            self.observe()
+
     def test_explicit_alternative_without_psi(self):
         first=self.observe(initial=True)
         self.assertEqual(first["pressure_mode"],"activity")
