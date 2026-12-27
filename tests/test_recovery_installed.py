@@ -385,6 +385,21 @@ class InstalledTests(unittest.TestCase):
                                       ("start", sf.service), ("start", sf.trigger)])
         self.assertNotIn("write", self.f.events)
 
+    def test_persistent_load_after_stop_restores_services(self):
+        sf=self.manager()
+        self.configure_reports(sf)
+        class Pressure(fixture.Budget):
+            def observe(self,*args,**kwargs):
+                if ("stop",sf.service) in sf.effects and ("start",sf.service) not in sf.effects:
+                    raise installed.coordinator.system.PagingDeferred(False,True,False,True)
+                return super().observe(*args,**kwargs)
+        self.f.kw["budget_factory"]=Pressure
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.assertEqual(sf.effects,[("stop",sf.trigger),("stop",sf.service),
+                                     ("start",sf.service),("start",sf.trigger)])
+        self.assertNotIn("write",self.f.events)
+
     def test_pressure_loss_restores_without_backup_completion(self):
         sf=self.manager()
         self.configure_reports(sf)
@@ -565,6 +580,7 @@ class AdmissionReceipts(unittest.TestCase):
         for error, reason in (
                 (c.system.SwapReadDeferred("swap reads exceed reviewed bound"), "swap-read-pressure"),
                 (c.system.Deferred("memory paging activity exceeds reviewed bound"), "paging-pressure"),
+                (c.system.PagingDeferred(True,True,False,True), "paging-pgmajfault-pgscan-direct-pswpout"),
                 (ValueError("/private/selector"), "unclassified-failure")):
             def transaction(*, episode):
                 episode.phase_name = "admission"

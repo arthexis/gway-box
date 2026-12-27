@@ -27,11 +27,22 @@ class Deferred(ValueError):
     pass
 
 
-class SwapReadDeferred(Deferred):
+class LoadPressure(Deferred):
+    """A valid observation exceeded a load limit. Never an identity or capacity error."""
+
+
+class PagingDeferred(LoadPressure):
+    """Record all simultaneous limit violations without exporting process data."""
+    def __init__(self, faults, reclaim, reads, writes):
+        super().__init__("memory paging activity exceeds reviewed bound")
+        self.counters = (faults, reclaim, reads, writes)
+
+
+class SwapReadDeferred(LoadPressure):
     """Only swap reads exceeded their limit. No swap writes or direct reclaim."""
 
 
-class AggregateCPUDeferred(Deferred):
+class AggregateCPUDeferred(LoadPressure):
     """The reviewed whole-node CPU activity bound was exceeded."""
 
 
@@ -278,7 +289,7 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
             wait=100*change[4]/total
             # A core blocked on I/O is still independent pressure.
             if wait>limits["cpu_iowait_pct"]:
-                raise Deferred("CPU I/O wait exceeds reviewed bound")
+                raise LoadPressure("CPU I/O wait exceeds reviewed bound")
     # Busy time is a whole-node capacity observation, not an individual
     # core veto. Weight by real counter advancement, not the mean of ratios.
     if elapsed>=1 and not continuity_only and 100*busy_ticks>limits["cpu_busy_pct"]*total_ticks:
@@ -293,15 +304,16 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
             raise Deferred("block activity counter reset")
         if elapsed>=1 and not continuity_only and (busy/(elapsed*10)>limits["disk_busy_pct"]
                 or weighted/(elapsed*1000)>limits["disk_queue"]):
-            raise Deferred("block activity exceeds reviewed bound")
+            raise LoadPressure("block activity exceeds reviewed bound")
     if elapsed>=1 and not continuity_only:
-        if (delta["pgmajfault"]/elapsed>limits["major_faults_per_second"]
-                or delta["pgscan_direct"]/elapsed>limits["direct_reclaim_pages_per_second"]):
-            raise Deferred("memory paging activity exceeds reviewed bound")
-        if (delta["pswpin"]+delta["pswpout"])/elapsed>limits["swap_pages_per_second"]:
-            if not delta["pswpout"] and not delta["pgscan_direct"]:
-                raise SwapReadDeferred("swap reads exceed reviewed bound")
-            raise Deferred("memory paging activity exceeds reviewed bound")
+        faults = delta["pgmajfault"]/elapsed > limits["major_faults_per_second"]
+        reclaim = delta["pgscan_direct"]/elapsed > limits["direct_reclaim_pages_per_second"]
+        swap = (delta["pswpin"]+delta["pswpout"])/elapsed > limits["swap_pages_per_second"]
+        if swap and not (reclaim or faults or delta["pswpout"] or delta["pgscan_direct"]):
+            raise SwapReadDeferred("swap reads exceed reviewed bound")
+        if faults or reclaim or swap:
+            raise PagingDeferred(faults, reclaim, swap and delta["pswpin"] > 0,
+                                 swap and delta["pswpout"] > 0)
 
 
 class ActivityGuard:
@@ -338,7 +350,12 @@ class ActivityGuard:
         if (tasks["procs_running"]/len(cpus)>self.limits["runnable_per_cpu"]
                 or tasks["procs_blocked"]>self.limits["blocked_tasks"]
                 or any(v[0]>self.limits["disk_queue"] for v in disks.values())):
-            raise Deferred("instantaneous activity exceeds reviewed bound")
+            previous = self.rejected or self.last
+            if previous is not None:
+                then, old = previous
+                _activity_delta(old,result,end-then,self.limits,continuity_only=True)
+            self.rejected=(end,result)
+            raise LoadPressure("instantaneous activity exceeds reviewed bound")
         return end,result
 
     def observe(self,read,staging_device,*,clock=time.monotonic,sleep=time.sleep):
@@ -360,7 +377,7 @@ class ActivityGuard:
             if elapsed<=3:
                 try:
                     _activity_delta(old,sample,elapsed,self.limits)
-                except SwapReadDeferred:
+                except LoadPressure:
                     self.rejected=(now,sample)
                     raise
                 if elapsed>=1:
@@ -376,7 +393,7 @@ class ActivityGuard:
             raise Deferred("kernel activity sample too short")
         try:
             _activity_delta(sample,new,later-now,self.limits)
-        except SwapReadDeferred:
+        except LoadPressure:
             self.rejected=(later,new)
             raise
         self.rejected=None
@@ -490,16 +507,24 @@ class ResourceBudget:
             raise Deferred("private staging binding changed")
         if _memory(read("/proc/meminfo")) < self.min_memory:
             raise Deferred("available memory below reviewed bound")
-        if self.activity is not None:
-            self.activity.observe(read,info.st_dev,clock=clock,sleep=sleep)
+        pressure = None
+        try:
+            if self.activity is not None:
+                self.activity.observe(read,info.st_dev,clock=clock,sleep=sleep)
+                if _memory(read("/proc/meminfo")) < self.min_memory:
+                    raise Deferred("available memory below reviewed bound")
+            else:
+                for resource, limits in self.limits.items():
+                    observed = _pressure(read("/proc/pressure/" + resource))
+                    for kind, maximum in limits.items():
+                        if kind not in observed:
+                            raise Deferred("pressure observation incomplete")
+                        if observed[kind]["avg10"] > maximum:
+                            raise LoadPressure("resource pressure exceeds reviewed bound")
+        except LoadPressure as exc:
+            pressure = exc
             if _memory(read("/proc/meminfo")) < self.min_memory:
-                raise Deferred("available memory below reviewed bound")
-        else:
-            for resource, limits in self.limits.items():
-                observed = _pressure(read("/proc/pressure/" + resource))
-                for kind, maximum in limits.items():
-                    if kind not in observed or observed[kind]["avg10"] > maximum:
-                        raise Deferred("resource pressure exceeds reviewed bound")
+                raise Deferred("available memory below reviewed bound") from None
         fs = statvfs(directory)
         available_bytes = fs.f_bavail * fs.f_frsize
         available_inodes = fs.f_favail
@@ -509,6 +534,8 @@ class ResourceBudget:
         after = directory.lstat()
         if (after.st_dev, after.st_ino) != current:
             raise Deferred("private staging binding changed")
+        if pressure is not None:
+            raise pressure
         return {"resource_pressure_clear": True, "private_staging_storage_verified": True,
                 "pressure_mode":self.pressure_mode,
                 "staging_binding": current, "initial_budget_verified": initial,

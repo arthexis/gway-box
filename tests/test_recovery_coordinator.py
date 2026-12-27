@@ -336,6 +336,47 @@ class IntegrationTests(unittest.TestCase):
             return original(*args,**kwargs)
         return parent,builder
 
+    def test_transient_pressure_resumes_the_same_base(self):
+        parent,builder=self.enable_autonomous_base()
+        events=self.events
+        class Cold(Budget):
+            def observe(self,*args,**kwargs):
+                if "base-build" in events and "cold" not in events:
+                    events.append("cold")
+                    raise c.system.PagingDeferred(True,False,False,False)
+                return super().observe(*args,**kwargs)
+        self.kw["budget_factory"]=Cold
+        with patch.object(c.assembly.base_capture,"build",side_effect=builder) as build:
+            result=self.run_fixture()
+        self.assertEqual(events.count("cold"),1)
+        self.assertEqual(build.call_count,1)
+        self.assertEqual(events.count("write"),1)
+        self.assertEqual(result["status"],"candidate-offline-verified")
+        self.assertTrue((self.workspace/("attempt-"+self.review["request_id"])/"generated-base.json").is_file())
+
+    def test_sustained_pressure_stops_at_deadline_and_rechecks_identity(self):
+        from unittest.mock import Mock
+        now=[0.]
+        waits=[]
+        def sleep(delay):
+            waits.append(delay)
+            now[0]+=delay
+        for cause in (c.system.LoadPressure("block activity exceeds reviewed bound"),
+                      c.system.AggregateCPUDeferred("cpu"),
+                      c.system.PagingDeferred(False,True,False,True)):
+            waits.clear()
+            now[0]=0.
+            budget=Mock()
+            budget.observe.side_effect=cause
+            validate=Mock()
+            with self.assertRaises(type(cause)):
+                c._paced_sample(budget,".",30,validate,clock=lambda:now[0],sleep=sleep)
+            self.assertEqual(waits,[1,2,4,8,10])
+            self.assertEqual(validate.call_count,len(waits))
+            validate.side_effect=ValueError("lost custody")
+            with self.assertRaisesRegex(ValueError,"lost custody"):
+                c._paced_sample(budget,".",50,validate,clock=lambda:now[0],sleep=sleep)
+
     def test_autonomous_base_generated_within_one_transaction(self):
         parent,builder=self.enable_autonomous_base()
         def checked_build(*args, **kwargs):

@@ -93,7 +93,7 @@ def _rsync(args, guard, deadline):
     # The verification output is captured to a bounded local temporary file,
     # never reported verbatim (source names can be private).
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        with subprocess.Popen(["/usr/bin/rsync", *args], stdin=subprocess.DEVNULL,
+        with subprocess.Popen(["/usr/bin/nice", "-n", "10", "/usr/bin/rsync", *args], stdin=subprocess.DEVNULL,
                               stdout=out, stderr=err,
                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
             try:
@@ -441,8 +441,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if info.st_size<16 or (info.st_size%512 and item.suffix.lower() not in (".db",".sqlite",".sqlite3")):
             return False
         fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC)
-        with os.fdopen(fd,"rb") as stream:
+        with os.fdopen(fd,"rb",buffering=0) as stream:
             require(os.path.samestat(os.fstat(stream.fileno()),info),"base source identity changed")
+            os.posix_fadvise(fd,0,16,os.POSIX_FADV_RANDOM)
             return stream.read(16)==b"SQLite format 3\0"
     def verify_link(item,relative):
         target=os.readlink(item)
@@ -455,29 +456,40 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         exact={Path(p) for p in root_excluded if not p.endswith("/*")}
         contents={Path(p[:-2]) for p in root_excluded if p.endswith("/*")}
         last=0.0
-        def error(exc):raise Deferred("source traversal unavailable") from exc
-        for directory,dirs,files in os.walk(src,topdown=True,followlinks=False,onerror=error):
-            require(time.monotonic()<deadline,"base capture deadline exceeded")
+        # Stream directory entries instead of retaining every filename in a
+        # wide directory. Keep only pending directories and the SQLite set.
+        pending=[src]
+        while pending:
+            directory=pending.pop()
+            relative=directory.relative_to(src)
             if time.monotonic()-last>=5:
                 _check(guard,deadline)
                 last=time.monotonic()
-            relative=Path(directory).relative_to(src)
-            dirs[:]=[name for name in dirs if relative/name not in exact
-                     and relative/name not in contents and (Path(directory)/name).lstat().st_dev==dev]
-            for name in dirs:
-                item=Path(directory)/name
-                if item.is_symlink():verify_link(item,relative/name)
-            for name in files:
-                rel=relative/name
-                if rel in exact:continue
-                item=Path(directory)/name
-                info=item.lstat()
-                require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
-                        "unclassified special object in base capture")
-                if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
-                if stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info):
-                    native.add(rel)
-                    require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
+            require(time.monotonic()<deadline,"base capture deadline exceeded")
+            fd=os.open(directory,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC)
+            try:
+                require(os.fstat(fd).st_dev==dev,"base source identity changed")
+                with os.scandir(fd) as entries:
+                    for index,entry in enumerate(entries,1):
+                        if index%256==0 and time.monotonic()-last>=5:
+                            _check(guard,deadline)
+                            last=time.monotonic()
+                        rel=relative/entry.name
+                        if rel in exact:continue
+                        item=directory/entry.name
+                        info=entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            if rel not in contents and info.st_dev==dev:
+                                pending.append(item)
+                            continue
+                        require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
+                                "unclassified special object in base capture")
+                        if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
+                        if stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info):
+                            native.add(rel)
+                            require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
+            finally:
+                os.close(fd)
     scan_specials(source_root)
     for rel in native:
         root_excluded.add(str(rel))
