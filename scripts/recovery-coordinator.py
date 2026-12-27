@@ -139,9 +139,29 @@ def restoration_binding(review, dispatch_sha256):
             "review_sha256":digest(review),"owner_runtime_sha256":review["owner_runtime_sha256"]}
 
 
+def _admission_sample(budget, workspace, deadline, *, clock=time.monotonic,
+                      sleep=time.sleep, **options):
+    """A read from swap may warm a cold process. Require a fresh clean window.
+
+    Never repeat a capture or an effect. Preserve the previous sample so the
+    guard still checks continuity across the gap before measuring again.
+    """
+    for attempt in range(3):
+        try:
+            result = budget.observe(workspace, **options)
+        except system.SwapReadDeferred:
+            if attempt == 2 or clock() + 5.2 >= deadline:
+                raise
+            sleep(3.1)
+            continue
+        if clock() >= deadline:
+            raise Deferred("reviewed run window ended")
+        return result
+
+
 def _initial_budget(budget, workspace, *, deadline, window_open,
                     clock=time.monotonic, sleep=time.sleep):
-    """Wait only for transient aggregate CPU, before any owner/media effects.
+    """Wait for transient aggregate CPU or isolated swap reads, before any owner/media effects.
 
     Keep the original reviewed deadline and all other budget checks; no
     alternative pressure policy, threshold changes, or retry of a run.
@@ -152,7 +172,7 @@ def _initial_budget(budget, workspace, *, deadline, window_open,
         if not window_open() or clock() >= deadline:
             raise Deferred("reviewed run window ended")
         try:
-            result = budget.observe(workspace, initial=True)
+            result = _admission_sample(budget, workspace, deadline, clock=clock, sleep=sleep, initial=True)
         except system.AggregateCPUDeferred:
             # Two seconds plus the full measured sample (including both
             # bounded snapshot reads) must fit in the remaining interval.
@@ -173,6 +193,8 @@ def _execute(**kwargs):
     try:
         result = _transaction(episode=episode, **kwargs)
     except BaseException as exc:
+        # Retain the original phase for the redacted installed CLI receipt.
+        failure_phase = getattr(episode, "phase_name", None)  # read from traceback
         episode.finish("failed" if isinstance(exc, Exception) else "interrupted")
         raise
     episode.finish("verified" if result["status"] == "candidate-offline-verified"
@@ -319,13 +341,15 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
     with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
+        maintenance = False
         def check():
             supervisor.remaining(deadline)
             if not opening<=datetime.now(timezone.utc)<closing:
                 raise Deferred("reviewed run window ended")
             _proof(packages,{},("root_package_lock_held",))
             value=_proof(root,root_pins,root_flags)
-            measured=budget.observe(workspace,binding=workspace_binding)
+            measured=(budget.observe(workspace,binding=workspace_binding) if maintenance else
+                      _admission_sample(budget,workspace,deadline,binding=workspace_binding))
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
             return value
@@ -375,7 +399,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 raise Deferred("autonomous base and selected staging capacity unavailable")
             def base_guard():
                 unmounted()
-                measured=budget.observe(workspace,binding=workspace_binding,initial=True)
+                measured=_admission_sample(budget,workspace,deadline,binding=workspace_binding,initial=True)
                 current=os.statvfs(workspace)
                 return (measured.get("initial_budget_verified") is True
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
@@ -410,13 +434,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             projection=budget.verify_projection(bindings,base,workspace,consume_base=True)
         else:
             projection=budget.verify_projection(bindings,base,workspace)
-        measured=budget.observe(workspace,binding=workspace_binding,initial=True)
+        measured=_admission_sample(budget,workspace,deadline,binding=workspace_binding,initial=True)
         if (projection.get("projection_verified") is not True
                 or any(measured.get(k) is not True for k in ("initial_budget_verified",
                          "resource_pressure_clear","private_staging_storage_verified"))):
             raise Deferred("staging generation projection unavailable")
         unmounted()
         ledger.require_available(request)
+        maintenance = True
         token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)

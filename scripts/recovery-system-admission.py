@@ -27,6 +27,10 @@ class Deferred(ValueError):
     pass
 
 
+class SwapReadDeferred(Deferred):
+    """Only swap reads exceeded their limit. No swap writes or direct reclaim."""
+
+
 class AggregateCPUDeferred(Deferred):
     """The reviewed whole-node CPU activity bound was exceeded."""
 
@@ -282,10 +286,6 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
     delta={k:next_vm[k]-v for k,v in vm.items()}
     if any(v<0 for v in delta.values()):
         raise Deferred("memory activity counter reset")
-    if elapsed>=1 and not continuity_only and (delta["pgmajfault"]/elapsed>limits["major_faults_per_second"]
-            or (delta["pswpin"]+delta["pswpout"])/elapsed>limits["swap_pages_per_second"]
-            or delta["pgscan_direct"]/elapsed>limits["direct_reclaim_pages_per_second"]):
-        raise Deferred("memory paging activity exceeds reviewed bound")
     for key,old in disks.items():
         new=next_disks[key]
         busy,weighted=new[1]-old[1],new[2]-old[2]
@@ -294,6 +294,14 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
         if elapsed>=1 and not continuity_only and (busy/(elapsed*10)>limits["disk_busy_pct"]
                 or weighted/(elapsed*1000)>limits["disk_queue"]):
             raise Deferred("block activity exceeds reviewed bound")
+    if elapsed>=1 and not continuity_only:
+        if (delta["pgmajfault"]/elapsed>limits["major_faults_per_second"]
+                or delta["pgscan_direct"]/elapsed>limits["direct_reclaim_pages_per_second"]):
+            raise Deferred("memory paging activity exceeds reviewed bound")
+        if (delta["pswpin"]+delta["pswpout"])/elapsed>limits["swap_pages_per_second"]:
+            if not delta["pswpout"] and not delta["pgscan_direct"]:
+                raise SwapReadDeferred("swap reads exceed reviewed bound")
+            raise Deferred("memory paging activity exceeds reviewed bound")
 
 
 class ActivityGuard:

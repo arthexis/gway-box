@@ -1352,6 +1352,20 @@ def plan(pin):
     return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
 
 def public_reason(exc):
+    """Only disclose fixed phase and reason tokens, never exception text."""
+    reason = _reason(exc)
+    trace = exc.__traceback__
+    while trace:
+        frame = trace.tb_frame
+        if frame.f_code is coordinator._execute.__code__:
+            phase = frame.f_locals.get("failure_phase")
+            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline"):
+                return reason + "-phase-" + phase
+        trace = trace.tb_next
+    return reason
+
+
+def _reason(exc):
     # Only fixed codes and bounded numeric locators cross the private
     # provider boundary. Never emit the selector or ID.
     bridge = coordinator.bridge
@@ -1382,7 +1396,21 @@ def public_reason(exc):
     if isinstance(exc, coordinator.system.AggregateCPUDeferred):
         return "installed-recovery-aggregate-cpu-pressure"
     if isinstance(exc, (Deferred, ValueError, coordinator.system.Deferred, selected.Deferred)) and len(exc.args)==1 and type(exc.args[0]) is str:
-        codes={"no unique enrolled card":"wrong-target",
+        codes={"swap reads exceed reviewed bound":"swap-read-pressure",
+               "memory paging activity exceeds reviewed bound":"paging-pressure",
+               "block activity exceeds reviewed bound":"block-pressure",
+               "instantaneous activity exceeds reviewed bound":"instantaneous-pressure",
+               "CPU I/O wait exceeds reviewed bound":"cpu-io-pressure",
+               "kernel activity topology changed":"activity-topology-changed",
+               "kernel activity snapshot too slow":"activity-sample-timeout",
+               "offline filesystem check not clean":"filesystem-check-failed",
+               "offline device binding changed":"device-binding-changed",
+               "live recovery authority unavailable":"authority-unavailable",
+               "unclassified special object in base capture":"base-unclassified-special",
+               "runtime IPC became durable file":"ipc-type-changed",
+               "runtime IPC parent changed":"ipc-parent-changed",
+               "autonomous base and selected staging capacity unavailable":"base-capacity",
+               "no unique enrolled card":"wrong-target",
                "package manager busy":"package-lock-busy",
                "package locks no longer held":"package-lock-lost",
                "resource pressure exceeds reviewed bound":"resource-pressure",
@@ -1405,10 +1433,16 @@ def public_reason(exc):
             return "installed-recovery-"+codes[exc.args[0]]
     # Classify failures from the pinned legacy and migrated site without
     # exposing exception text, paths, source lines or local variables.
-    reason='unavailable-or-unreconciled'
+    reason='unclassified-failure'
     trace=exc.__traceback__
     while trace:
         code=trace.tb_frame.f_code
+        if code.co_filename==str(COMPONENTS/"root.py"):
+            reason = {"_power":"board-health", "_identity":"runtime-identity",
+                      "_client_only":"postgres-client"}.get(code.co_name, "root-evidence-unavailable")
+        if code.co_filename==str(COMPONENTS/"media.py"):
+            reason = {"_namespaces":"media-namespace", "_probe":"partition-probe",
+                      "_check_capacity":"target-capacity"}.get(code.co_name, "media-custody-unavailable")
         if code.co_filename==str(COMPONENTS/"site.py"):
             if code.co_name=="verify_services":
                 return "installed-recovery-service-observation-failed"

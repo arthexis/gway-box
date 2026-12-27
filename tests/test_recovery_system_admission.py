@@ -211,6 +211,27 @@ class ActivityTests(unittest.TestCase):
             system._activity_delta(before, after((0,0,0,80,20,0,0,0),
                                                  (0,0,0,100,0,0,0,0)), 1.05, self.limits)
 
+    def test_only_isolated_swap_reads_are_eligible_for_resampling(self):
+        def cold():
+            self.vm["pswpin"] += 1
+        self.advance_hook = cold
+        with self.assertRaises(system.SwapReadDeferred):
+            self.observe(initial=True)
+        for key in ("pswpout", "pgscan_direct", "pgmajfault"):
+            def combined():
+                cold()
+                self.vm[key] += 10
+            self.advance_hook = combined
+            with self.assertRaises(system.Deferred) as failure:
+                self.observe(initial=True)
+            self.assertNotIsInstance(failure.exception, system.SwapReadDeferred)
+        def busy_disk():
+            cold()
+            self.disk_weight += 100000
+        self.advance_hook = busy_disk
+        with self.assertRaisesRegex(system.Deferred, "block activity"):
+            self.observe(initial=True)
+
     def test_paging_disk_and_blocked_tasks(self):
         self.advance_hook=lambda:self.vm.__setitem__("pswpout",1)
         with self.assertRaises(system.Deferred): self.observe(initial=True)
