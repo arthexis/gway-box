@@ -533,10 +533,19 @@ class IntegrationTests(unittest.TestCase):
                 proof.started=True
                 self.events.append("prepare-target")
             proof.prepare_disposable=prepare
+            proof.transfer_identity=lambda: [["8:0",1048576,1]]
             proof.copy_boundary=lambda: fault!="mount"
             proof.copy_health=proof.copy_boundary
             self.root_proof.copy_health=lambda: True
-            def capacity():
+            def resume(pin,check,limit):
+                check()
+                old = self.workspace/("attempt-"+self.resume_from)/"assembly"
+                proof.target_root.rmdir()
+                (old/"root").rename(proof.target_root)
+                proof.started=True
+                self.events.append("prepare-target")
+            proof.prepare_resume=resume
+            def capacity(retained=None):
                 if fault=="capacity":
                     raise ValueError("capacity")
             proof.require_capacity=capacity
@@ -564,7 +573,10 @@ class IntegrationTests(unittest.TestCase):
             if "--dry-run" not in args:
                 src,dst=map(Path,args[-2:])
                 self.assertIn(dst,[directory/"root",directory/"firmware"])
-                shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
+                if hasattr(self,"transfer_runner"):
+                    self.transfer_runner(args,src,dst)
+                else:
+                    shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
                 self.events.append("usb")
                 if fault in (23, 24):
                     return fault, 0

@@ -529,12 +529,91 @@ def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sq
     return root_excluded, firmware_excluded, disposables
 
 
+def retain_static(root, source, excludes, previous, guard, deadline):
+    """Keep only ordinary ext4 inodes from the completed static transfer.
+
+    No database, link, boot edit, overlay or file modified after the sealed
+    interval can satisfy this check. Never follow a destination or source link.
+    Rsync still reconciles the live namespace, owner, ACLs and xattrs.
+    """
+    start = previous["start"]
+    end = previous["end"]
+    skip = {Path(p) for p in excludes if not p.endswith("/*")}
+    skip.update(Path(p[:-2]) for p in excludes if p.endswith("/*"))
+    skip.add(Path("etc/fstab"))
+    flags = os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC
+    target_device = root.stat().st_dev
+    source_device = source.stat().st_dev
+    used = count = visited = 0
+
+    def walk(dst, src, relative):
+        nonlocal used, count, visited
+        require(os.fstat(dst).st_dev == target_device,"mount changed during transfer")
+        retained = False
+        with os.scandir(dst) as entries:
+            for entry in entries:
+                visited += 1
+                if visited % 256 == 1:
+                    _check(guard,deadline)
+                rel = relative/entry.name
+                info = entry.stat(follow_symlinks=False)
+                require(info.st_dev == target_device,"mount changed during transfer")
+                original = None
+                if src is not None and rel not in skip:
+                    try:
+                        original = os.stat(entry.name,dir_fd=src,follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    if original and original.st_dev != source_device:
+                        original = None
+                if stat.S_ISDIR(info.st_mode):
+                    child = os.open(entry.name,flags,dir_fd=dst)
+                    other = None
+                    try:
+                        require(os.path.samestat(info,os.fstat(child)),"transfer directory changed")
+                        if original and stat.S_ISDIR(original.st_mode):
+                            other = os.open(entry.name,flags,dir_fd=src)
+                            require(os.path.samestat(original,os.fstat(other)),"source directory changed")
+                        keep = walk(child,other,rel)
+                    finally:
+                        os.close(child)
+                        if other is not None:
+                            os.close(other)
+                    if not keep:
+                        os.rmdir(entry.name,dir_fd=dst)
+                    retained |= keep
+                elif (original and stat.S_ISREG(info.st_mode) and stat.S_ISREG(original.st_mode)
+                      and info.st_nlink == original.st_nlink == 1
+                      and original.st_ctime_ns < start <= info.st_ctime_ns <= end
+                      and info.st_size == original.st_size and info.st_mtime_ns == original.st_mtime_ns):
+                    used += min(info.st_size,info.st_blocks*512)
+                    count += 1
+                    retained = True
+                else:
+                    os.unlink(entry.name,dir_fd=dst)
+        return retained
+
+    dst = os.open(root,flags)
+    try:
+        src = os.open(source,flags)
+        try:
+            require(target_device != source_device,"separate transfer volume required")
+            walk(dst,src,Path("."))
+        finally:
+            os.close(src)
+    finally:
+        os.close(dst)
+    _check(guard,deadline)
+    return used,count
+
+
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
-          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None):
+          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None,
+          checkpoint=None, sync_root=None, capacity=None):
     """Copy into private mounts or a reviewed legacy base, then verify.
 
-    A direct mount is always empty after explicit disposable preparation.
-    Only a separate legacy stage can resume from a pinned checkpoint.
+    A fresh direct mount is empty. Explicit restarts admit only unchanged
+    ext4 regular files after renewed custody and a sealed transfer interval.
     """
     validate(spec)
     root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
@@ -546,7 +625,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     used_bytes,used_inodes=(0,0) if on_target else partial_allocation(root,firmware,capture_pin)
     if on_target:
         _check(guard,deadline)
-        require(not any(root.iterdir()) and not any(firmware.iterdir()),"nonempty direct mount")
+        require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
+                and not any(firmware.iterdir()),"nonempty direct mount")
     require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
     for src in (source_root,source_firmware):
         require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
@@ -720,6 +800,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         root_excluded.update(str(rel)+suffix for suffix in sidecars)
     total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
     _check(guard, deadline)
+    restarting = on_target and checkpoint is not None and checkpoint.previous is not None
+    if restarting:
+        used_bytes,used_inodes = retain_static(root,source_root,root_excluded,checkpoint.previous,guard,deadline)
+        require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"],"resume capacity exceeded")
+        capacity((used_bytes,used_inodes))
     resumed=False if on_target else _make_pair(root,firmware,capture_pin)
     fs=os.statvfs(root if on_target else parent)
     require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]-used_bytes and fs.f_favail>=spec["max_inodes"]-used_inodes,
@@ -730,8 +815,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
         opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
         if on_target:
-            # Both volumes were authenticated and emptied before the first
-            # transfer. Never infer that an interrupted pair can be resumed.
+            if restarting and not fat:
+                opts.extend(("--modify-window=-1","--delete-before","--delete-excluded"))
             if fat:
                 opts[0] = "-rx"
             if progress is not None:
@@ -759,6 +844,10 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             raise TransferFailure(code, verifying=True)
         raise Deferred("base source did not stabilize within reviewed retry bound")
     copy(source_root,root,root_excluded,False)
+    if on_target and checkpoint is not None:
+        sync_root(root)
+        _check(guard,deadline)
+        checkpoint.save("root")
     if on_target and progress is not None:
         progress.phase("classify")
     # Reconcile the actual static payload: a new database introduced after
@@ -790,6 +879,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         scan_specials(root)
         require(native==known,"base SQLite inventory did not stabilize")
     copy(source_firmware,firmware,firmware_excluded,True)
+    if on_target and checkpoint is not None:
+        checkpoint.save("firmware")
     for rel in RUNTIME_DIRS:
         target=root/rel
         if rel in root_excluded:continue

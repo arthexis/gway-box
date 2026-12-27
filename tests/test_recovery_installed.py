@@ -252,7 +252,12 @@ class InstalledTests(unittest.TestCase):
                  patch.object(installed,"datetime",wraps=datetime) as clock, \
                  patch.object(fixture.c,"execute_recovery",side_effect=self.execute),redirect_stdout(output):
                 clock.now.return_value=f.now
-                code=cli.main(["backup","run-installed","--mode",mode,"--dispatch-sha256",self.pin])
+                command=["backup","run-installed","--mode",mode,"--dispatch-sha256",self.pin]
+                if getattr(self,"fixed_dispatch",None):
+                    command[-1]=self.fixed_dispatch
+                if getattr(f,"resume_from",None):
+                    command.extend(["--resume-from",f.resume_from])
+                code=cli.main(command)
                 if fault:
                     self.assertEqual(code,3)
                     result=json.loads(output.getvalue())
