@@ -27,6 +27,10 @@ class Deferred(ValueError):
     pass
 
 
+class SwapReadDeferred(Deferred):
+    """Only swap reads exceeded their limit. No swap writes or direct reclaim."""
+
+
 class AggregateCPUDeferred(Deferred):
     """The reviewed whole-node CPU activity bound was exceeded."""
 
@@ -282,10 +286,6 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
     delta={k:next_vm[k]-v for k,v in vm.items()}
     if any(v<0 for v in delta.values()):
         raise Deferred("memory activity counter reset")
-    if elapsed>=1 and not continuity_only and (delta["pgmajfault"]/elapsed>limits["major_faults_per_second"]
-            or (delta["pswpin"]+delta["pswpout"])/elapsed>limits["swap_pages_per_second"]
-            or delta["pgscan_direct"]/elapsed>limits["direct_reclaim_pages_per_second"]):
-        raise Deferred("memory paging activity exceeds reviewed bound")
     for key,old in disks.items():
         new=next_disks[key]
         busy,weighted=new[1]-old[1],new[2]-old[2]
@@ -294,6 +294,14 @@ def _activity_delta(before,after,elapsed,limits,*,continuity_only=False):
         if elapsed>=1 and not continuity_only and (busy/(elapsed*10)>limits["disk_busy_pct"]
                 or weighted/(elapsed*1000)>limits["disk_queue"]):
             raise Deferred("block activity exceeds reviewed bound")
+    if elapsed>=1 and not continuity_only:
+        if (delta["pgmajfault"]/elapsed>limits["major_faults_per_second"]
+                or delta["pgscan_direct"]/elapsed>limits["direct_reclaim_pages_per_second"]):
+            raise Deferred("memory paging activity exceeds reviewed bound")
+        if (delta["pswpin"]+delta["pswpout"])/elapsed>limits["swap_pages_per_second"]:
+            if not delta["pswpout"] and not delta["pgscan_direct"]:
+                raise SwapReadDeferred("swap reads exceed reviewed bound")
+            raise Deferred("memory paging activity exceeds reviewed bound")
 
 
 class ActivityGuard:
@@ -316,6 +324,7 @@ class ActivityGuard:
                 raise ValueError("invalid independent activity bound")
         self.limits=dict(limits)
         self.last=None
+        self.rejected=None
 
     def _sample(self,read,clock,required_devices):
         start=clock()
@@ -335,7 +344,12 @@ class ActivityGuard:
     def observe(self,read,staging_device,*,clock=time.monotonic,sleep=time.sleep):
         required={(os.major(d),os.minor(d)) for d in (staging_device,os.stat("/").st_dev)}
         now,sample=self._sample(read,clock,required)
-        if self.last is not None:
+        # A rejected sample can prove continuity only. Never use it as
+        # a recent successful observation or skip the next full interval.
+        if self.rejected is not None:
+            then,old=self.rejected
+            _activity_delta(old,sample,now-then,self.limits,continuity_only=True)
+        elif self.last is not None:
             then,old=self.last
             elapsed=now-then
             # Reject topology/counter discontinuity even for rapid rechecks.
@@ -344,7 +358,11 @@ class ActivityGuard:
             if elapsed<=0 or not math.isfinite(elapsed):
                 raise Deferred("kernel activity clock did not advance")
             if elapsed<=3:
-                _activity_delta(old,sample,elapsed,self.limits)
+                try:
+                    _activity_delta(old,sample,elapsed,self.limits)
+                except SwapReadDeferred:
+                    self.rejected=(now,sample)
+                    raise
                 if elapsed>=1:
                     self.last=(now,sample)
                 # The previous verified window is at most one second old.
@@ -356,7 +374,12 @@ class ActivityGuard:
         later,new=self._sample(read,clock,required)
         if later-now<1:
             raise Deferred("kernel activity sample too short")
-        _activity_delta(sample,new,later-now,self.limits)
+        try:
+            _activity_delta(sample,new,later-now,self.limits)
+        except SwapReadDeferred:
+            self.rejected=(later,new)
+            raise
+        self.rejected=None
         self.last=(later,new)
 
 

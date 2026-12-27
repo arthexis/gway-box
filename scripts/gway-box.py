@@ -75,7 +75,7 @@ def main(argv=None):
         except Exception as exc:
             # Do not send private selection, provider exceptions, paths,
             # device identities or partial authority into the system journal.
-            reason = "installed-recovery-unavailable-or-unreconciled"
+            reason = "installed-recovery-runtime-load-failed"
             if installed is not None:
                 reason = installed.public_reason(exc)
             print(json.dumps({"status":"deferred","reason":reason,

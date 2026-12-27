@@ -516,7 +516,7 @@ class InstalledTests(unittest.TestCase):
         for exc, reason in (
                 (installed.coordinator.system.AggregateCPUDeferred("private detail"),
                  "installed-recovery-aggregate-cpu-pressure"),
-                (ValueError("private detail"), "installed-recovery-unavailable-or-unreconciled")):
+                (ValueError("private detail"), "installed-recovery-unclassified-failure")):
             output=io.StringIO()
             with patch.object(cli,"load_script",return_value=installed), patch.object(
                     installed,"run",side_effect=exc), redirect_stdout(output):
@@ -540,6 +540,63 @@ class PrivateReadTests(unittest.TestCase):
             other=path.with_name("symlink")
             other.symlink_to(path)
             with self.assertRaises(ValueError): installed._read(other,uid=os.geteuid(),private=True)
+
+
+class AdmissionReceipts(unittest.TestCase):
+    def test_history_and_live_maintenance_are_distinct(self):
+        journal = installed.coordinator.journal
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = journal.Journal(Path(directory))
+            ledger.initialize()
+            token = ledger.reserve("previous", "maintenance")
+            with self.assertRaises(journal.Busy):
+                ledger.require_available("fresh")
+            with self.assertRaises(ValueError):
+                ledger.finish("previous", "wrong", "failed")
+            with self.assertRaises(journal.Busy):
+                ledger.require_available("fresh")
+            ledger.finish("previous", token, "failed")
+            ledger.require_available("fresh")
+            with self.assertRaises(journal.Busy):
+                ledger.require_available("previous")
+
+    def test_redacted_admission_phase_keeps_original_failure(self):
+        c = installed.coordinator
+        for error, reason in (
+                (c.system.SwapReadDeferred("swap reads exceed reviewed bound"), "swap-read-pressure"),
+                (c.system.Deferred("memory paging activity exceeds reviewed bound"), "paging-pressure"),
+                (ValueError("/private/selector"), "unclassified-failure")):
+            def transaction(*, episode):
+                episode.phase_name = "admission"
+                raise error
+            with patch.object(c, "_transaction", transaction):
+                try:
+                    c._execute()
+                except Exception as exc:
+                    self.assertIs(exc, error)
+                    self.assertEqual(installed.public_reason(exc),
+                                     "installed-recovery-"+reason+"-phase-admission")
+                else:
+                    self.fail("exception swallowed")
+
+    def test_wait_requires_fresh_pass_and_never_repeats_effects(self):
+        from unittest.mock import Mock
+        c = installed.coordinator
+        budget = Mock()
+        cold = c.system.SwapReadDeferred("swap reads exceed reviewed bound")
+        options = dict(clock=lambda: 1, sleep=Mock(), binding=(1, 2))
+        budget.observe.side_effect = [cold, {"resource_pressure_clear": True}]
+        self.assertTrue(c._admission_sample(budget, ".", 20, **options)["resource_pressure_clear"])
+        self.assertEqual(budget.observe.call_count, 2)
+        budget.observe.reset_mock()
+        budget.observe.side_effect = cold
+        with self.assertRaises(c.system.SwapReadDeferred):
+            c._admission_sample(budget, ".", 20, **options)
+        self.assertEqual(budget.observe.call_count, 3)
+        budget.observe.reset_mock()
+        with self.assertRaises(c.system.SwapReadDeferred):
+            c._admission_sample(budget, ".", 2, **options)
+        budget.observe.assert_called_once_with(".", binding=(1, 2))
 
 
 class LiveSQLiteBaseline(unittest.TestCase):
