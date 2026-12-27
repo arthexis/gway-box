@@ -179,7 +179,7 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         nonlocal snapshot
         require(row==binding and snapshot is None and proof.recheck())
         check()
-        limit = min(deadline,time.monotonic()+remaining)
+        limit = min(deadline,time.monotonic()+min(30,remaining))
         captured.mkdir(mode=0o700)
         restored.mkdir(mode=0o700)
         if db:
@@ -203,7 +203,7 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         adapter,_,path = snapshot
         require(dict(restored)=={name:path} and set(prior)==set(dependencies))
         if db:
-            adapter.timeout = deadline-time.monotonic()
+            adapter.timeout = min(30,deadline-time.monotonic())
         require(adapter.verify())
         checked = True
         return True
@@ -219,7 +219,7 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         require(destination.resolve(strict=True)==destination and destination.is_file()
                 and destination.stat().st_nlink==1 and not os.path.samefile(source,destination))
         adapter,pin,_ = snapshot
-        left = min(deadline,limit)-time.monotonic()
+        left = min(30,min(deadline,limit)-time.monotonic())
         require(left>0)
         if db:
             owner.reconcile_snapshot(destination,expected_sha256=pin,timeout=left)

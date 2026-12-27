@@ -302,9 +302,11 @@ class Installed(unittest.TestCase):
                 self.addCleanup(case.doCleanups)
                 app = case.application = InstalledOwner()
                 app.prepare(case)
-                case.run_live_cli(mode)
-                self.assertEqual(set(app.checked),{"ocpp-csms","ocpp-discover"})
-                case.doCleanups()
+                try:
+                    case.run_live_cli(mode)
+                    self.assertEqual(set(app.checked),{"ocpp-csms","ocpp-discover"})
+                finally:
+                    case.doCleanups()
 
     def test_resume(self):
         runner = restart_case.Restart()
