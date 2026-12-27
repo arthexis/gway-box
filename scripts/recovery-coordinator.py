@@ -474,6 +474,32 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 if (not opening<=datetime.now(timezone.utc)<closing
                         or early.copy_health() is not True or root.copy_health() is not True):
                     raise Deferred("unsafe live transfer")
+            if stream:
+                # Keep the continuation in the owning process. Never recreate
+                # quiescence, SQLite handles or mount authority from a pathname.
+                notices_sink = episode
+                class Checkpoints:
+                    def __getattr__(self, name):
+                        return getattr(notices_sink, name)
+
+                    def phase(self, name, total=None):
+                        notices_sink.phase(name, total)
+                        # Always let cleanup proceed after the final sync.
+                        if name == "unmount":
+                            return
+                        def validate():
+                            transfer_health()
+                            _proof(packages, {}, ("root_package_lock_held",))
+                            assembly.base_capture.verify_ipc(plan["base_capture"])
+                        validate()
+                        limit = min(deadline,time.monotonic()+6) if in_group else deadline
+                        measured = _paced_sample(budget, workspace, limit, validate,
+                            progress=notices_sink, binding=workspace_binding)
+                        if not all(measured.get(k) is True for k in
+                                   ("resource_pressure_clear","private_staging_storage_verified")):
+                            raise Deferred("checkpoint budget unavailable")
+                        validate()
+                episode = Checkpoints()
             def base_guard():
                 nonlocal next_sample
                 if stream:
@@ -762,9 +788,36 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     supervisor.remaining(deadline)
     if datetime.now(timezone.utc)>=closing:
         raise Deferred("run ended before terminal reconciliation")
+    if stream:
+        # One private inode. Publish only after the ledger commit. A crash
+        # between commit and publication can be resumed without media access.
+        seal = digest(outcome)
+        prepared = attempt/("closed-"+seal+".json")
+        supervisor.write_receipt(attempt,prepared.name,outcome)
+        ledger.finish(request,token,"completed")
+        return publish_closed(attempt, outcome)
     ledger.finish(request,token,"completed")
-    name = "copy-status.json" if stream else "completion.json"
-    return {**outcome,"receipt_sha256":supervisor.write_receipt(attempt,name,outcome)}
+    return {**outcome,"receipt_sha256":supervisor.write_receipt(attempt,"completion.json",outcome)}
+
+
+def publish_closed(attempt, outcome):
+    seal = digest(outcome)
+    prepared = attempt/("closed-"+seal+".json")
+    final = attempt/"copy-status.json"
+    fd = os.open(attempt, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = supervisor.canonical_json(outcome)
+        if not os.path.lexists(final):
+            if card._boot_file(attempt,prepared.name) != raw:
+                raise Deferred("closed checkpoint changed")
+            os.rename(prepared, final)
+        if card._boot_file(attempt,final.name) != raw:
+            raise Deferred("published status changed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return {**outcome,"receipt_sha256":seal}
 
 
 def execute_recovery(**kwargs):

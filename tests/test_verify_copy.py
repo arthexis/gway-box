@@ -102,3 +102,79 @@ class VerifyCopyTests(unittest.TestCase):
 
     def test_scheduled(self):
         self.exercise("scheduled")
+
+
+class ResumeTests(unittest.TestCase):
+    def fixture(self):
+        t = installed.InstalledTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        return t
+
+    def test_held_checkpoints_wait_without_replaying_effects(self):
+        c = fixtures.c
+        original_phase = c.notices.Episode.phase
+        original_sample = c._paced_sample
+        for mode in ("manual","scheduled"):
+            t = self.fixture()
+            stops = []
+            pending = []
+            def phase(instance, name, *args):
+                if name in ("copy","classify","firmware","database","metadata",
+                            "prepare","assemble","git","boot","flush"):
+                    pending.append(name)
+                return original_phase(instance, name, *args)
+            class Budget(fixtures.Budget):
+                def observe(self,*args,**kwargs):
+                    if pending:
+                        stops.append(pending.pop())
+                        raise c.system.LoadPressure("block activity exceeds reviewed bound")
+                    return super().observe(*args,**kwargs)
+            t.f.kw["budget_factory"] = Budget
+            def sample(*args,**kwargs):
+                kwargs["sleep"] = lambda _:None
+                return original_sample(*args,**kwargs)
+            with patch.object(c.notices.Episode,"phase",phase), patch.object(c,"_paced_sample",sample):
+                t.run_live_cli(mode)
+            self.assertEqual(stops,["copy","classify","firmware","database","metadata",
+                                    "prepare","database","assemble","boot","flush"])
+            self.assertEqual(t.f.events.count("prepare-target"),1)
+            self.assertEqual(t.f.events.count("usb"),2)
+            t.doCleanups()
+
+    def test_resume_closed_publication_once(self):
+        c = fixtures.c
+        runtime = installed.installed
+        cli = c.load("gway-box")
+        for mode in ("manual","scheduled"):
+            t = self.fixture()
+            with patch.object(c,"publish_closed",side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                t.run_live_cli(mode)
+            checkpoint, = t.f.workspace.glob("attempt-*/closed-*.json")
+            final = checkpoint.parent/"copy-status.json"
+            self.assertFalse(final.exists())
+            raw = checkpoint.read_bytes()
+            request = json.loads(raw)["request_id"]
+            events = list(t.f.events)
+            def invoke(request, expected):
+                output = io.StringIO()
+                with patch.object(cli,"load_script",return_value=runtime), \
+                     patch.object(runtime,"_installed_inputs",return_value=(t.bundle,None,None)), \
+                     patch.object(runtime,"coordinator",c), contextlib.redirect_stdout(output):
+                    code = cli.main(["backup","resume-closed","--dispatch-sha256",t.pin,"--request-id",request])
+                self.assertEqual(code,expected,output.getvalue())
+                return json.loads(output.getvalue())
+            invoke("0"*32 if request!="0"*32 else "1"*32,3)
+            checkpoint.write_bytes(c.supervisor.canonical_json({**json.loads(raw),"unmounted":False}))
+            invoke(request,3)
+            self.assertFalse(final.exists())
+            checkpoint.write_bytes(raw)
+            first = invoke(request,0)
+            before = final.stat()
+            self.assertEqual(invoke(request,0),first)
+            self.assertEqual(before.st_mtime_ns,final.stat().st_mtime_ns)
+            self.assertEqual(first["status"],"copy-completed-pending-boot")
+            self.assertEqual(raw,final.read_bytes())
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual(events,t.f.events)
+            t.doCleanups()
