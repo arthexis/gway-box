@@ -22,11 +22,30 @@ class Restart(unittest.TestCase):
         self.addCleanup(t.doCleanups)
         t.fixed_dispatch = "a"*64
         f = t.f
-        temp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        git = phase in ("git","boot","flush")
+        temp = tempfile.TemporaryDirectory(dir=None if git else "/dev/shm")
         self.addCleanup(temp.cleanup)
         src = Path(temp.name)/"source"
         shutil.copytree(f.w.root,src,symlinks=True)
         f.w.root = src
+        if git:
+            space = tempfile.TemporaryDirectory(dir="/dev/shm")
+            self.addCleanup(space.cleanup)
+            f.workspace = f.kw["workspace"] = Path(space.name)
+            t.bundle["workspace"] = space.name
+            relative = f.configure_direct_git()
+            budget = f.review["budget"]["capacity_projection"]["resources"]
+            budget["worktrees"] = dict(budget["history"])
+            original_verify = f.assembled
+            def verify(path,result):
+                if result["status"] == "direct-candidate":
+                    return (path/relative/"dirty").read_text() == "local"
+                return original_verify(path,result)
+            f.assembled = verify
+            mock = patch.object(c.card,"_target_mount",side_effect=lambda p,n,k,r:
+                (p.stat().st_dev,p.stat().st_ino) if k=="ext4" else (p.stat().st_dev+9,25))
+            mock.start()
+            self.addCleanup(mock.stop)
         if src.stat().st_dev == f.workspace.stat().st_dev:
             self.skipTest("requires two filesystems")
         (src/"probe.bin").write_bytes(b"A"*size)
@@ -87,10 +106,11 @@ class Restart(unittest.TestCase):
         (old/"stale").symlink_to(src/"probe.bin")
         f.review["request_id"]="d"*32 if f.resume_from!="d"*32 else "e"*32
         start = time.monotonic()
-        t.run_live_cli("manual")
+        t.run_live_cli("scheduled" if phase=="firmware" else "manual")
         elapsed = time.monotonic()-start
         new = f.workspace/("attempt-"+f.review["request_id"])/"assembly/root"
         self.assertEqual(transferred,[False])
+        self.assertNotEqual(f.review["request_id"],f.resume_from)
         if self.stats:
             baseline, = json.loads((Path(temp.name)/"original").read_bytes())
             self.assertGreaterEqual(baseline[1],size)
@@ -98,6 +118,8 @@ class Restart(unittest.TestCase):
             self.stats.insert(0,baseline)
         self.assertTrue(os.path.samestat(probe,(new/"probe.bin").stat()))
         self.assertEqual((new/"changed").read_bytes(),b"new")
+        if git:
+            self.assertEqual((new/relative/"dirty").read_text(),"local")
         self.assertFalse(os.path.lexists(new/"stale"))
         self.assertFalse(record.exists())
         with self.assertRaises(FileNotFoundError):
@@ -115,7 +137,7 @@ class Restart(unittest.TestCase):
         self.run_case("providers-active")
 
     def test_static_restart(self):
-        for phase in ("root","firmware","base","between-groups","providers-restored","assembly","boot","flush"):
+        for phase in ("root","firmware","base","between-groups","providers-restored","assembly","git","boot","flush"):
             with self.subTest(phase=phase):
                 self.run_case(phase,"scheduled" if phase=="base" else "manual")
 
@@ -157,6 +179,27 @@ class Restart(unittest.TestCase):
                     with self.assertRaises(c.Deferred):
                         resume().available(ledger)
                 ledger.require_active_maintenance(request)
+
+    def test_interrupted_retry_cannot_extend_the_original_transfer_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            ledger = c.journal.Journal(state)
+            ledger.initialize()
+            class Media:
+                def transfer_identity(self):
+                    return [["8:0",100,44]]
+            original = c.Transfer(state,None,"1"*32,"a"*64)
+            original.bind(Media(),ledger)
+            time.sleep(.002)
+            original.save("root")
+            with patch.object(c.os,"kill",side_effect=ProcessLookupError):
+                for previous, new in (("1","2"),("2","3")):
+                    retry = c.Transfer(state,previous*32,new*32,"a"*64)
+                    retry.available(ledger)
+                    retry.bind(Media(),ledger)
+                    self.assertEqual((retry.start,retry.end),(original.start,original.end))
+                    with self.assertRaises(c.Deferred):
+                        c.Transfer(state,previous*32,"4"*32,"a"*64)
 
     def test_partial_root_and_sync_failure_publish_nothing(self):
         for fault in ("interrupt",23,24,"sync"):

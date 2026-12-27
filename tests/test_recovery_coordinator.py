@@ -860,9 +860,7 @@ class IntegrationTests(unittest.TestCase):
     def test_direct_identity_loss_after_assembly_cannot_reach_media(self):
         self.direct_git_fixture(generation=False, lose_identity=True)
 
-    def direct_git_fixture(self, *, generation, lose_identity=False, consume=False):
-        import json
-        import tempfile
+    def configure_direct_git(self):
         import test_git_layout
 
         f, w = self.f, self.w
@@ -891,6 +889,13 @@ class IntegrationTests(unittest.TestCase):
             key = name + "_sha256"
             self.plan[key] = self.review[key] = c.digest(getattr(f,name))
         self.review["assembly_plan_sha256"] = c.digest(self.plan)
+        return relative
+
+    def direct_git_fixture(self, *, generation, lose_identity=False, consume=False):
+        import json
+        import tempfile
+        f, w = self.f, self.w
+        relative = self.configure_direct_git()
         base_once=None
         if consume:
             self.assertTrue(generation)
