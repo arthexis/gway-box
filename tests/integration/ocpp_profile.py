@@ -202,7 +202,7 @@ class InstalledOwner:
             fx.inventory["groups"].append(dict(id=group,members=[name],required_evidence="native replay"))
             fx.graph["groups"].append(dict(id=group,requires=["system-rebuild"]))
             fx.selection["bindings"].append(dict(id=name,owner=group,method="owner-contract",
-                basis=dict(kind="owner-source",repository="arthexis/ocpp-csms",revision="b01f5b0624550f0966221c55aca373fec1970fb7"),
+                basis=dict(kind="owner-source",repository="arthexis/ocpp-csms",revision="5d2cef615d09a40a8394e52330a6b6462258fb55"),
                 selectors=[dict(id="active-store" if sqlite else "receipt",kind="sqlite" if sqlite else "file",
                                 path=str(path))],unresolved=["lab only"]))
             fx.approval["groups"].append(dict(id=group,owner_restore_evidence_sha256="c"*64))
@@ -216,7 +216,7 @@ class InstalledOwner:
         fx.inventory["groups"].append(dict(id="ocpp-reports",members=["reports"],required_evidence="pair"))
         fx.graph["groups"].append(dict(id="ocpp-reports",requires=["system-rebuild"]))
         fx.selection["bindings"].append(dict(id="reports",owner="ocpp-reports",method="owner-contract",
-            basis=dict(kind="owner-source",repository="arthexis/ocpp-reports",revision="c49033d47c5160b2826b7aad4ca06d1317883edf"),
+            basis=dict(kind="owner-source",repository="arthexis/ocpp-reports",revision="377266109d19c3ffba98769e8dd4fd6a11a6d7ad"),
             selectors=[dict(id=key,kind="sqlite",path=str(path)) for key,path in self.pair.items()],
             unresolved=["lab only"]))
         fx.approval["groups"].append(dict(id="ocpp-reports",owner_restore_evidence_sha256="c"*64))

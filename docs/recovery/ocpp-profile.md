@@ -1,6 +1,7 @@
 # CSMS and Discover laboratory
 
-The owner integration tests pin arthexis/ocpp-csms at faf50593118ce395b34b606ee295e0ecc303abbd.
+See [004 preparation](004-preparation.md) for evidence and installation requirements.
+The owner integration tests pin arthexis/ocpp-csms at 5d2cef615d09a40a8394e52330a6b6462258fb55.
 Only the installed active storage observation and deployment lock path are
 simulated. The evidence owner creates a real schema, takes an active WAL
 snapshot and verifies an isolated restoration after the writer advances.
