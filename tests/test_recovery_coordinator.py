@@ -597,7 +597,9 @@ class IntegrationTests(unittest.TestCase):
             return 0,0
         def build(*args,**kwargs):
             kwargs.update(source_root=self.w.root,source_firmware=self.w.firmware,
-                          runner=copy,selected_sqlite=())
+                          runner=copy)
+            if not getattr(self,"typed_database",False):
+                kwargs["selected_sqlite"]=()
             with patch.object(self.root_proof,"recheck",side_effect=AssertionError("replayed owner validation")):
                 return original(*args,**kwargs)
         try:

@@ -195,7 +195,9 @@ def validate(data, graph, selection):
                     kinds == ["repository-parent"] or
                     (basis["kind"] == "owner-source" and (grouped or set(kinds) == {"git-worktree"}))):
                 raise ValueError("worktrees require enumeration or exact owner-selected worktrees")
-            if method in {"stable-tree", "owner-contract", "postgres-logical"} and not set(kinds) <= {
+            if method=="owner-contract" and basis["kind"]=="owner-source" and kinds==["sqlite"]:
+                pass  # Exact owner snapshot, subject to installed SQLite coverage.
+            elif method in {"stable-tree", "owner-contract", "postgres-logical"} and not set(kinds) <= {
                     "directory", "file"}:
                 raise ValueError("owner selection must use explicit file/directory scopes")
             candidate_count += 1

@@ -194,7 +194,9 @@ def _sqlite_generation_coverage(plan, bindings, baseline):
     covered=set()
     selected_paths=set()
     for key,binding in bindings.items():
-        if binding["method"] not in ("sqlite","sqlite-discovery"):
+        owner_db = binding["method"]=="owner-contract" and any(
+            item["kind"]=="sqlite" for item in binding["selectors"])
+        if not owner_db and binding["method"] not in ("sqlite","sqlite-discovery"):
             continue
         rows={row["id"]:Path(row["path"]).relative_to("/").as_posix() for row in binding["selectors"]}
         if not rows or any(row["kind"]!="sqlite" for row in binding["selectors"]):

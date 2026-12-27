@@ -242,6 +242,9 @@ class InstalledTests(unittest.TestCase):
         raw_choices = json.dumps(dict(version=1,box_id=self.fixture_node,
             machine_sha256=fx.profile["machine_sha256"],providers={},
             resources={key:dict(row,choice="include",present=True) for key,row in claims.items()})).encode()
+        app = getattr(self,"application",None)
+        if app:
+            raw_choices = app.choices(system,b)
         fx.profile["node_profile_sha256"] = local.sha(raw_choices)
         recurring = getattr(self,"recurring",False)
         components = None
@@ -252,6 +255,8 @@ class InstalledTests(unittest.TestCase):
                 "def build_authorities(bundle,**kwargs):\n"
                 f"    return build({name!r},bundle,kwargs)\n").encode()
                 for name in b["provider_components"]}
+        if app:
+            components.update(app.components())
         fx.packages(b["inventory"],b["dependencies"],sources=components)
         release = system/"etc/gway-box/fleet"
         import shutil
@@ -293,7 +298,8 @@ class InstalledTests(unittest.TestCase):
             composer = local.fleet.load("compose-recovery-dispatch")
             template = {k:v for k,v in b.items() if k!="fleet"}
             with ExitStack() as files:
-                files.enter_context(patch.object(composer.installed,"_sqlite_generation_coverage",return_value=set()))
+                if not app:
+                    files.enter_context(patch.object(composer.installed,"_sqlite_generation_coverage",return_value=set()))
                 def directory(path):
                     fd = os.open(path,local.fleet.discovery.DIRECTORY)
                     files.callback(os.close,fd)
@@ -341,6 +347,8 @@ class InstalledTests(unittest.TestCase):
                     from functools import partial
                     self.assertEqual(bundle["fleet"],b["fleet"])
                     f = self.f
+                    if name=="root" and app:
+                        return app.authorities(f,bundle,kwargs["guards"])
                     if name=="root":
                         self.assertIn("guards",kwargs)
                         return dict(root_scope=f.root_scope,assembled_verifier=f.kw["assembled_verifier"])
@@ -352,7 +360,7 @@ class InstalledTests(unittest.TestCase):
                     return dict(scope=partial(self.group_scope,group),verify=f.f.kw["verifiers"][group],
                                 captures=captures,sqlite_sets=[],hold_admission=self.group_scope,
                                 verify_assembled=f.assembled)
-                stack.enter_context(patch.dict(sys.modules,fixture_owner=SimpleNamespace(build=build)))
+                stack.enter_context(patch.dict(sys.modules,fixture_owner=SimpleNamespace(build=build,app=app)))
                 def remember(pin,current,template):
                     saved = installed._restoration_record(pin,current,template)
                     installed._history(current["review"]["request_id"]).write_text(json.dumps(saved))
@@ -363,7 +371,8 @@ class InstalledTests(unittest.TestCase):
                     self.assertEqual(generation["baseline"]["generation"],request)
                     for key in ("baseline","baseline_sha256"):
                         evidence[key] = generation[key]
-                stack.enter_context(patch.object(installed,"refresh_baseline",refresh))
+                if not app:
+                    stack.enter_context(patch.object(installed,"refresh_baseline",refresh))
                 stack.enter_context(patch.object(installed,"secrets",SimpleNamespace(
                     token_hex=lambda n:b["review"]["request_id"])))
             for target, name, value in ((installed,"__file__",str(runtime/"scripts/recovery-installed.py")),
@@ -380,6 +389,8 @@ class InstalledTests(unittest.TestCase):
         f=self.f
         def invoke():
             b=self.bundle
+            if hasattr(self,"application"):
+                self.application.configure(self)
             b.update(schema_version=2,base_root=str(f.kw["base_root"]),base_firmware=str(f.kw["base_firmware"]))
             b["provider_components"]={key:"a"*64 for key in
                 ("media","root",*("group-"+row["id"] for row in b["inventory"]["groups"]))}
@@ -405,7 +416,7 @@ class InstalledTests(unittest.TestCase):
             # SQLite restore, assembly, candidate and completion paths.
             with patch.object(cli,"load_script",return_value=installed), \
                  self.cli_inputs(b), \
-                 patch.object(installed,"_sqlite_generation_coverage",return_value=set()), \
+                 (nullcontext() if hasattr(self,"application") else patch.object(installed,"_sqlite_generation_coverage",return_value=set())), \
                  (nullcontext() if getattr(self,"recurring",False) else patch.object(installed,"_provider",side_effect=provider)), \
                  patch.object(installed,"selected",fixture.c.selected), \
                  patch.object(installed,"coordinator",fixture.c), \
