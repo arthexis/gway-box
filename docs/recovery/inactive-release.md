@@ -59,3 +59,34 @@ The [dedicated broker candidate](box-deploy-001.md) has a separate
 revision, isolated identity and enrollment procedure. Its policy test
 does not authorize the owner workflow. Neither path initializes a profile
 or authorizes a backup. An unresolved broker outcome remains with its owner.
+
+## Owner-only preview on 001
+
+The owner-dispatched runtime installation delivers the profile commands.
+It does not give the runner access to private profile data. The deployment
+broker's no-argument grant cannot run this operation.
+
+The proposed owner entry point is `packaging/preview-owner-profile.py` under
+the isolated Python interpreter with bytecode writes disabled (-IB).
+It is separate from the 37 installed files. Only a separately reviewed,
+root-controlled copy and the verified installed runtime may be used.
+This change registers no command, changes no privileges and dispatches
+no workflow. Do not execute from a runner-writable checkout. The owner
+channel must keep arguments, stderr and private inputs out of public logs.
+
+With no arguments it compares existing node-profile.json choices against
+current declarations, or previews discovery if there is no profile.
+An invalid or inaccessible local profile fails closed. Discovery-only
+does not recover past decisions. The sole optional input is
+`--from-dispatch SHA256` for initial import from a previously provisioned,
+independently reviewed private profile-import.json. The owner must review
+the prior resource memberships before pinning that copy. No live dispatch,
+media or previous backup is opened by the adapter. Existing declarations
+can only supply resource marker metadata through the normal proposal code.
+
+Import represents included resources only. Review missing declarations,
+exclusions and regeneration choices separately. A proposal digest binds
+the candidate and prior profile. It grants no authority to apply, dispatch,
+resume or write a medium. Only identifiers, dispositions, presence changes,
+counts and the proposal digest may leave the owner boundary. Keep output
+within the authorized operator session. A failed preview supplies no pin.
