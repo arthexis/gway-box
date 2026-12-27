@@ -2,6 +2,9 @@
 from pathlib import Path
 import importlib.util
 import tempfile
+import json
+from unittest.mock import Mock
+import test_recovery_fleet as profiles
 from unittest.mock import patch
 import unittest
 
@@ -63,6 +66,49 @@ class Laboratory(unittest.TestCase):
             self.assertEqual(handoff.load_discovered(state),receipt)
             with self.assertRaises(RuntimeError):
                 discovery.restore(digest)
+            self.rehearse_profile(root,storage,lock,store,state)
+
+    def rehearse_profile(self,root,storage,lock,store,state):
+        fixture = profiles.Fleet()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        config = fixture.fx.config
+        stage,replay = root/"capture2",root/"replay2"
+        stage.mkdir(mode=0o700)
+        replay.mkdir(mode=0o700)
+        owners = {
+            "ocpp-csms":adapter.Evidence(backup,module("restore-sqlite").restore,storage,stage,replay,30),
+            "ocpp-discover":adapter.Discovery(handoff,state,stage,replay),
+        }
+        for name,owner in owners.items():
+            methods = {"transactions":"owner-contract"} if name=="ocpp-csms" else {"adaptation":"owner-contract"}
+            config["profile"]["required"].append(name)
+            config["profile"]["resources"][name] = list(methods)
+            config["probes"][name] = dict(installation=[name],state=[name])
+            (fixture.system/name).touch()
+            folder = fixture.root/"providers"/name
+            folder.mkdir()
+            package = Path(adapter.__file__).read_bytes()
+            row = json.loads((fixture.fx.provider/"manifest.json").read_bytes())
+            row.update(id=name,requires=[profiles.discovery.BASE],resources=methods,
+                       package_sha256=profiles.sha(package))
+            raw = json.dumps(row).encode()
+            owner.methods = methods
+            owner.pins = dict(package_sha256=profiles.sha(package),manifest_sha256=profiles.sha(raw))
+            config["catalog"][name] = owner.pins
+            (folder/"manifest.json").write_bytes(raw)
+            (folder/"package").write_bytes(package)
+        fixture.release()
+        plan = fixture.run_plan()
+        self.assertEqual(plan,fixture.run_plan("scheduled"))
+        base = profiles.discovery.BASE
+        owners[base] = Mock(pins=plan["pins"][base],methods={"boot":"stable-tree"})
+        owners[base].verify.return_value = True
+        with patch.object(backup,"_owner_deploy_lock",return_value=lock), patch.object(
+                backup,"active_storage",return_value=store.data_dir):
+            result = profiles.fleet.rehearse(plan,owners)
+        self.assertEqual(set(result["exercised"]),set(owners))
+        self.assertFalse(result["admitted"] or result["restore_verified"])
 
 
 if __name__=="__main__":

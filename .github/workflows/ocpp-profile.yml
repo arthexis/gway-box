@@ -16,4 +16,4 @@ jobs:
           ref: faf50593118ce395b34b606ee295e0ecc303abbd
           path: upstream
           persist-credentials: false
-      - run: PYTHONPATH=upstream/src python3 -B tests/integration/ocpp_profile.py -v
+      - run: PYTHONPATH=upstream/src:tests python3 -B tests/integration/ocpp_profile.py -v
