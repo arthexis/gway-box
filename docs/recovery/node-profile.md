@@ -40,3 +40,12 @@ with its independently reviewed digest. This imports inventory group membership
 only. Review exclusions explicitly before applying. It never transfers media
 grants, runtime code or dispatch authority. Coordinate release replacement before
 applying on an existing scheduled installation.
+
+## Offline recurring release
+
+The compose_node API in scripts/compose-recovery-dispatch.py consumes a
+site-reviewed direct schema 2 plan, the approved local decision bytes, pinned
+profile and inventory, opened system and release directories, policy, provider
+and exact standalone component bytes. It checks both modes when requested
+and returns a new schema 3 document for independent approval. It never
+issues a run authorization. The legacy composer remains specific to 001.

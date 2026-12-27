@@ -16,11 +16,17 @@ c = installed.fixture.c
 
 
 class Restart(unittest.TestCase):
-    def run_case(self, phase, mode="manual", size=65536):
+    def run_case(self, phase, mode="manual", size=65536, recurring=False):
         t = installed.InstalledTests()
+        if recurring:
+            t.fixture_node = "gway-004"
+            t.recurring = True
         t.setUp()
         self.addCleanup(t.doCleanups)
-        t.fixed_dispatch = "a"*64
+        if recurring:
+            t.saved_dispatch = t.slot/"approved.json"
+        else:
+            t.fixed_dispatch = "a"*64
         f = t.f
         git = phase in ("git","boot","flush")
         temp = tempfile.TemporaryDirectory(dir=None if git else "/dev/shm")
@@ -135,6 +141,9 @@ class Restart(unittest.TestCase):
 
     def test_interruption_inside_provider_needs_reconciliation(self):
         self.run_case("providers-active")
+
+    def test_recurring_profile_restart(self):
+        self.run_case("root",recurring=True)
 
     def test_static_restart(self):
         for phase in ("root","firmware","base","between-groups","providers-restored","assembly","git","boot","flush"):
