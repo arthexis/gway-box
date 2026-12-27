@@ -227,6 +227,9 @@ class InstalledTests(unittest.TestCase):
         fx.setUp()
         self.addCleanup(fx.doCleanups)
         system = self.f.w.root
+        if self.fixture_node=="gway-004":
+            self.f.observation["blockdevices"].pop(1)
+            self.assertNotIn("group-developer-continuation",b["provider_components"])
         fx.system = system
         (system/"boot").mkdir(exist_ok=True)
         (system/"etc/hostname").write_text(self.fixture_node)
@@ -259,6 +262,8 @@ class InstalledTests(unittest.TestCase):
             name = group["id"]
             sources["group-"+name] = (release/"providers"/name/"package").read_bytes()
         b["provider_components"] = {k:local.sha(v) for k,v in sources.items()}
+        if getattr(self,"drift",False):
+            b["fleet"]["exclusions"]={"extra":"/etc"}
         self.refresh()
         def read(path, **kwargs):
             if path==installed.DISPATCH:
@@ -291,7 +296,7 @@ class InstalledTests(unittest.TestCase):
             b=self.bundle
             b.update(schema_version=2,base_root=str(f.kw["base_root"]),base_firmware=str(f.kw["base_firmware"]))
             b["provider_components"]={key:"a"*64 for key in
-                ("media","root","group-system-rebuild","group-developer-continuation")}
+                ("media","root",*("group-"+row["id"] for row in b["inventory"]["groups"]))}
             self.custody_review()
             generation=b["plan"]["generation_evidence"]
             b["custody"].update(prior_format="disposable-target-v1",prior_mount=None,prior_enrollment=None,
@@ -910,6 +915,18 @@ class FleetWriterTests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         case.run_live_cli(mode)
+        self.assertEqual(fixture.c.card.media.local_node(),"gway-001")
+
+    def test_unapproved_exclusion_before_media(self):
+        case = InstalledTests()
+        case.fixture_node = "gway-004"
+        case.drift = True
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        with self.assertRaisesRegex(installed.Refused,"owner-contract-changed"):
+            case.run_live_cli("manual")
+        self.assertNotIn("media-enter",case.f.events)
+        self.assertNotIn("prepare-target",case.f.events)
         self.assertEqual(fixture.c.card.media.local_node(),"gway-001")
 
     def test_004_manual(self):

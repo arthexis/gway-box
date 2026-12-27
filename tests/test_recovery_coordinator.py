@@ -148,6 +148,14 @@ class IntegrationTests(unittest.TestCase):
         f,w=self.f,self.w
         for obj in (f.inventory,f.graph,f.selection,f.approval,f.policy):
             obj["box_id"]=getattr(self,"fixture_node","gway-001")
+        app = "developer-continuation"
+        if f.inventory["box_id"]=="gway-004":
+            app = "meter-recovery"
+            for doc in (f.inventory,f.graph,f.approval):
+                for row in doc["groups"]:
+                    if row["id"]=="developer-continuation":
+                        row["id"]=app
+            f.kw["verifiers"][app]=f.kw["verifiers"].pop("developer-continuation")
         f.selection["inventory_sha256"]=c.digest(f.inventory)
         f.selection["dependencies_sha256"]=c.digest(f.graph)
         f.refresh_review()
@@ -166,8 +174,8 @@ class IntegrationTests(unittest.TestCase):
                    "base_sha256":d(self.base),"enrollment_sha256":c.card.media.digest(c.card.media.normalize_enrollment(self.enrollment,box_id=f.inventory["box_id"])),
                    "mappings":[
                        {"group":"system-rebuild","resource":"config","source":".","volume":"root","destination":"var/lib/recovery/config"},
-                       {"group":"developer-continuation","resource":"database","source":"db","volume":"root","destination":"var/lib/recovery/state.db"},
-                       {"group":"developer-continuation","resource":"history","source":".","volume":"root","destination":"var/lib/recovery/history"}]}
+                       {"group":app,"resource":"database","source":"db","volume":"root","destination":"var/lib/recovery/state.db"},
+                       {"group":app,"resource":"history","source":".","volume":"root","destination":"var/lib/recovery/history"}]}
         self.review={"schema_version":1,"box_id":f.inventory["box_id"],"request_id":"d"*32,
                "policy_sha256":f.kw["policy_sha256"],"inventory_sha256":d(f.inventory),
                "dependencies_sha256":d(f.graph),"selection_sha256":d(f.selection),
@@ -240,7 +248,8 @@ class IntegrationTests(unittest.TestCase):
         self.events.append("root-enter")
         self.root_proof = Proof({**pins,**self.root_flags,"prior_device_number":self.prior,
                      "target_device_number":"8:16","partition_device_numbers":("8:1","8:2"),
-                     "protected_device_numbers":("179:0","179:2","8:0","8:9")})
+                     "protected_device_numbers":(("179:0","179:2") if self.review["box_id"]=="gway-004"
+                                                 else ("179:0","179:2","8:0","8:9"))})
         yield self.root_proof
         self.events.append("root-exit")
 
