@@ -176,7 +176,9 @@ def _initial_budget(budget, workspace, *, deadline, window_open, progress=None,
         if not window_open() or clock() >= deadline:
             raise Deferred("reviewed run window ended")
     validate()
-    result = _paced_sample(budget,workspace,deadline,validate,progress=progress,
+    info = Path(workspace).lstat()
+    binding = (info.st_dev, info.st_ino)
+    result = _paced_sample(budget,workspace,deadline,validate,progress=progress,binding=binding,
                            clock=clock,sleep=sleep,initial=True)
     validate()
     return result

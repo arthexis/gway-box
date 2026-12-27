@@ -44,6 +44,25 @@ class Budget:
 
 
 class InitialCPUWaitTests(unittest.TestCase):
+    def test_replaced_workspace_during_wait_is_refused(self):
+        import tempfile
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as root:
+            workspace = Path(root) / "private"
+            workspace.mkdir(mode=0o700)
+            budget = Mock()
+            def observe(directory, **options):
+                return c.system.ResourceBudget.observe(budget, directory, **options)
+            def replace(delay):
+                workspace.rename(Path(root) / "old")
+                workspace.mkdir(mode=0o700)
+                budget.observe.side_effect = observe
+            budget.observe.side_effect = c.system.AggregateCPUDeferred("busy")
+            with self.assertRaisesRegex(c.system.Deferred, "binding changed"):
+                c._initial_budget(budget, workspace, deadline=100,
+                    window_open=lambda: True, clock=lambda: 1, sleep=replace)
+            self.assertEqual(budget.observe.call_count, 2)
+
     def test_transient_aggregate_cpu_waits_for_real_budget_pass(self):
         from unittest.mock import Mock
         now = [10.0]
@@ -53,7 +72,7 @@ class InitialCPUWaitTests(unittest.TestCase):
         budget = Mock()
         budget.observe.side_effect = [c.system.AggregateCPUDeferred("busy"),
                                       c.system.AggregateCPUDeferred("busy"), passing]
-        self.assertIs(c._initial_budget(budget, Path("/fixture"), deadline=180,
+        self.assertIs(c._initial_budget(budget, Path(__file__).parent, deadline=180,
                      window_open=lambda: True, clock=lambda: now[0], sleep=sleep), passing)
         self.assertEqual(budget.observe.call_count, 3)
         self.assertEqual(now[0], 13)
@@ -66,7 +85,7 @@ class InitialCPUWaitTests(unittest.TestCase):
         budget = Mock()
         budget.observe.side_effect = c.system.AggregateCPUDeferred("busy")
         with self.assertRaises(c.system.AggregateCPUDeferred):
-            c._initial_budget(budget, Path("/fixture"), deadline=17,
+            c._initial_budget(budget, Path(__file__).parent, deadline=17,
                       window_open=lambda: True, clock=lambda: now[0], sleep=sleep)
         self.assertEqual(budget.observe.call_count, 3)
         self.assertLess(now[0], 17)
@@ -84,7 +103,7 @@ class InitialCPUWaitTests(unittest.TestCase):
         budget.observe.side_effect=[pressure,pressure,{"initial_budget_verified":True}]
         output=io.StringIO()
         with contextlib.redirect_stderr(output), patch.object(episode,"_send") as display:
-            result=c._initial_budget(budget,Path("/fixture"),deadline=40,
+            result=c._initial_budget(budget,Path(__file__).parent,deadline=40,
                 window_open=lambda:True,progress=episode,clock=lambda:now[0],
                 sleep=lambda n:now.__setitem__(0,now[0]+n))
         self.assertTrue(result["initial_budget_verified"])
@@ -102,7 +121,7 @@ class InitialCPUWaitTests(unittest.TestCase):
         budget.observe.side_effect = c.system.Deferred("memory")
         sleep = Mock()
         with self.assertRaisesRegex(c.system.Deferred, "memory"):
-            c._initial_budget(budget, Path("/fixture"), deadline=100,
+            c._initial_budget(budget, Path(__file__).parent, deadline=100,
                       window_open=lambda: True, clock=lambda: 1, sleep=sleep)
         budget.observe.assert_called_once()
         sleep.assert_not_called()
@@ -113,7 +132,7 @@ class InitialCPUWaitTests(unittest.TestCase):
         budget.observe.side_effect = c.system.AggregateCPUDeferred("busy")
         gate = Mock(side_effect=[True, False])
         with self.assertRaisesRegex(c.Deferred, "window ended"):
-            c._initial_budget(budget, Path("/fixture"), deadline=100,
+            c._initial_budget(budget, Path(__file__).parent, deadline=100,
                       window_open=gate, clock=lambda: 1, sleep=Mock())
         budget.observe.assert_called_once()
 
