@@ -528,17 +528,45 @@ stall time or an equivalent conversion. The admission checks actual
 per-CPU, task, memory paging/reclaim and all visible block counters in
 short monotonic windows. CPU busy is the tick-weighted aggregate across
 all observed cores; a single busy core does not defer when the aggregate
-remains below the reviewed limit. Initial admission may wait at most 30
-seconds (and never past its original deadline/window) for a transient
-aggregate CPU veto, repeating the full real resource budget check every
-2 seconds; sustained pressure still returns a fixed CPU-defer reason.
-Other failures and all checks after initial admission remain fail-closed,
-with no owner or media effects during the wait. Per-core I/O wait, runnable/blocked
-tasks, memory and disk limits remain independent. Root/staging block
-identity, available memory,
-topology and resets; unavailable or excessive activity defers. It never
-automatically falls back or mixes PSI thresholds. This does not replace
-owner power, customer-impact, or media evidence.
+remains below the reviewed limit. A high per-core I/O wait, blocked tasks, run queue, busy disk or high disk
+queue still triggers immediate backoff, as do excessive aggregate CPU and
+major fault rates. Resource checks never replace power, owner or media checks.
+
+### Confirm small paging bursts before pausing (#158)
+
+For manual and scheduled activity-mode runs, an isolated breach of the
+reviewed swap or direct scan rate requests **one adjacent 1.05 s sample**
+before pausing rsync if both conditions hold.
+
+* MemAvailable stays at least 512 MiB above the reviewed hard minimum at
+  each observation. This buffer equals the maximum input family of one
+  base SQLite shadow. It allocates and reserves nothing.
+* The combined pswpin, pswpout and pgscan_direct deltas, scaled by the
+  kernel page size and elapsed time, total at most 64 KiB/s. This allows
+  a single 64 KiB page or 16 ordinary 4 KiB pages per second. This is a
+  conservative activity score, not a count of unique bytes transferred.
+  Occupied swap is diagnostic only. No major fault limit may be breached.
+
+These are ceilings on when a configured breach may be confirmed, not new
+node-specific limits. During confirmation an already running sender may
+continue. The caller waits and cannot enter the next stage. A second breach,
+including a different pressure signal, causes backoff. A clean window with
+sufficient headroom allows continuation. During recovery from a pause there
+is no extra grace. A new full clean sample is required. A hard memory,
+filesystem capacity, counter continuity or binding failure still aborts.
+
+The existing coordinator backs off for 1, 2, 4, 8 and then 10 seconds per
+retry within the original deadline and authorized window. Recovery also
+takes sampling and revalidation time. The coordinator separately bounds
+waits while group scopes are held. The streaming base checkpoint schedules
+the next activity check 15 seconds after success. No votes accumulate across
+such gaps. No extra file, lock, diagnostic output or deadline extension.
+
+For a reproducible regression check run
+`PYTHONPATH=tests python3 -B -m unittest test_recovery_system_admission.ActivityTests test_recovery_coordinator.InitialCPUWaitTests`.
+Use synthetic counters, then evaluate end-to-end latency on disposable
+hardware before rollout. Check peak memory, swap activity, direct reclaim,
+foreground latency, elapsed pause duration and payload rate independently.
 
 The installed dispatch also independently checks the fixed legacy gway-001
 backup timer/service are inactive, retired and without an unexpected
