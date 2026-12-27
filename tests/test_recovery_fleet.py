@@ -50,12 +50,13 @@ class Fleet(unittest.TestCase):
         (self.root/"profile.json").write_bytes(raw)
         self.pin = sha(raw)
 
-    def run_plan(self, mode="manual", valid=True):
+    def run_plan(self, mode="manual", valid=True, publish=None):
         obs = self.root/"devices.json"
         obs.write_text(json.dumps(self.dev.obs))
         p = subprocess.run([sys.executable, "-IB", CLI, "backup", "profile", self.root,
                             "--system-root", self.system, "--mode", mode,
-                            "--profile-sha256", self.pin, "--observation", obs],
+                            "--profile-sha256", self.pin, "--observation", obs,
+                            *(["--publish", publish] if publish else [])],
                            capture_output=True, text=True, timeout=15)
         self.assertEqual(p.returncode, 0 if valid else 2, p.stderr+p.stdout)
         self.assertNotIn("synthetic-reader", p.stdout)
@@ -64,6 +65,22 @@ class Fleet(unittest.TestCase):
         if not valid:
             self.assertEqual(data["status"], "unverified")
         return data
+
+    def test_durable_publication_and_nonreplacement(self):
+        target = self.root/"profile.json"
+        candidate = self.root/"candidate"
+        target.rename(candidate)
+        plan = self.run_plan(publish=candidate)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(plan, self.run_plan(publish=candidate))
+        self.assertEqual(plan, self.run_plan("scheduled"))
+        original = target.read_bytes()
+        self.profile["exclusions"]["other"] = "excluded"
+        candidate.write_bytes(json.dumps(self.profile).encode())
+        self.pin = sha(candidate.read_bytes())
+        self.run_plan(valid=False, publish=candidate)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse(list(self.root.glob(".profile-*")))
 
     def test_minimal_and_isolation(self):
         plan = self.run_plan()
@@ -147,3 +164,31 @@ class Fleet(unittest.TestCase):
         self.assertEqual(len(plan["required"]), 9)
         self.assertEqual({k for row in plan["resources"].values() for k in row},
                          {r["id"] for r in inv["resources"]})
+        self.dev = media.MediaTests()
+        self.dev.setUp()
+        self.dev.obs["blockdevices"][0]["children"][0]["partuuid"] = self.profile["root_partuuid"]
+        (self.system/"etc/hostname").write_text("gway-001")
+        self.profile.update(box_id="gway-001", enrollment=self.dev.policy,
+                            protected_mounts=["/", "/mnt/bastion-unlock"])
+        self.fx.config.update(profile=plan, catalog={}, probes={})
+        methods = {r["id"]:r["method"] for r in inv["resources"]}
+        sample = json.loads((self.fx.provider/"manifest.json").read_bytes())
+        graph = {r["id"]:r["requires"] for r in read("dependencies")["groups"]}
+        for name, members in plan["resources"].items():
+            package = name.encode()
+            folder = self.root/"providers"/name
+            folder.mkdir(exist_ok=True)
+            row = dict(sample, id=name, requires=graph[name], package_sha256=sha(package),
+                       resources={k: methods[k] for k in members})
+            raw = json.dumps(row).encode()
+            (folder/"manifest.json").write_bytes(raw)
+            (folder/"package").write_bytes(package)
+            self.fx.config["catalog"][name] = dict(package_sha256=sha(package), manifest_sha256=sha(raw))
+            self.fx.config["probes"][name] = dict(installation=["boot"], state=["boot"])
+        self.release()
+        compiled = self.run_plan()
+        self.assertEqual(compiled, self.run_plan("scheduled"))
+        self.assertEqual(set(compiled["order"]), set(graph))
+        self.assertEqual({k:v["method"] for k,v in compiled["claims"].items()}, methods)
+        self.dev.obs["blockdevices"].pop(1)
+        self.run_plan(valid=False)

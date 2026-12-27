@@ -62,6 +62,9 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0 if result["exhaustive_verified"] else 3
     if args[:2] == ["backup", "profile"]:
+        if not Path(__file__).with_name("recovery-fleet.py").is_file():
+            print(json.dumps({"status": "profile-tools-unavailable", "admitted": False}))
+            return 2
         return load_script("recovery-fleet.py").main(args[2:])
     if args[:2] == ["bundle", "build"]:
         return load_script("build-offline-bundle.py").main(args[2:])

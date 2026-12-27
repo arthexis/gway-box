@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 
 
 def load(name):
@@ -28,11 +29,12 @@ def read(root, name):
     return discovery.read_file(root, name, discovery.MIB)
 
 
-def profile_plan(root, system, pin, mode, observation):
+def profile_plan(root, system, pin, mode, observation, *, candidate=None):
     """Both descriptors are trusted directory roots. No live authorization."""
     meta = os.fstat(root)
     require(meta.st_uid == os.geteuid() and not meta.st_mode & 0o077, "private release required")
-    raw = read(root, "profile.json")
+    raw = read(root, "profile.json") if candidate is None else candidate
+    require(len(raw) <= discovery.MIB, "oversize profile")
     require(contract.digest(raw) == pin, "profile pin")
     profile = decode(raw)
     contract.fields(profile, "version box_id purpose modes machine_sha256 root_partuuid "
@@ -72,10 +74,29 @@ def profile_plan(root, system, pin, mode, observation):
     for key, reason in exclusions.items():
         require(contract.identifier(key) not in scoped and reason in ("excluded", "regenerable"),
                 "conflicting disposition")
-    require(read(root, "profile.json") == raw, "profile changed")
+    if candidate is None:
+        require(read(root, "profile.json") == raw, "profile changed")
     return dict(plan, box_id=node, purpose=profile["purpose"], profile_sha256=pin,
                 media=media.redacted(evidence), required=selection["required"],
                 optional=selection["optional"], exclusions=exclusions, restore_verified=False)
+
+
+def publish(root, raw):
+    """Publish once in a prepared private release. Never replace another profile."""
+    name = ".profile-" + secrets.token_hex(16)
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(name, "profile.json", src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
+        except FileExistsError:
+            require(read(root, "profile.json") == raw, "release already bound")
+    finally:
+        os.unlink(name, dir_fd=root)
+        os.fsync(root)
 
 
 def legacy_selection(inventory, graph):
@@ -106,6 +127,7 @@ def rehearse(plan, providers):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release")
+    parser.add_argument("--publish", type=Path, help="save a reviewed profile in a new private release")
     parser.add_argument("--system-root", required=True)
     parser.add_argument("--profile-sha256", required=True)
     parser.add_argument("--mode", choices=("manual", "scheduled"), required=True)
@@ -119,6 +141,12 @@ def main(argv=None):
         try:
             system = os.open(args.system_root, discovery.DIRECTORY)
             try:
+                if args.publish is not None:
+                    with args.publish.open("rb") as stream:
+                        candidate = stream.read(discovery.MIB + 1)
+                    profile_plan(root, system, args.profile_sha256, args.mode, decode(raw),
+                                 candidate=candidate)
+                    publish(root, candidate)
                 result = profile_plan(root, system, args.profile_sha256, args.mode, decode(raw))
             finally:
                 os.close(system)
