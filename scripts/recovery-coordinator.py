@@ -159,7 +159,7 @@ def _admission_sample(budget, workspace, deadline, *, clock=time.monotonic,
         return result
 
 
-def _paced_sample(budget, directory, deadline, revalidate, *, clock=time.monotonic,
+def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, clock=time.monotonic,
                   sleep=time.sleep, **options):
     """Back off at a safe checkpoint. Never re-enter an effect or renew the deadline."""
     delay = 1.0
@@ -167,6 +167,8 @@ def _paced_sample(budget, directory, deadline, revalidate, *, clock=time.monoton
         try:
             measured = budget.observe(directory, **options)
         except system.LoadPressure:
+            if pause is not None:
+                pause()
             if clock() + delay + 2.1 >= deadline:
                 raise
             sleep(delay)
@@ -362,6 +364,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
     with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
+        pause_copy = None
         started = False
         in_group = False
         def authority():
@@ -371,17 +374,25 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             _proof(packages,{},("root_package_lock_held",))
             return _proof(root,root_pins,root_flags)
 
-        def measure(path, **options):
+        def measure(path, on_resume=None, **options):
             if not started:
                 return _admission_sample(budget,path,deadline,**options)
             # A provider scope may have stopped services. Do not hold it
             # through a long wait: unwind through its restoration guard.
             limit = min(deadline,time.monotonic()+6) if in_group else deadline
-            return _paced_sample(budget,path,limit,authority,**options)
+            def revalidate():
+                fresh = authority()
+                stable_evidence(fresh)
+                if on_resume is not None:
+                    on_resume(fresh)
+            return _paced_sample(budget,path,limit,revalidate,pause=pause_copy,**options)
 
         def check():
             value=authority()
-            measured=measure(workspace,binding=workspace_binding)
+            def update(fresh):
+                nonlocal value
+                value=fresh
+            measured=measure(workspace,update,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
             return value
@@ -401,11 +412,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             raise Deferred("independent prior generation missing")
         device_pins={"target_device_number":device["device_number"],"partition_device_numbers":partitions,
                      "protected_device_numbers":protected,"prior_device_number":prior}
-        def stable_root():
-            value=check()
+        def stable_evidence(value):
             if any(value.get(k)!=v for k,v in device_pins.items()):
                 raise Deferred("prior generation binding changed")
             return True
+
+        def stable_root():
+            return stable_evidence(check())
         def unmounted():
             stable_root()
             if autonomous:
@@ -437,6 +450,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 return (measured.get("initial_budget_verified") is True
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
+            def copy_guard(pause):
+                nonlocal pause_copy
+                pause_copy = pause
+                try:
+                    return base_guard()
+                finally:
+                    pause_copy = None
+            base_guard.copy_guard = copy_guard
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
             ledger.require_available(request)
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,

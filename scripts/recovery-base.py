@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -94,20 +95,35 @@ def _rsync(args, guard, deadline):
     # never reported verbatim (source names can be private).
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         with subprocess.Popen(["/usr/bin/nice", "-n", "10", "/usr/bin/rsync", *args], stdin=subprocess.DEVNULL,
-                              stdout=out, stderr=err,
+                              stdout=out, stderr=err, start_new_session=True,
                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
+            # A local rsync can fork sender/receiver workers. Keep them in the
+            # unit cgroup, and stop the entire private group before waiting.
+            paused = False
+            def pause():
+                nonlocal paused
+                if not paused:
+                    os.killpg(proc.pid, signal.SIGSTOP)
+                    paused = True
             try:
+                poll_guard = getattr(guard, "copy_guard", None)
                 while proc.poll() is None:
-                    _check(guard, deadline)
+                    if poll_guard is None:
+                        _check(guard, deadline)
+                    else:
+                        _check(lambda: poll_guard(pause), deadline)
+                    if paused:
+                        require(time.monotonic()<deadline, "base capture deadline exceeded")
+                        os.killpg(proc.pid, signal.SIGCONT)
+                        paused = False
                     time.sleep(.2)
             finally:
-                if proc.poll() is None:
-                    proc.terminate()
+                if proc.returncode is None:
                     try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
             code = proc.returncode
         size = out.tell()
         require(size <= 16 * 1024 * 1024, "base verification output bound exceeded")
