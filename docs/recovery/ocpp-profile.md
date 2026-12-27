@@ -1,6 +1,7 @@
 # CSMS and Discover laboratory
 
-The owner integration tests pin arthexis/ocpp-csms at faf50593118ce395b34b606ee295e0ecc303abbd.
+See [004 preparation](004-preparation.md) for evidence and installation requirements.
+The owner integration tests pin arthexis/ocpp-csms at 5d2cef615d09a40a8394e52330a6b6462258fb55.
 Only the installed active storage observation and deployment lock path are
 simulated. The evidence owner creates a real schema, takes an active WAL
 snapshot and verifies an isolated restoration after the writer advances.
@@ -44,3 +45,23 @@ after the root boundary and reuses the static copy under a fresh request.
 The owner API is real. Only synthetic active storage, lock location, site
 health and node/medium authorities are used. No actual node inventory,
 network ownership, charger safety, cold boot or physical target is certified.
+
+## Satellite Reports and optional Discover
+
+The ocpp-reports owner component needs an explicitly reviewed forwarder_id
+and the owner's replication.recovery API. Select both warehouse and forwarder
+as exact SQLite paths in one owner-contract binding. Use both original paths
+as assembly destinations, covered by pending offline SQLite checks. Never
+guess a state filename or substitute a warehouse for a missing cursor file.
+The pair verifies local replay only. Before enabling forwarding compare CSMS
+and collector lineage and heads through the owner procedures.
+
+For a previously selected Discover receipt, absence remains an error. In an
+explicitly unconfigured role the site system guard can call
+unconfigured_discover_verifier with the owner API, the real persistent and
+runtime directories and the site's bounded read-only live-table observation.
+Invoke its returned verifier on the assembled offline root. Absent files alone
+cannot establish intent. No adaptation is created or removed and existing
+profile choices do not change. Additional address or transition state needs
+owner review. The scheduled laboratory case simulates an explicitly empty
+role, while manual and restart tests exercise the existing receipt.
