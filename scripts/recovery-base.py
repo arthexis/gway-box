@@ -730,7 +730,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
         opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
         if fat and on_target:
-            opts.append("--modify-window=1")
+            # FAT does not preserve POSIX timestamps, compare file bytes.
+            opts[0]="-rx"
+            opts.append("--checksum")
         for retry in range(spec["retries"]):
             _check(guard,deadline)
             samples=[]

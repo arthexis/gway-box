@@ -468,18 +468,18 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     or free.f_favail<spec["max_inodes"]-partial_inodes+budget.required_inodes+budget.reserve_inodes):
                 raise Deferred("autonomous base and selected staging capacity unavailable")
             next_sample=0.
+            def transfer_health():
+                supervisor.remaining(deadline)
+                if (not opening<=datetime.now(timezone.utc)<closing
+                        or early.copy_health() is not True or root.copy_health() is not True):
+                    raise Deferred("unsafe live transfer")
             def base_guard():
                 nonlocal next_sample
                 if stream:
                     supervisor.remaining(deadline)
                     if time.monotonic()>=next_sample:
-                        def health():
-                            supervisor.remaining(deadline)
-                            if (not opening<=datetime.now(timezone.utc)<closing
-                                    or early.copy_health() is not True or root.copy_health() is not True):
-                                raise Deferred("unsafe live transfer")
-                        health()
-                        _paced_sample(budget,workspace,deadline,health,pause=pause_copy,
+                        transfer_health()
+                        _paced_sample(budget,workspace,deadline,transfer_health,pause=pause_copy,
                                       progress=episode,binding=workspace_binding)
                         next_sample=time.monotonic()+15
                     return True
@@ -523,7 +523,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "phase":"base","review_required":True,"media_written":stream,
                          "restore_verified":False,"verified_databases":len(rows)-len(missing),
                          "omitted_databases":len(missing),
-                         "blocked":["selected-stage","assembly","media","restore"]}
+                         "blocked":["selected-stage","assembly","verification" if stream else "media","restore"]}
                 return {**summary,"mutable_errors":len(mutable_errors),
                         "pacing_waits":getattr(episode,"pacing_waits",0)}
             if base_result["status"]!="base-generated":
