@@ -1602,7 +1602,7 @@ def _reason(exc):
                       "_client_only":"postgres-client"}.get(code.co_name, "root-evidence-unavailable")
         if code.co_filename==str(COMPONENTS/"media.py"):
             component = True
-            reason = {"_namespaces":"media-namespace", "_probe":"partition-probe",
+            reason = {"_namespaces":"media-namespace", "_namespace_scan":"media-namespace", "_probe":"partition-probe",
                       "_check_capacity":"target-capacity"}.get(code.co_name, "media-custody-unavailable")
         if code.co_filename==str(COMPONENTS/"site.py"):
             if code.co_name=="verify_services":

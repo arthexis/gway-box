@@ -118,6 +118,15 @@ else:
         self.assertTrue(seen)
         return result
 
+    def test_required_mutable_missing_keeps_independent_sqlite(self):
+        (self.source/"state/cursor").unlink()
+        result=self.run_base()
+        self.assertEqual(result["status"],"partial")
+        self.assertFalse(result["restore_verified"])
+        self.assertEqual(result["mutable_errors"][0]["resource"],"state/cursor")
+        self.assertTrue(any(x["resource"]=="state/active.sqlite" and x["status"]=="verified"
+                            for x in result["databases"]))
+
     def test_vanished_live_directory_rechecked_before_verified_copy(self):
         transient=self.source/"temporary"
         transient.mkdir()

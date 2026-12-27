@@ -275,6 +275,22 @@ class GuardTests(unittest.TestCase):
             media._check_capacity(runtime, self.bundle, paths, projection)
         self.assertEqual(previous.read_bytes(), b"untouched")
 
+    def test_task_exit_rechecks_entire_namespace_proof(self):
+        name="/proc/55/task/56/ns/mnt"
+        error=FileNotFoundError(2,"gone",name)
+        records=[]
+        with patch.object(media,"_namespace_scan",side_effect=[error,None]) as scan:
+            media._namespaces({},{},"mnt",time.monotonic()+5,lambda *x:records.append(x))
+        self.assertEqual(scan.call_count,2)
+        self.assertEqual(records,[(name,2,1)])
+        for exc,count in [(error,3),(PermissionError(13,"denied",name),1),
+                          (FileNotFoundError(2,"gone","/proc/1/ns/mnt"),1),
+                          (ValueError("mounted"),1)]:
+            with patch.object(media,"_namespace_scan",side_effect=exc) as scan:
+                with self.assertRaises(type(exc)):
+                    media._namespaces({},{},"mnt",time.monotonic()+5)
+                self.assertEqual(scan.call_count,count)
+
     def test_namespace_missing_only_for_exited_task(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

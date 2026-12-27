@@ -132,6 +132,25 @@ def _rsync(args, guard, deadline):
                         pass
                     proc.wait()
             code = proc.returncode
+        report = getattr(guard, "record_transfer", None)
+        if report and (code or out.tell()):
+            for stream, kind in ((err,"transfer-error"),(out,"verification-change")):
+                stream.seek(0)
+                for _ in range(16):
+                    line=stream.readline(8193)
+                    if not line or len(line)>8192:
+                        break
+                    name=line.rstrip(b"\n")
+                    if kind=="transfer-error":
+                        match=re.fullmatch(rb'file has vanished: "(.+)"',name)
+                        if not match:
+                            continue
+                        name=match[1]
+                    else:
+                        if len(name)<13 or name[11:12]!=b" ":
+                            continue
+                        name=name[12:]
+                    report(name,kind,code)
         size = out.tell()
         require(size <= 16 * 1024 * 1024, "base verification output bound exceeded")
         return code, size
@@ -548,6 +567,19 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     required.add(Path("etc/fstab"))
 
     def confirm_missing(rel, ancestors):
+        for attempt in range(3):
+            try:
+                return confirm_once(rel, ancestors)
+            except _AncestorGone:
+                # Only a relative component lookup can race. Loss of the
+                # absolute source root or a guard input is never churn.
+                if attempt==2:
+                    raise
+
+    class _AncestorGone(FileNotFoundError):
+        pass
+
+    def confirm_once(rel, ancestors):
         """Re-walk the live namespace only. Never infer absence from a failed open."""
         nonlocal vanished
         report=getattr(guard,"record_missing",None)
@@ -570,7 +602,10 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                     return
                 require(depth+1<len(rel.parts) and stat.S_ISDIR(info.st_mode),
                         "base source identity changed")
-                child=os.open(name,flags,dir_fd=fd)
+                try:
+                    child=os.open(name,flags,dir_fd=fd)
+                except FileNotFoundError as exc:
+                    raise _AncestorGone(exc.errno,exc.strerror,exc.filename) from exc
                 os.close(fd)
                 fd=child
         finally:
@@ -685,9 +720,16 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     if added:
         for rel in added:
             live=source_root/rel
-            info=live.lstat()
-            require(stat.S_ISREG(info.st_mode) and sqlite_header(live,info),
-                    "base SQLite inventory changed during copy")
+            try:
+                info=live.lstat()
+                require(stat.S_ISREG(info.st_mode) and sqlite_header(live,info),
+                        "base SQLite inventory changed during copy")
+            except FileNotFoundError as exc:
+                if exc.filename!=str(live):
+                    raise
+                # Never retain the flat copy. The independent native capture
+                # will either verify this resource or record its omission.
+                _check(guard,deadline)
             for suffix in ("",*sidecars):
                 _remove_partial_file(root,Path(str(root/rel)+suffix))
                 root_excluded.add(str(rel)+suffix)
@@ -710,17 +752,47 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     # Capture the approved mutable set as a coherent small set. No generic
     # omission of changed paths: a concurrent modification fails this attempt.
     mutable=[source_root/path(p).relative_to("/") for p in spec["mutable_files"]]
-    prior={p:_stamp(p) for p in mutable}
+    prior={}
+    errors=[]
+    def missing_input(exc,p):
+        if exc.filename!=str(p):
+            raise exc
+        _check(guard,deadline)
+        errors.append({"resource":str(p.relative_to(source_root)),"reason":"source-unavailable","errno":2})
     for p in mutable:
+        try:
+            prior[p]=_stamp(p)
+        except FileNotFoundError as exc:
+            missing_input(exc,p)
+    for p in list(prior):
         dst=root/p.relative_to(source_root)
         if resumed:_remove_partial_file(root,dst)
-        _copy_file(p,dst,guard,deadline)
-    require(all(_stamp(p)==s for p,s in prior.items()), "mutable base set changed")
+        guarding=False
+        def checked():
+            nonlocal guarding
+            guarding=True
+            _check(guard,deadline)
+            guarding=False
+            return True
+        try:
+            _copy_file(p,dst,checked,deadline)
+        except FileNotFoundError as exc:
+            if guarding or exc.filename!=str(p) or exc.__context__ is not None:
+                raise
+            if os.path.lexists(dst):
+                _remove_partial_file(root,dst)
+            missing_input(exc,p)
+            del prior[p]
+    for p,s in prior.items():
+        try:
+            require(_stamp(p)==s, "mutable base set changed")
+        except FileNotFoundError as exc:
+            missing_input(exc,p)
     record=[]
     _independent_databases(root,source_root,native,guard,deadline,resumed,record)
     _rewrite_boot(root,firmware,enrollment,source_identity)
     verify_ipc(spec,source_root)
     _check(guard,deadline)
-    if any(row["status"]=="omitted" for row in record):
-        return {"status":"partial","vanished_entries":vanished,"databases":record,"media_written":False,"restore_verified":False}
+    if errors or any(row["status"]=="omitted" for row in record):
+        return {"status":"partial","mutable_errors":errors,"vanished_entries":vanished,"databases":record,"media_written":False,"restore_verified":False}
     return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":False}
