@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
+import re
 import socket
 import stat
 import subprocess
@@ -134,10 +136,17 @@ def main(args):
         return catalog()
     if args or socket.gethostname().split(".")[0] != "gway-001":
         return 2
-    if Path(__file__) != RUNNER or Path.cwd() != ROOT:
+    if Path.cwd() != ROOT:
         return 2
     trusted(RUNNER)
+    # Digest-bound sudo may execute the already verified descriptor.
+    if Path(__file__) != RUNNER:
+        if not (os.geteuid() == 0 and re.fullmatch(r"/(?:dev/fd|proc/self/fd)/[0-9]+", __file__)
+                and RUNNER.samefile(__file__)):
+            return 2
     if os.geteuid() != 0:
+        if pwd.getpwuid(os.geteuid()).pw_name != "gway-box-deploy":
+            return 3
         # Only the separately approved, argument-free operator command.
         # No password prompt, environment forwarding or fallback transport.
         return subprocess.run(["/usr/bin/sudo", "-n", "--", str(RUNNER)],
