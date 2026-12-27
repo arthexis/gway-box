@@ -27,6 +27,13 @@ class Deferred(ValueError):
     pass
 
 
+class TransferFailure(Deferred):
+    def __init__(self, status, *, verifying):
+        super().__init__("base verification failed" if verifying else "base copy failed")
+        self.status = status
+        self.verifying = verifying
+
+
 def require(ok, reason):
     if not ok:
         raise Deferred(reason)
@@ -287,6 +294,75 @@ def _package_closure(source_root, candidate_root, exclusions, guard, deadline):
     return True
 
 
+def _independent_databases(root, source, native, guard, deadline, resumed, record):
+    """Only database-local read failures may omit a resource.
+
+    SQLite works on a shadow and writes into a private temporary directory.
+    Publish verified files only after all handles close. A failure in the
+    guard, cleanup, publication, storage, or integrity check always escapes.
+    """
+    for rel in sorted(native):
+        _check(guard,deadline)
+        src,dst=source/rel,root/rel
+        for suffix in ("","-wal","-shm","-journal"):
+            item=Path(str(dst)+suffix)
+            if resumed:
+                _remove_partial_file(root,item)
+            require(not os.path.lexists(item),"typed base destination unavailable")
+        require(dst.parent.resolve(strict=True)==dst.parent,"unsafe private typed destination")
+        parent=dst.parent.stat()
+        guarding=False
+        def checked():
+            nonlocal guarding
+            guarding=True
+            _check(guard,deadline)
+            guarding=False
+            return True
+        issue=None
+        with tempfile.TemporaryDirectory(dir=root.parent,prefix=".sqlite-") as name:
+            scratch=Path(name)
+            tmp=scratch/"snapshot"
+            try:
+                _sqlite(src,tmp,checked,deadline)
+            except Exception as exc:
+                if guarding or isinstance(exc,(MemoryError,TimeoutError,RecursionError,
+                                                sqlite3.Error,AssertionError)):
+                    raise
+                if isinstance(exc,OSError):
+                    if not (isinstance(exc,(FileNotFoundError,PermissionError))
+                            and exc.filename==str(src)):
+                        raise
+                    issue={"reason":"source-unavailable","errno":exc.errno}
+                elif isinstance(exc,Deferred):
+                    if str(exc) not in ("native SQLite source set changed",
+                                        "native SQLite source changed during capture",
+                                        "typed base source changed during capture"):
+                        raise
+                    issue={"reason":"source-changed"}
+                else:
+                    # No live writes or pending owner operations here. Keep
+                    # bounded frame evidence, never messages or trace locals.
+                    issue={"reason":"snapshot-exception"}
+                issue["exception"]=type(exc).__name__[:64]
+                trace=exc.__traceback__
+                lines=[]
+                while trace:
+                    if trace.tb_frame.f_globals is globals():
+                        lines.append(trace.tb_lineno)
+                    trace=trace.tb_next
+                issue["lines"]=lines[-6:]
+            if issue is None:
+                _check(guard,deadline)
+                require(os.path.samestat(parent,dst.parent.lstat()),"private typed destination changed")
+                os.link(tmp,dst,follow_symlinks=False)
+        require(not os.path.lexists(scratch) and os.path.samestat(parent,dst.parent.lstat()),
+                "private typed destination changed")
+        _check(guard,deadline)
+        if issue is not None:
+            require(not os.path.lexists(dst),"private typed destination changed")
+        record.append({"resource":str(rel),"status":"omitted" if issue else "verified",**(issue or {})})
+
+
 def _checkpoint(root, firmware, pin):
     """Read a sealed ownership record, never adopt arbitrary existing trees."""
     root,firmware=map(Path,(root,firmware))
@@ -523,11 +599,14 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         for retry in range(spec["retries"]):
             _check(guard,deadline)
             code,_=runner([*opts,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
-            require(code in (0,24), "base copy failed")
+            if code not in (0,24):
+                raise TransferFailure(code, verifying=False)
             code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes",
                                  str(src)+"/",str(dst)+"/"],guard,deadline)
             if code==0 and changes==0:
                 return
+        if code:
+            raise TransferFailure(code, verifying=True)
         raise Deferred("base source did not stabilize within reviewed retry bound")
     copy(source_root,root,root_excluded,False)
     # Reconcile the actual static payload: a new database introduced after
@@ -569,11 +648,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if resumed:_remove_partial_file(root,dst)
         _copy_file(p,dst,guard,deadline)
     require(all(_stamp(p)==s for p,s in prior.items()), "mutable base set changed")
-    for rel in sorted(native):
-        if resumed:
-            for suffix in ("","-wal","-shm","-journal"):_remove_partial_file(root,Path(str(root/rel)+suffix))
-        _sqlite(source_root/rel,root/rel,guard,deadline)
+    record=[]
+    _independent_databases(root,source_root,native,guard,deadline,resumed,record)
     _rewrite_boot(root,firmware,enrollment,source_identity)
     verify_ipc(spec,source_root)
     _check(guard,deadline)
+    if any(row["status"]=="omitted" for row in record):
+        return {"status":"partial","databases":record,"media_written":False,"restore_verified":False}
     return {"status":"base-generated","resumed":resumed,"source_untouched":True,"media_written":False}

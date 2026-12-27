@@ -159,7 +159,7 @@ def _admission_sample(budget, workspace, deadline, *, clock=time.monotonic,
         return result
 
 
-def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, clock=time.monotonic,
+def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, progress=None, clock=time.monotonic,
                   sleep=time.sleep, **options):
     """Back off at a safe checkpoint. Never re-enter an effect or renew the deadline."""
     delay = 1.0
@@ -171,6 +171,8 @@ def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, clock=
                 pause()
             if clock() + delay + 2.1 >= deadline:
                 raise
+            if progress is not None:
+                progress.pacing_waits = min(999999, getattr(progress, "pacing_waits", 0) + 1)
             sleep(delay)
             revalidate()
             if clock() >= deadline:
@@ -385,7 +387,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 stable_evidence(fresh)
                 if on_resume is not None:
                     on_resume(fresh)
-            return _paced_sample(budget,path,limit,revalidate,pause=pause_copy,**options)
+            return _paced_sample(budget,path,limit,revalidate,pause=pause_copy,progress=episode,**options)
 
         def check():
             value=authority()
@@ -473,6 +475,24 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 mappings=plan["mappings"],enrollment=enrollment,
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
                 capture_pin=review_sha256,selected_sqlite=selected_sqlite)
+            if base_result["status"] == "partial":
+                # The base is a prerequisite for every later stage. This is a
+                # private inventory only, never a seal or a completion receipt.
+                rows=base_result["databases"]
+                missing=[row for row in rows if row["status"]=="omitted"]
+                if not missing or not base_guard():
+                    raise Deferred("partial base custody unavailable")
+                summary={"schema_version":1,"status":"partial","request_id":request,
+                         "phase":"base","review_required":True,"media_written":False,
+                         "restore_verified":False,"verified_databases":len(rows)-len(missing),
+                         "omitted_databases":len(missing),
+                         "blocked":["selected-stage","assembly","media","restore"]}
+                manifest={**summary,"review_sha256":review_sha256,"databases":rows,
+                          "captured":["static-root","firmware","mutable-set"]}
+                pin=supervisor.write_receipt(workspace,"exceptions-"+request+".json",manifest)
+                return {**summary,"manifest_sha256":pin,"pacing_waits":getattr(episode,"pacing_waits",0)}
+            if base_result["status"]!="base-generated":
+                raise Deferred("unverified base result")
             assembly.private_base_parent(base_root,base_firmware,workspace)
             _prepare_archive_base(root,bindings,base_root,deadline,base_guard)
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),

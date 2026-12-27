@@ -124,6 +124,37 @@ else:
         self.assertTrue(os.path.samestat((root/"state/ordinary").stat(),(root/"state/hardlink").stat()))
         self.assertEqual((root/"state/cursor").read_bytes(),b"1")
 
+    def test_independent_failures_do_not_publish_partial_databases(self):
+        from unittest.mock import patch
+        for db in ("aaa.sqlite","aab.sqlite","zzz.sqlite"):
+            shutil.copyfile(self.source/"state/active.sqlite",self.source/"state"/db)
+        original=base._sqlite
+        def capture(src,dst,*args):
+            if src.name.startswith("aa"):
+                dst.write_bytes(b"unfinished")
+                raise RuntimeError("private credential")
+            original(src,dst,*args)
+        with patch.object(base,"_sqlite",side_effect=capture):
+            result=self.run_base()
+        self.assertEqual(result["status"],"partial")
+        self.assertFalse(result["restore_verified"])
+        self.assertFalse(result["media_written"])
+        self.assertNotIn("credential",str(result))
+        self.assertEqual([row["status"] for row in result["databases"]],
+                         ["omitted","omitted","verified","verified"])
+        self.assertFalse((self.parent/"root/state/aaa.sqlite").exists())
+        self.assertFalse(list(self.parent.glob(".sqlite-*")))
+        self.assertTrue((self.parent/"root/state/zzz.sqlite").is_file())
+
+    def test_hard_fault_stops_independent_capture(self):
+        from unittest.mock import patch
+        for error in (sqlite3.DatabaseError("corrupt"),OSError(28,"full"),
+                      base.Deferred("native SQLite source integrity failed")):
+            with patch.object(base,"_sqlite",side_effect=error):
+                with self.assertRaises(type(error)):
+                    base._independent_databases(self.source,self.source,
+                        [Path("state/new.sqlite")],lambda:True,time.monotonic()+1,False,[])
+
     def test_automatic_sqlite_discovery_and_explicit_archive(self):
         self.spec["native_sqlite"]=[]
         archived=self.source/"state/old.sqlite"

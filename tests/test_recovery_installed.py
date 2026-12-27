@@ -531,7 +531,7 @@ class InstalledTests(unittest.TestCase):
         for exc, reason in (
                 (installed.coordinator.system.AggregateCPUDeferred("private detail"),
                  "installed-recovery-aggregate-cpu-pressure"),
-                (ValueError("private detail"), "installed-recovery-unclassified-failure")):
+                (ValueError("private detail"), "installed-recovery-dispatch-invalid-value")):
             output=io.StringIO()
             with patch.object(cli,"load_script",return_value=installed), patch.object(
                     installed,"run",side_effect=exc), redirect_stdout(output):
@@ -558,6 +558,51 @@ class PrivateReadTests(unittest.TestCase):
 
 
 class AdmissionReceipts(unittest.TestCase):
+    def test_all_base_deferrals_have_fixed_redacted_reasons(self):
+        import ast
+        import inspect
+        base=installed.coordinator.assembly.base_capture
+        codes=set()
+        for call in ast.walk(ast.parse(inspect.getsource(base))):
+            if not isinstance(call,ast.Call) or not isinstance(call.func,ast.Name):
+                continue
+            if call.func.id not in ("require","Deferred"):
+                continue
+            arg=call.args[-1]
+            if isinstance(arg,ast.Constant):
+                codes.add(arg.value)
+        self.assertGreater(len(codes),50)
+        self.assertFalse(codes-installed._BASE_FAILURES)
+        for msg in codes:
+            reason=installed.public_reason(base.Deferred(msg))
+            self.assertRegex(reason,r"^installed-recovery-[a-z0-9-]+$")
+            self.assertNotIn("unexpected",reason)
+
+    def test_error_classes_exit_codes_and_pacing_are_private(self):
+        c=installed.coordinator
+        base=c.assembly.base_capture
+        for error,token in ((PermissionError(13,"secret","/private"),"os-errno-13"),
+                            (TypeError("secret"),"type-error"),
+                            (subprocess.CalledProcessError(23,["secret"]),"process-exit-23"),
+                            (TimeoutError("secret"),"timeout"),
+                            (base.TransferFailure(23,verifying=True),"rsync-verify-exit-23"),
+                            (base.TransferFailure(12,verifying=False),"rsync-copy-exit-12"),
+                            (Exception("secret"),"unexpected-exception")):
+            def transaction(*,episode):
+                episode.phase_name="base"
+                episode.pacing_waits=3
+                raise error
+            with patch.object(c,"_transaction",transaction):
+                try:
+                    c._execute()
+                except Exception as exc:
+                    reason=installed.public_reason(exc)
+                    self.assertIn(token+"-phase-base-waits-3",reason)
+                    self.assertNotIn("secret",reason)
+                    self.assertNotIn("/",reason)
+                else:
+                    self.fail("exception swallowed")
+
     def test_history_and_live_maintenance_are_distinct(self):
         journal = installed.coordinator.journal
         with tempfile.TemporaryDirectory() as directory:
@@ -581,7 +626,7 @@ class AdmissionReceipts(unittest.TestCase):
                 (c.system.SwapReadDeferred("swap reads exceed reviewed bound"), "swap-read-pressure"),
                 (c.system.Deferred("memory paging activity exceeds reviewed bound"), "paging-pressure"),
                 (c.system.PagingDeferred(True,True,False,True), "paging-pgmajfault-pgscan-direct-pswpout"),
-                (ValueError("/private/selector"), "unclassified-failure")):
+                (ValueError("/private/selector"), "dispatch-invalid-value")):
             def transaction(*, episode):
                 episode.phase_name = "admission"
                 raise error
@@ -591,7 +636,7 @@ class AdmissionReceipts(unittest.TestCase):
                 except Exception as exc:
                     self.assertIs(exc, error)
                     self.assertEqual(installed.public_reason(exc),
-                                     "installed-recovery-"+reason+"-phase-admission")
+                                     "installed-recovery-"+reason+"-phase-admission-waits-0")
                 else:
                     self.fail("exception swallowed")
 
