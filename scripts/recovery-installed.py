@@ -684,7 +684,8 @@ def validate_recurring(envelope):
 class Attempt:
     """A process-local capability. Never deserialize a lease or renew its deadline."""
 
-    def __init__(self, envelope, pin, mode):
+    def __init__(self, envelope, pin, mode, *, pilot=False):
+        self.pilot = pilot
         self.pin = pin
         template = validate_recurring(envelope)
         self.bundle = copy.deepcopy(template)
@@ -709,6 +710,7 @@ class Attempt:
             record = _parse(raw)
             selected.inv.fields(record, ("schema_version", "dispatch_sha256", "enabled",
                 "erase_enrollment_sha256", "modes", "valid_from", "valid_until")
+                + (("single_use", "selection_sha256") if self.pilot else ())
                 + (("revisions",) if "revisions" in record else ()))
             require(record["enabled"] is True, "owner-policy-revoked")
             require(type(record["schema_version"]) is int and record["schema_version"] == 1
@@ -720,6 +722,11 @@ class Attempt:
             begin, end = record["valid_from"], record["valid_until"]
             require(type(begin) is int and type(end) is int and 0 <= begin <= time.time() < end,
                     "run-authority-expired")
+            if self.pilot:
+                require(record["single_use"] == PILOT and record["modes"] == ["manual"]
+                        and self.mode == "manual" and end - begin <= 86400
+                        and record["selection_sha256"] == self.review["selection_sha256"],
+                        "run-authority-invalid")
             revisions = record.get("revisions", {})
             require(type(revisions) is dict,
                     "service-record-invalid")
@@ -1034,7 +1041,7 @@ class Attempt:
             require(gate["eligible"], "outside-window")
             request = hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]
         else:
-            request = secrets.token_hex(16)
+            request = self.claimed_request if self.pilot else secrets.token_hex(16)
         review["request_id"] = request
         _gate(self.bundle, policy_raw, self.mode, now)
         plan = self.bundle["plan"]
@@ -1400,21 +1407,34 @@ def run(pin,mode,resume_from=None):
         return _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from)
 
 
-def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from=None):
+def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from=None,*,pilot=None):
     if bundle["schema_version"]==3:
-        attempt=Attempt(bundle,pin,mode)
+        attempt=pilot if pilot is not None else Attempt(bundle,pin,mode)
         try:
+            if pilot is not None:
+                _pilot_claim(attempt, secrets.token_hex(16))
             current=attempt.derive(policy_raw,datetime.now(timezone.utc))
 
             def execute(**options):
                 attempt.check()
                 _remember(pin,current,bundle["template"])
                 attempt.check()
+                if pilot is not None:
+                    options["owner_target_check"] = _pilot_recheck
                 return coordinator.execute_recovery(**options, **({"resume_from":resume_from} if resume_from is not None else {}))
 
-            return _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
+            result = _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
                              slot_directory=OPPORTUNITIES,loader=partial(_provider,attempt=attempt),
                              execute=execute,legacy_check=lambda: attempt.check() and systemd.verify_legacy_inactive())
+            if pilot is not None:
+                require(result.get("request_id") == attempt.claimed_request, "run-authority-changed")
+            return result
+        except Exception as exc:
+            if pilot is not None and hasattr(attempt, "claimed_request"):
+                selected.supervisor.write_receipt(PILOT_STATE, "terminal.json",
+                    dict(status="not-confirmed", request_id=attempt.claimed_request,
+                         reason=public_reason(exc), restore_verified=False))
+            raise
         finally:
             attempt.closed=True
     return _dispatch(bundle,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
@@ -1877,3 +1897,135 @@ def _reason(exc):
     if component:
         reason += "-"+_failure_kind(exc)
     return "installed-recovery-"+reason
+
+
+# This unit is deliberately single-use for the reviewed 001 pilot. Its
+# selector is not a caller-supplied path, request, mode or executable.
+PILOT = "gway-001-full-kindle-archive-sdb-v1"
+PILOT_STATE = Path("/var/lib/gway-box-owner-once")
+PILOT_RESOURCES = frozenset("""
+boot-root node-identity worktrees codex-primary codex-agent agent-state remote-jobs
+executor-jobs remote-fault-history remote-receipts csms postgres reports-warehouse
+reports-auth reports-cursors desktop-index desktop-blobs mail-index arthexis-local
+arthexis-app arthexis-state kindle-state peripheral-config
+""".split())
+
+
+def _pilot_hash(value):
+    require(isinstance(value, str), "target-not-authorized")
+    return hashlib.sha256(value.encode("ascii")).hexdigest()[:16]
+
+
+def _pilot_target(device, observation):
+    rows = {row["path"]: (row, disk) for row, disk, _ in coordinator.card.media.flatten(observation)}
+    def bound(path, parent, size):
+        row, disk = rows[path]
+        require(disk == parent and row["size"] == size, "target-not-authorized")
+        return row
+
+    disk = bound("/dev/sdb", "/dev/sdb", 125069950976)
+    require(device["device"] == "/dev/sdb" and disk["tran"] == "usb"
+            and _pilot_hash(disk["serial"]) == "ae848fc5b34e3f9b", "target-not-authorized")
+    for path, size, part, fs in (
+            ("/dev/sdb1", 536870912, "01f540d8fb73809d", "abc7763ad1cc66b6"),
+            ("/dev/sdb2", 124524691456, "e5dafa9824e96f06", "d0aa4c948e2b029d")):
+        row = bound(path, "/dev/sdb", size)
+        require(_pilot_hash(row["partuuid"]) == part and _pilot_hash(row["uuid"]) == fs,
+                "target-not-authorized")
+    bound("/dev/mmcblk0", "/dev/mmcblk0", 128177930240)
+    boot = bound("/dev/mmcblk0p1", "/dev/mmcblk0", 536870912)
+    root = bound("/dev/mmcblk0p2", "/dev/mmcblk0", 127632670720)
+    unlock = bound("/dev/sda", "/dev/sda", 8086618112)
+    require("/boot/firmware" in boot["mountpoints"] and "/" in root["mountpoints"]
+            and _pilot_hash(root["partuuid"]) == "23ffbfb1f6545740"
+            and _pilot_hash(boot["partuuid"]) == "020f0ebc4343f619"
+            and _pilot_hash(unlock["serial"]) == "644a9a1071878326"
+            and device["protected_devices"]["/mnt/bastion-unlock"]["disk"] == "/dev/sda",
+            "target-not-authorized")
+
+
+def _pilot_selection(bundle, record):
+    bindings = {row["id"]: row for row in bundle["selection"]["bindings"]}
+    require(bundle["review"]["box_id"] == "gway-001"
+            and bundle["review"].get("disposable_target") is True
+            and bundle["custody"]["prior_format"] == "disposable-target-v1"
+            and "base_capture" in bundle["plan"]
+            and record["selection_sha256"] == digest(bundle["selection"])
+            and PILOT_RESOURCES <= bindings.keys()
+            and bindings["kindle-state"].get("kindle_disposition") == "archive-only-v1",
+            "owner-contract-invalid")
+
+
+def _pilot_idle():
+    # The existing package, state and owner transactions remain authoritative.
+    output = subprocess.check_output(
+        ["/usr/bin/systemctl", "list-jobs", "--no-pager", "--output=json"],
+        timeout=5, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+    jobs = json.loads(output)
+    require(type(jobs) is list and all(job["unit"] == "gway-box-owner-once.service"
+            and job["type"] == "start" for job in jobs), "resource-unavailable")
+    processes = subprocess.check_output(["/usr/bin/ps", "-eo", "comm="], timeout=5,
+        stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}).splitlines()
+    require(not {p.strip().lower() for p in processes}.intersection(
+        {b"runner.worker", b"ansible-playboo", b"ansible-playbook", b"rsync", b"rpi-clone"}),
+        "resource-unavailable")
+
+
+def _pilot_execute():
+    require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and sys.dont_write_bytecode
+            and socket.gethostname().split(".")[0] == "gway-001", "run-authority-invalid")
+    selected.supervisor.private_directory(PILOT_STATE)
+    for name in ("consumed.json", "consumed.json.pending", "terminal.json", "terminal.json.pending"):
+        require(not os.path.lexists(PILOT_STATE / name), "run-evidence-replayed")
+    record = _parse(_read(AUTHORIZATION, uid=0, private=True))
+    pin = record["dispatch_sha256"]
+    envelope, policy, provider = _installed_inputs(pin, "manual")
+    require(envelope["schema_version"] == 3, "run-authority-invalid")
+    _pilot_selection(envelope["template"], record)
+    with _node_scope(envelope):
+        attempt = Attempt(envelope, pin, "manual", pilot=True)
+        require(attempt.record == record, "run-authority-changed")
+        require(record["valid_until"] - time.time() >= attempt.review["estimated_seconds"],
+                "run-authority-expired")
+        _pilot_idle()
+        device_view = coordinator._observe(attempt.deadline)
+        _pilot_target(coordinator.card.media.match(attempt.bundle["enrollment"], device_view),
+                      device_view)
+        return _run_bound(envelope, policy, provider, pin, "manual", pilot=attempt)
+
+
+def _pilot_recheck(device, observation):
+    _pilot_idle()
+    _pilot_target(device, observation)
+
+
+def _pilot_claim(attempt, request):
+    # Exclusive, fsynced before invoking any owner callback. A crash leaves
+    # the authorization spent, including an interrupted receipt publication.
+    selected.supervisor.write_receipt(PILOT_STATE, "consumed.json",
+        dict(operation=PILOT, request_id=request, started=int(time.time())))
+    attempt.claimed_request = request
+    attempt.check()
+
+
+def pilot_main():
+    try:
+        result = _pilot_execute()
+        complete = (result.get("status") == "copy-completed-pending-boot"
+                    and all(result.get(k) is True for k in
+                            ("copy_complete", "flushed", "unmounted", "boot_reference_verified"))
+                    and result.get("boot_tested") is False and result.get("restore_verified") is False)
+        summary = dict(status="pending-boot" if complete else "incomplete",
+                       request_id=result["request_id"], restore_verified=False)
+        selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", summary)
+        print(json.dumps(summary))
+        return 0 if complete else 3
+    except Exception as exc:
+        print(json.dumps(dict(status="not-confirmed", reason=public_reason(exc))))
+        return 3
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--owner-once"]:
+        raise SystemExit(2)
+    raise SystemExit(pilot_main())

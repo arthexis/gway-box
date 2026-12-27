@@ -327,7 +327,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
              root_scope, media_scope, assembled_verifier, group_scope_factory,
              verifiers, owner_adapters, owner_import_paths, package_scope,
              observe, offline, assemble, writer, budget_factory, dispatch_sha256=None,
-             guarded_mounts=False, resume_from=None):
+             guarded_mounts=False, resume_from=None, owner_target_check=None):
     review,inventory,dependencies,selection,approval,plan,enrollment=(
         selected._freeze(v) for v in (review,inventory,dependencies,selection,approval,plan,enrollment))
     selected._sha(review_sha256)
@@ -519,6 +519,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         root_evidence=check()
         observation=observe(deadline)
         device=card.media.match(enrollment,observation)
+        if owner_target_check is not None:
+            owner_target_check(device, observation)
         assembly.verify_generation_source(plan,enrollment,request,observation)
         protected=tuple(sorted({v[k] for v in device["protected_devices"].values()
                                 for k in ("disk_number","mounted_number")}))
