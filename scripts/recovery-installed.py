@@ -1267,6 +1267,8 @@ def _check_profile(bundle, policy_raw, mode):
     raw = _read(FLEET_ROOT/"profile.json", uid=0, private=True)
     require(hashlib.sha256(raw).hexdigest()==binding["profile_sha256"], "owner-contract-changed")
     profile = _parse(raw)
+    require(profile.get("direct")==dict(scope="root-and-firmware",paths=binding["exclusions"],
+                base_capture_sha256=digest(bundle["plan"]["base_capture"])), "owner-contract-changed")
     require(all(binding[k]==profile[k] for k in ("root_partuuid","protected_mounts","inventory_sha256"))
             and profile["enrollment"]==bundle["enrollment"]
             and profile["machine_sha256"]==bundle["custody"]["machine_id_sha256"],

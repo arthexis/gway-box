@@ -39,7 +39,15 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
     require(contract.digest(raw) == pin, "profile pin")
     profile = decode(raw)
     contract.fields(profile, "version box_id purpose modes machine_sha256 root_partuuid "
-                             "protected_mounts inventory_sha256 enrollment exclusions stage")
+                             "protected_mounts inventory_sha256 enrollment exclusions stage"
+                             + (" direct" if "direct" in profile else ""))
+    if "direct" in profile:
+        direct = profile["direct"]
+        contract.fields(direct, "scope base_capture_sha256 paths")
+        require(direct["scope"]=="root-and-firmware" and type(direct["paths"]) is dict
+                and type(direct["base_capture_sha256"]) is str
+                and re.fullmatch("[0-9a-f]{64}",direct["base_capture_sha256"]),
+                "invalid direct capture profile")
     require(type(profile["version"]) is int and profile["version"] == 1, "profile version")
     require(profile["purpose"] in ("operational-recovery", "full-archive", "clean-rebuild"),
             "unknown purpose")
@@ -182,7 +190,8 @@ def dispatch_binding(profile_bytes, pin, exclusions):
     profile = decode(profile_bytes)
     require(profile["stage"] is not None and profile["purpose"]=="operational-recovery",
             "profile lacks private stage review")
-    require(set(exclusions)==set(profile["exclusions"]), "incomplete exclusion mapping")
+    require("direct" in profile and profile["direct"]["paths"]==exclusions
+            and set(exclusions)==set(profile["exclusions"]), "incomplete exclusion mapping")
     tools = {name: contract.digest(Path(__file__).with_name(name+".py").read_bytes())
              for name in ("recovery_providers","recovery_discovery","recovery-fleet")}
     return dict(profile_sha256=pin, tools=tools, exclusions=dict(exclusions),

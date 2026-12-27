@@ -231,6 +231,8 @@ class InstalledTests(unittest.TestCase):
         (system/"boot").mkdir(exist_ok=True)
         (system/"etc/hostname").write_text(self.fixture_node)
         fx.profile.update(box_id=self.fixture_node, enrollment=b["enrollment"], exclusions={},
+                          direct=dict(scope="root-and-firmware",paths={},
+                                      base_capture_sha256=installed.digest(b["plan"]["base_capture"])),
                           stage=dict(policy_sha256=b["review"]["policy_sha256"],
                                      approved_sha256=b["review"]["approval_sha256"]))
         fx.packages(b["inventory"],b["dependencies"])
@@ -268,7 +270,11 @@ class InstalledTests(unittest.TestCase):
             if path.parent==installed.COMPONENTS:
                 return sources[path.stem]
             return path.read_bytes()
+        def unexpected(exc):
+            # Expose the original traceback in these synthetic success cases only.
+            raise exc
         with ExitStack() as stack:
+            stack.enter_context(patch.object(installed,"public_reason",unexpected))
             for target, name, value in ((installed,"__file__",str(runtime/"scripts/recovery-installed.py")),
                     (installed,"_read",read),(installed,"SYSTEM_ROOT",system),
                     (installed,"FLEET_ROOT",release),(installed.socket,"gethostname",lambda:self.fixture_node),
@@ -326,6 +332,14 @@ class InstalledTests(unittest.TestCase):
                     self.assertFalse(result["restore_verified"])
                     raise InterruptedError("fixture confirmed")
                 self.assertEqual(code,0,output.getvalue())
+                if hasattr(self,"fixture_node"):
+                    copy_count = f.events.count("usb")
+                    resumed = io.StringIO()
+                    with redirect_stdout(resumed):
+                        self.assertEqual(cli.main(["backup","resume-closed","--request-id",
+                            b["review"]["request_id"],"--dispatch-sha256",self.pin]),0)
+                    self.assertEqual(json.loads(resumed.getvalue())["status"],"copy-completed-pending-boot")
+                    self.assertEqual(copy_count,f.events.count("usb"))
             return json.loads(output.getvalue())
         f.run_stream(mode=mode,invoke=invoke,fault=fault)
 
