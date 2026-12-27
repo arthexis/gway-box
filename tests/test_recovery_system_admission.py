@@ -245,12 +245,29 @@ class ActivityTests(unittest.TestCase):
             with self.assertRaises(system.Deferred) as failure:
                 self.observe(initial=True)
             self.assertNotIsInstance(failure.exception, system.SwapReadDeferred)
+            self.t += 0.2
         def busy_disk():
             cold()
             self.disk_weight += 100000
         self.advance_hook = busy_disk
         with self.assertRaisesRegex(system.Deferred, "block activity"):
             self.observe(initial=True)
+
+    def test_exact_paging_counters_and_capacity_precedence(self):
+        for key,flags in (("pgmajfault",(True,False,False,False)),
+                          ("pgscan_direct",(False,True,False,False)),
+                          ("pswpout",(False,False,False,True))):
+            def increase():
+                self.vm[key]+=10
+            self.advance_hook=increase
+            with self.assertRaises(system.PagingDeferred) as error:
+                self.observe(initial=True)
+            self.assertEqual(error.exception.counters,flags)
+            self.t+=1
+        self.fs.f_favail=0
+        with self.assertRaisesRegex(system.Deferred,"capacity") as error:
+            self.observe(initial=True)
+        self.assertNotIsInstance(error.exception,system.LoadPressure)
 
     def test_paging_disk_and_blocked_tasks(self):
         self.advance_hook=lambda:self.vm.__setitem__("pswpout",1)

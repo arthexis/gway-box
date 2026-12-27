@@ -64,6 +64,44 @@ class BaseTests(unittest.TestCase):
                 enrollment=self.enrollment,source_identity=self.identity,guard=guard,
                 deadline=time.monotonic()+60,capture_pin="a"*64,runner=runner or self.copy_fixture)
 
+    def test_live_copy_group_pauses_until_revalidated(self):
+        from unittest.mock import patch
+        import subprocess
+        import sys
+        marker=self.top/"progress"
+        worker="""import os, sys, time
+child=os.fork()
+if child:
+    os.waitpid(child,0)
+else:
+    with open(sys.argv[1],"wb",buffering=0) as out:
+        for i in range(80):
+            out.write(b"x")
+            time.sleep(.01)
+    os._exit(0)
+"""
+        popen=subprocess.Popen
+        def start(args, **kw):
+            return popen([sys.executable,"-IB","-c",worker,str(marker)],**kw)
+        seen=[]
+        def guard():
+            return True
+        def check(pause):
+            if not seen and marker.exists() and marker.stat().st_size:
+                pause()
+                time.sleep(.05)
+                size=marker.stat().st_size
+                self.assertLess(size,80)
+                time.sleep(.15)
+                self.assertEqual(marker.stat().st_size,size)
+                seen.append(size)
+            return True
+        guard.copy_guard=check
+        with patch.object(base.subprocess,"Popen",side_effect=start):
+            self.assertEqual(base._rsync([],guard,time.monotonic()+15),(0,0))
+        self.assertTrue(seen)
+        self.assertEqual(marker.stat().st_size,80)
+
     def test_generated_base_from_fresh_destination(self):
         result=self.run_base()
         self.assertEqual(result["status"],"base-generated")

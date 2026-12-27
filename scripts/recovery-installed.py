@@ -1393,6 +1393,13 @@ def _reason(exc):
         return "installed-recovery-reservation-busy"
     if isinstance(exc,FileExistsError) and exc.filename and str(exc.filename).startswith("scheduled-"):
         return "installed-recovery-run-evidence-replayed"
+    if type(exc) is coordinator.system.PagingDeferred:
+        names = ("pgmajfault", "pgscan-direct", "pswpin", "pswpout")
+        flags = exc.counters
+        if (type(flags) is tuple and len(flags) == len(names)
+                and all(type(v) is bool for v in flags) and any(flags)):
+            return "installed-recovery-paging-" + "-".join(
+                name for name, exceeded in zip(names, flags) if exceeded)
     if isinstance(exc, coordinator.system.AggregateCPUDeferred):
         return "installed-recovery-aggregate-cpu-pressure"
     if isinstance(exc, (Deferred, ValueError, coordinator.system.Deferred, selected.Deferred)) and len(exc.args)==1 and type(exc.args[0]) is str:

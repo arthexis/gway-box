@@ -159,6 +159,29 @@ def _admission_sample(budget, workspace, deadline, *, clock=time.monotonic,
         return result
 
 
+def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, clock=time.monotonic,
+                  sleep=time.sleep, **options):
+    """Back off at a safe checkpoint. Never re-enter an effect or renew the deadline."""
+    delay = 1.0
+    while True:
+        try:
+            measured = budget.observe(directory, **options)
+        except system.LoadPressure:
+            if pause is not None:
+                pause()
+            if clock() + delay + 2.1 >= deadline:
+                raise
+            sleep(delay)
+            revalidate()
+            if clock() >= deadline:
+                raise
+            delay = min(delay * 2, 10.0)
+        else:
+            if clock() >= deadline:
+                raise Deferred("reviewed run window ended")
+            return measured
+
+
 def _initial_budget(budget, workspace, *, deadline, window_open,
                     clock=time.monotonic, sleep=time.sleep):
     """Wait for transient aggregate CPU or isolated swap reads, before any owner/media effects.
@@ -341,15 +364,35 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     root_pins={"review_sha256":review_sha256,"owner_runtime_sha256":review["owner_runtime_sha256"],
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
     with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
-        maintenance = False
-        def check():
+        pause_copy = None
+        started = False
+        in_group = False
+        def authority():
             supervisor.remaining(deadline)
             if not opening<=datetime.now(timezone.utc)<closing:
                 raise Deferred("reviewed run window ended")
             _proof(packages,{},("root_package_lock_held",))
-            value=_proof(root,root_pins,root_flags)
-            measured=(budget.observe(workspace,binding=workspace_binding) if maintenance else
-                      _admission_sample(budget,workspace,deadline,binding=workspace_binding))
+            return _proof(root,root_pins,root_flags)
+
+        def measure(path, on_resume=None, **options):
+            if not started:
+                return _admission_sample(budget,path,deadline,**options)
+            # A provider scope may have stopped services. Do not hold it
+            # through a long wait: unwind through its restoration guard.
+            limit = min(deadline,time.monotonic()+6) if in_group else deadline
+            def revalidate():
+                fresh = authority()
+                stable_evidence(fresh)
+                if on_resume is not None:
+                    on_resume(fresh)
+            return _paced_sample(budget,path,limit,revalidate,pause=pause_copy,**options)
+
+        def check():
+            value=authority()
+            def update(fresh):
+                nonlocal value
+                value=fresh
+            measured=measure(workspace,update,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                 raise Deferred("staging budget not held")
             return value
@@ -369,24 +412,29 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             raise Deferred("independent prior generation missing")
         device_pins={"target_device_number":device["device_number"],"partition_device_numbers":partitions,
                      "protected_device_numbers":protected,"prior_device_number":prior}
-        def stable_root():
-            value=check()
+        def stable_evidence(value):
             if any(value.get(k)!=v for k,v in device_pins.items()):
                 raise Deferred("prior generation binding changed")
             return True
-        def unmounted():
-            stable_root()
+
+        def stable_root():
+            return stable_evidence(check())
+        def verify_source_and_media():
             if autonomous:
                 assembly.base_capture.verify_ipc(plan["base_capture"])
             observation=observe(deadline)
             card.media.recheck(device,enrollment,observation)
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
+        def unmounted():
+            stable_root()
+            return verify_source_and_media()
         unmounted()
         ledger.require_available(request)
         if autonomous:
             direct_scope.enter_context(_private_base_writer(base_root.parent))
             ledger.require_available(request)
+            started = True
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
@@ -399,11 +447,25 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 raise Deferred("autonomous base and selected staging capacity unavailable")
             def base_guard():
                 unmounted()
-                measured=_admission_sample(budget,workspace,deadline,binding=workspace_binding,initial=True)
+                resumed = False
+                def waited(_):
+                    nonlocal resumed
+                    resumed = True
+                measured=measure(workspace,waited,binding=workspace_binding,initial=True)
+                if resumed:
+                    verify_source_and_media()
                 current=os.statvfs(workspace)
                 return (measured.get("initial_budget_verified") is True
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]
                         and partial_inodes+free.f_ffree-current.f_ffree<=spec["max_inodes"])
+            def copy_guard(pause):
+                nonlocal pause_copy
+                pause_copy = pause
+                try:
+                    return base_guard()
+                finally:
+                    pause_copy = None
+            base_guard.copy_guard = copy_guard
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
             ledger.require_available(request)
             base_result=assembly.base_capture.build(spec, root=base_root,firmware=base_firmware,
@@ -434,14 +496,14 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             projection=budget.verify_projection(bindings,base,workspace,consume_base=True)
         else:
             projection=budget.verify_projection(bindings,base,workspace)
-        measured=_admission_sample(budget,workspace,deadline,binding=workspace_binding,initial=True)
+        measured=measure(workspace,binding=workspace_binding,initial=True)
         if (projection.get("projection_verified") is not True
                 or any(measured.get(k) is not True for k in ("initial_budget_verified",
                          "resource_pressure_clear","private_staging_storage_verified"))):
             raise Deferred("staging generation projection unavailable")
         unmounted()
         ledger.require_available(request)
-        maintenance = True
+        started = True
         token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)
@@ -479,7 +541,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 def recheck(self):
                     unmounted()
                     sample()
-                    measured=budget.observe(attempt,binding=staging_binding)
+                    measured=measure(attempt,binding=staging_binding)
                     if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                         raise Deferred("selected staging budget not held")
                     return {**pins,"staging_binding":measured["staging_binding"],
@@ -493,11 +555,18 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 held.recheck()
             finally:
                 active.clear()
+        @contextmanager
         def group_scope(name,directory,attempt_digest):
+            nonlocal in_group
             if len(active)!=1:
                 raise Deferred("selected provider evidence unavailable")
             active[0].recheck()
-            return group_scope_factory(name,directory,attempt_digest,active[0])
+            in_group = True
+            try:
+                with group_scope_factory(name,directory,attempt_digest,active[0]) as scope:
+                    yield scope
+            finally:
+                in_group = False
         result=selected.execute_selected_stage(attempt/"stage",policy_raw=policy_raw,
                 policy_sha256=exact["policy_sha256"],inventory=inventory,dependencies=dependencies,
                 selection=selection,approval=approval,approved_sha256=exact["approval_sha256"],
