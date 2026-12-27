@@ -311,8 +311,9 @@ class IntegrationTests(unittest.TestCase):
         for name in c.assembly.generation.MIN_RUNTIME:
             path=root/"opt/gway-box"/name
             path.parent.mkdir(parents=True,exist_ok=True)
-            path.write_bytes(name.encode())
-            manifest[name]=hashlib.sha256(name.encode()).hexdigest()
+            if not (hasattr(self,"fixture_node") and hasattr(self,"resume_from")):
+                path.write_bytes(name.encode())
+            manifest[name]=hashlib.sha256(path.read_bytes()).hexdigest()
         spec=dict(schema_version=1,source_node=self.review["box_id"],generation=self.review["request_id"],scope="partial",
                   resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",
                        kind="path",selector={"path":"opt/gway-box/scripts/snapshot-sqlite.py"},disposition="required")])

@@ -243,7 +243,16 @@ class InstalledTests(unittest.TestCase):
             machine_sha256=fx.profile["machine_sha256"],providers={},
             resources={key:dict(row,choice="include",present=True) for key,row in claims.items()})).encode()
         fx.profile["node_profile_sha256"] = local.sha(raw_choices)
-        fx.packages(b["inventory"],b["dependencies"])
+        recurring = getattr(self,"recurring",False)
+        components = None
+        if recurring:
+            self.provider = (ROOT/"owners/recovery-provider.py").read_bytes()
+            b["provider_sha256"] = local.sha(self.provider)
+            components = {name:("from fixture_owner import build\n"
+                "def build_authorities(bundle,**kwargs):\n"
+                f"    return build({name!r},bundle,kwargs)\n").encode()
+                for name in b["provider_components"]}
+        fx.packages(b["inventory"],b["dependencies"],sources=components)
         release = system/"etc/gway-box/fleet"
         import shutil
         if not release.exists():
@@ -263,12 +272,15 @@ class InstalledTests(unittest.TestCase):
         for name in files:
             target = runtime/name
             target.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copyfile(ROOT/name,target)
+            if hasattr(self.f,"resume_from"):
+                self.assertEqual(target.read_bytes(),(ROOT/name).read_bytes())
+            else:
+                shutil.copyfile(ROOT/name,target)
         manifest = {k:local.sha((runtime/k).read_bytes()) for k in files}
         generation.update(runtime_manifest=manifest, runtime_manifest_sha256=fixture.c.assembly.generation.audit.digest(manifest))
         b["custody"]["runtime_manifest_sha256"] = generation["runtime_manifest_sha256"]
         b["review"]["assembly_plan_sha256"] = installed.digest(b["plan"])
-        sources = {key:key.encode() for key in b["provider_components"]}
+        sources = components or {key:key.encode() for key in b["provider_components"]}
         for group in b["inventory"]["groups"]:
             name = group["id"]
             sources["group-"+name] = (release/"providers"/name/"package").read_bytes()
@@ -325,6 +337,22 @@ class InstalledTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(installed,"public_reason",unexpected))
             if getattr(self,"recurring",False):
+                def build(name, bundle, kwargs):
+                    from functools import partial
+                    self.assertEqual(bundle["fleet"],b["fleet"])
+                    f = self.f
+                    if name=="root":
+                        self.assertIn("guards",kwargs)
+                        return dict(root_scope=f.root_scope,assembled_verifier=f.kw["assembled_verifier"])
+                    if name=="media":
+                        return dict(media_scope=f.media_scope,hold_custody=f.media_scope)
+                    group = name.removeprefix("group-")
+                    members = next(g["members"] for g in bundle["inventory"]["groups"] if g["id"]==group)
+                    captures = {"history":f.f.capture_history} if "history" in members else {}
+                    return dict(scope=partial(self.group_scope,group),verify=f.f.kw["verifiers"][group],
+                                captures=captures,sqlite_sets=[],hold_admission=self.group_scope,
+                                verify_assembled=f.assembled)
+                stack.enter_context(patch.dict(sys.modules,fixture_owner=SimpleNamespace(build=build)))
                 def remember(pin,current,template):
                     saved = installed._restoration_record(pin,current,template)
                     installed._history(current["review"]["request_id"]).write_text(json.dumps(saved))
@@ -347,7 +375,7 @@ class InstalledTests(unittest.TestCase):
             yield
 
     def run_live_cli(self, mode, fault=None):
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stdout, nullcontext
         import io
         f=self.f
         def invoke():
@@ -364,11 +392,8 @@ class InstalledTests(unittest.TestCase):
             self.refresh()
             f.media_scope=f.kw["media_scope"]
             verifier=f.kw["assembled_verifier"]
-            def provider(raw, **kwargs):
+            def provider(raw):
                 def build(bundle):
-                    if getattr(self,"recurring",False):
-                        self.assertEqual(bundle["fleet"],b["fleet"])
-                        self.bundle = bundle
                     return {**self.builder(bundle),"assembled_verifier":verifier}
                 return build
             spec=importlib.util.spec_from_file_location("stream_cli",ROOT/"scripts/gway-box.py")
@@ -381,7 +406,7 @@ class InstalledTests(unittest.TestCase):
             with patch.object(cli,"load_script",return_value=installed), \
                  self.cli_inputs(b), \
                  patch.object(installed,"_sqlite_generation_coverage",return_value=set()), \
-                 patch.object(installed,"_provider",side_effect=provider), \
+                 (nullcontext() if getattr(self,"recurring",False) else patch.object(installed,"_provider",side_effect=provider)), \
                  patch.object(installed,"selected",fixture.c.selected), \
                  patch.object(installed,"coordinator",fixture.c), \
                  patch.object(installed,"OPPORTUNITIES",self.slot), \
