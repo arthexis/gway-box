@@ -69,9 +69,10 @@ a new window is approved. The previous 001 setup remains valid when there
 is no fleet release and its own runtime hashes are correct.
 
 The candidate must contain the approved profile and inventory under the
-same private path. Verify both digests after overlay assembly. #160 publication
-recovery still requires the exact original request, completed maintenance
-transaction and closed checkpoint. It runs no media operation. An incomplete root copy cannot be published as closed.
+same private path. Verify both digests after overlay assembly. Publication recovery requires the exact original request and closed
+checkpoint. Under #164 a matching durable closure may finish an interrupted
+maintenance commit after all owners exit. Otherwise the journal must already
+show completion. This recovery never reopens media. An incomplete root copy cannot be published as closed.
 For transfer recovery use a recurring v3 dispatch and a fresh authorized
 request under the same dispatch pin with `run-installed --resume-from OLD_ID`.
 A one-shot v2 dispatch cannot produce a new request under that same pin.

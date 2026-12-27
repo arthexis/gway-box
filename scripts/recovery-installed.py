@@ -1488,9 +1488,11 @@ def _resume_bound(bundle,pin,request):
     sv = coordinator.supervisor
     attempt = sv.private_directory(sv.private_directory(bundle["workspace"])/("attempt-"+request))
     ledger = coordinator.journal.Journal(sv.private_directory(bundle["state"]))
-    with ledger.transaction(read_only=True) as db:
-        row = db.execute("SELECT kind,state FROM requests WHERE request_id=?", (request,)).fetchone()
-        require(row == ("maintenance","completed"), "owner-contract-invalid")
+    with coordinator.transfer_lock(ledger.directory):
+        return _resume_publication(bundle, pin, request, review, attempt, ledger)
+
+
+def _resume_publication(bundle, pin, request, review, attempt, ledger):
     generation, *_ = coordinator.assembly.validate_plan(bundle["plan"],
         enrollment=bundle["enrollment"], request_id=request)
     final = attempt/"copy-status.json"
@@ -1507,8 +1509,33 @@ def _resume_bound(bundle,pin,request):
         exhaustive_verified=False,offline_fs_check_verified=False,production_last_good=False,
         enrollment_sha256=review["enrollment_sha256"],candidate_identity=generation["candidate_identity"],
         marker_sha256=outcome["marker_sha256"])
+    if "closure_sha256" in outcome:
+        selected._sha(outcome["closure_sha256"])
+        expected["closure_sha256"] = outcome["closure_sha256"]
     require(digest(outcome)==digest(expected) and
             path.name in ("copy-status.json","closed-"+digest(expected)+".json"),"owner-contract-invalid")
+    require(coordinator.card._boot_file(attempt,path.name) ==
+            coordinator.supervisor.canonical_json(expected), "owner-contract-invalid")
+    with ledger.transaction(read_only=True) as db:
+        row = db.execute("SELECT kind,state FROM requests WHERE request_id=?", (request,)).fetchone()
+    if row == ("maintenance","active"):
+        # A durably prepared, unpublished inode is the only eligible case.
+        # Revalidate the original private cursor, PID, boot and exact lease.
+        require(path != final and "closure_sha256" in expected, "owner-contract-invalid")
+        contract = coordinator.transfer_contract(pin,review,bundle["plan"],generation)
+        cursor = coordinator.Transfer(ledger.directory,request,None,contract)
+        require(cursor.previous["phase"] == "flush" and
+                digest(cursor.previous) == expected["closure_sha256"], "owner-contract-invalid")
+        coordinator.supervisor.tree.sync_dir(attempt)
+        with ledger.transaction() as db:
+            cursor._check_rows(db)
+            changed = db.execute("UPDATE requests SET state='completed',finished_ns=?,token_digest=NULL "
+                                 "WHERE request_id=? AND kind='maintenance' AND state='active'",
+                                 (time.time_ns(),request))
+            require(changed.rowcount == 1, "owner-contract-invalid")
+        cursor.remove()
+    else:
+        require(row == ("maintenance","completed"), "owner-contract-invalid")
     return coordinator.publish_closed(attempt,expected)
 
 
