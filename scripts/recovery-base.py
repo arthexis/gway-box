@@ -521,20 +521,21 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                 "reviewed swap file differs")
     native={path(p).relative_to("/") for p in spec["native_sqlite"]}
     archive={path(p).relative_to("/") for p in spec["raw_sqlite_archives"]}
-    def sqlite_header(item, info):
+    def sqlite_header(item, info, parent_fd=None):
         # SQLite pages are at least 512 bytes and power-of-two sized.
         # Also check familiar extensions for malformed/zero-page files.
         # Avoid opening every tiny ordinary file while still recognizing
         # database payloads with arbitrary names.
         if info.st_size<16 or (info.st_size%512 and item.suffix.lower() not in (".db",".sqlite",".sqlite3")):
             return False
-        fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC)
+        fd=os.open(item if parent_fd is None else item.name,
+                   os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC,dir_fd=parent_fd)
         with os.fdopen(fd,"rb",buffering=0) as stream:
             require(os.path.samestat(os.fstat(stream.fileno()),info),"base source identity changed")
             os.posix_fadvise(fd,0,16,os.POSIX_FADV_RANDOM)
             return stream.read(16)==b"SQLite format 3\0"
-    def verify_link(item,relative):
-        target=os.readlink(item)
+    def verify_link(item,relative,parent_fd):
+        target=os.readlink(item.name,dir_fd=parent_fd)
         # Lexical source namespace: never follow the live link.
         value=Path(os.path.normpath("/"+str(relative.parent/target).lstrip("/"))).relative_to("/")
         require(not any(value==p or p in value.parents for p in disposables),
@@ -573,6 +574,21 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             os.close(fd)
         raise Deferred("base source identity changed")
 
+    def open_chain(src,relative,chain):
+        flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC
+        fd=os.open(src,flags)
+        try:
+            require(os.path.samestat(os.fstat(fd),chain[0]),"base source identity changed")
+            for depth,name in enumerate(relative.parts,1):
+                child=os.open(name,flags,dir_fd=fd)
+                os.close(fd)
+                fd=child
+                require(os.path.samestat(os.fstat(fd),chain[depth]),"base source identity changed")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
     def scan_specials(src):
         root_info=src.lstat()
         dev=root_info.st_dev
@@ -590,14 +606,13 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                 last=time.monotonic()
             require(time.monotonic()<deadline,"base capture deadline exceeded")
             try:
-                fd=os.open(directory,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC)
+                fd=open_chain(src,relative,chain)
             except FileNotFoundError:
                 if src!=source_root or directory==src:
                     raise
                 confirm_missing(relative,chain[:-1])
                 continue
             try:
-                require(os.path.samestat(os.fstat(fd),chain[-1]),"base source identity changed")
                 with os.scandir(fd) as entries:
                     for index,entry in enumerate(entries,1):
                         if index%256==0 and time.monotonic()-last>=5:
@@ -620,8 +635,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                         require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
                                 "unclassified special object in base capture")
                         try:
-                            if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
-                            database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info)
+                            if stat.S_ISLNK(info.st_mode):verify_link(item,rel,fd)
+                            database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info,fd)
                         except FileNotFoundError:
                             if src!=source_root:
                                 raise

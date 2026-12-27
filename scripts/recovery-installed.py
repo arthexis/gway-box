@@ -1479,7 +1479,7 @@ def _failure_operation(exc):
                 "verify_source_closure", "verify_package_closure", "_package_closure",
                 "read", "_checkpoint", "partial_allocation", "_make_pair", "_remove_partial_file",
                 "selected_databases", "capture_filters", "build", "sqlite_header", "verify_link",
-                "scan_specials", "confirm_missing", "copy"}:
+                "scan_specials", "confirm_missing", "open_chain", "copy"}:
             operation = name.lstrip("_").replace("_", "-")
             line = trace.tb_lineno
         elif frame.f_globals is vars(coordinator) and name in {

@@ -107,7 +107,9 @@ else:
         original=os.open
         seen=[]
         def open_directory(path,flags,*args,**kw):
-            if path==directory and flags&os.O_DIRECTORY and not seen:
+            if (path==directory.name and flags&os.O_DIRECTORY and not seen
+                    and kw.get("dir_fd") is not None and directory.parent.exists()
+                    and os.path.samestat(directory.parent.stat(),os.fstat(kw["dir_fd"]))):
                 seen.append(True)
                 remove()
             return original(path,flags,*args,**kw)
@@ -135,6 +137,25 @@ else:
         directory=self.source/"state"
         with self.assertRaisesRegex(base.Deferred,"required base source disappeared"):
             self.disappearing(directory,lambda:directory.rename(self.top/"moved"))
+        self.assertEqual(self.commands,[])
+
+    def test_ancestor_link_cannot_redirect_a_queued_directory(self):
+        from unittest.mock import patch
+        parent=self.source/"parent"
+        (parent/"leaf").mkdir(parents=True)
+        original=os.open
+        opened=[]
+        def replace_parent(path,flags,*args,**kw):
+            if path=="parent" and flags&os.O_DIRECTORY:
+                opened.append(True)
+                if len(opened)==2:
+                    parent.rename(self.top/"moved")
+                    parent.symlink_to(self.top/"moved")
+            return original(path,flags,*args,**kw)
+        with patch.object(base.os,"open",side_effect=replace_parent):
+            with self.assertRaises(OSError):
+                self.run_base()
+        self.assertEqual(len(opened),2)
         self.assertEqual(self.commands,[])
 
     def test_false_enoent_and_replacement_are_rejected(self):
