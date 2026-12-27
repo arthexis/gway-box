@@ -118,6 +118,32 @@ else:
         self.assertTrue(seen)
         return result
 
+    def test_transfer_diagnostics_preserve_output_limit(self):
+        from unittest.mock import patch, MagicMock
+        def start(args, **kw):
+            out=kw["stdout"]
+            out.seek(16*1024*1024)
+            out.write(b"x")
+            proc=MagicMock()
+            proc.returncode=0
+            proc.poll.return_value=0
+            proc.__enter__.return_value=proc
+            return proc
+        def guard():return True
+        guard.record_transfer=lambda *args:None
+        with patch.object(base.subprocess,"Popen",side_effect=start):
+            with self.assertRaisesRegex(base.Deferred,"output bound"):
+                base._rsync([],guard,time.monotonic()+15)
+
+    def test_required_mutable_missing_keeps_independent_sqlite(self):
+        (self.source/"state/cursor").unlink()
+        result=self.run_base()
+        self.assertEqual(result["status"],"partial")
+        self.assertFalse(result["restore_verified"])
+        self.assertEqual(result["mutable_errors"][0]["resource"],"state/cursor")
+        self.assertTrue(any(x["resource"]=="state/active.sqlite" and x["status"]=="verified"
+                            for x in result["databases"]))
+
     def test_vanished_live_directory_rechecked_before_verified_copy(self):
         transient=self.source/"temporary"
         transient.mkdir()
@@ -193,6 +219,24 @@ else:
         root=self.parent/"root"
         self.assertTrue(os.path.samestat((root/"state/ordinary").stat(),(root/"state/hardlink").stat()))
         self.assertEqual((root/"state/cursor").read_bytes(),b"1")
+
+    def test_disappearing_sidecar_and_denied_read_isolate_only_owned_inputs(self):
+        from unittest.mock import patch
+        for name in ("aaa.sqlite","bbb.sqlite"):
+            shutil.copyfile(self.source/"state/active.sqlite",self.source/"state"/name)
+        original=base._sqlite
+        def capture(src,dst,*args):
+            if src.name=="aaa.sqlite":
+                raise FileNotFoundError(2,"gone",str(src)+"-wal")
+            if src.name=="bbb.sqlite":
+                raise PermissionError(13,"private",str(src))
+            return original(src,dst,*args)
+        with patch.object(base,"_sqlite",side_effect=capture):
+            result=self.run_base()
+        self.assertEqual(result["status"],"partial")
+        self.assertEqual([row.get("errno") for row in result["databases"]],[2,None,13])
+        self.assertEqual(result["databases"][0]["member"],"state/aaa.sqlite-wal")
+        self.assertTrue((self.parent/"root/state/active.sqlite").is_file())
 
     def test_independent_failures_do_not_publish_partial_databases(self):
         from unittest.mock import patch

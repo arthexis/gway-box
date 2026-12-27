@@ -246,6 +246,19 @@ class WriterTests(unittest.TestCase):
             self.run_write()
         self.assertEqual(self.effects,[])
 
+    def test_missing_after_write_intent_never_retries_or_certifies(self):
+        calls=[]
+        def missing(*args,**kwargs):
+            calls.append(True)
+            raise FileNotFoundError(2,"missing sealed input")
+        self.copy=missing
+        with self.assertRaises(FileNotFoundError):
+            self.run_write()
+        self.assertEqual(calls,[True])
+        journal=self.state/("candidate-"+self.pins["request_id"])
+        self.assertTrue((journal/"intent.json").exists())
+        self.assertFalse((journal/"receipt.json").exists())
+
     def test_copy_corruption_leaves_only_intent(self):
         original=self.copy
         def damaged(source,target,firmware,*rest):

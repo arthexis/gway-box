@@ -458,6 +458,22 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     entry["path"]=os.fsdecode(raw)
                 supervisor.write_receipt(workspace,f"missing-{request}-{missing_count}.json",entry)
             base_guard.record_missing = record_missing
+            transfer_count = 0
+            def record_transfer(name, kind, code):
+                nonlocal transfer_count
+                if transfer_count >= 16:
+                    return
+                info=workspace.lstat()
+                if (info.st_dev,info.st_ino)!=workspace_binding:
+                    raise Deferred("private staging binding changed")
+                supervisor.private_directory(workspace)
+                transfer_count+=1
+                entry={"request_id":request,"phase":"base","kind":kind,"exit":code,
+                       "rsync_name_sha256":hashlib.sha256(name).hexdigest()}
+                if len(name)<=4096:
+                    entry["rsync_name"]=name.decode("utf-8","backslashreplace")
+                supervisor.write_receipt(workspace,f"transfer-{request}-{transfer_count}.json",entry)
+            base_guard.record_transfer = record_transfer
             base_guard.copy_guard = copy_guard
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
             ledger.require_available(request)
@@ -471,7 +487,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 # private inventory only, never a seal or a completion receipt.
                 rows=base_result["databases"]
                 missing=[row for row in rows if row["status"]=="omitted"]
-                if not missing or not base_guard():
+                mutable_errors=base_result.get("mutable_errors",[])
+                if not (missing or mutable_errors) or not base_guard():
                     raise Deferred("partial base custody unavailable")
                 summary={"schema_version":1,"status":"partial","request_id":request,
                          "phase":"base","review_required":True,"media_written":False,
@@ -479,7 +496,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "omitted_databases":len(missing),
                          "blocked":["selected-stage","assembly","media","restore"]}
                 manifest={**summary,"vanished_entries":base_result.get("vanished_entries",0),"review_sha256":review_sha256,"databases":rows,
-                          "captured":["static-root","firmware","mutable-set"]}
+                          "captured":["static-root","firmware"]+([] if mutable_errors else ["mutable-set"])}
+                if mutable_errors:
+                    manifest["mutable_errors"]=mutable_errors
                 pin=supervisor.write_receipt(workspace,"exceptions-"+request+".json",manifest)
                 return {**summary,"manifest_sha256":pin,"pacing_waits":getattr(episode,"pacing_waits",0)}
             if base_result["status"]!="base-generated":
