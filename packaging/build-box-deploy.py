@@ -32,7 +32,12 @@ def build(repo, output):
             if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != pin:
                 raise ValueError("wrong release input")
             add(root + "/source/" + name, data)
-        add(root + "/box-deploy", runner.read_bytes(), 0o755)
+        script = runner.read_bytes()
+        add(root + "/box-deploy", script, 0o755)
+        digest = hashlib.sha256(script).hexdigest()
+        policy = (f'gway-box-deploy gway-001 = (root:root) CWD={adapter["ROOT"]} '
+                  f'NOPASSWD: NOSETENV: sha256:{digest} {adapter["RUNNER"]} ""\n')
+        add("review/gway-box-deploy", policy.encode(), 0o440)
         add("review/box.json", json.dumps(adapter["declaration"](), sort_keys=True).encode())
 
 
