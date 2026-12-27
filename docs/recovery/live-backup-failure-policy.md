@@ -1,5 +1,8 @@
 # Live backup failure policy and boundary audit
 
+For installed disposable copies, [fast copy and independent review](fast-copy.md) supersedes the staged verification and completion rules below. A pending boot notice confirms copy closure only.
+
+
 [Remote #1262](https://github.com/arthexis/gway-remote/issues/1262) assigns consistency to the application. Box owns the backup attempt. A retry below means a new observation inside that attempt, never a new dispatch or renewed deadline. [Box #152](https://github.com/arthexis/gway-box/pull/152) follows the manual-08 base deferral. The receipt established ENOENT in the mount namespace observer. It did not establish which syscall or PID failed.
 
 | Boundary and operation | Disposition | Evidence and regression coverage |

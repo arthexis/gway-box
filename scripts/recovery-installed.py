@@ -1355,6 +1355,43 @@ def _reconcile(bundle,policy_raw,provider_raw,dispatch_sha256,name,*,loader,pack
             "reservation_released":False,"production_last_good":False}
 
 
+def resume_closed(pin, request):
+    """Finish publication only. No provider, media, lease or opportunity replay."""
+    bundle, _, _ = _installed_inputs(pin, None)
+    if bundle["schema_version"] == 3:
+        saved = _parse(_read(_history(request),uid=0,private=True))
+        bundle = verify_history(bundle,saved,pin,request)
+    review = bundle["review"]
+    require(selected.REQUEST.fullmatch(request) and request == review["request_id"]
+            and review.get("disposable_target") is True and "base_capture" in bundle["plan"],
+            "owner-contract-invalid")
+    sv = coordinator.supervisor
+    attempt = sv.private_directory(sv.private_directory(bundle["workspace"])/("attempt-"+request))
+    ledger = coordinator.journal.Journal(sv.private_directory(bundle["state"]))
+    with ledger.transaction(read_only=True) as db:
+        row = db.execute("SELECT kind,state FROM requests WHERE request_id=?", (request,)).fetchone()
+        require(row == ("maintenance","completed"), "owner-contract-invalid")
+    generation, *_ = coordinator.assembly.validate_plan(bundle["plan"],
+        enrollment=bundle["enrollment"], request_id=request)
+    final = attempt/"copy-status.json"
+    candidates = list(attempt.glob("closed-*.json"))
+    if os.path.lexists(final):
+        candidates.append(final)
+    require(len(candidates)==1, "owner-contract-invalid")
+    path = candidates[0]
+    outcome = _parse(coordinator.card._boot_file(attempt,path.name))
+    selected._sha(outcome["marker_sha256"])
+    expected = dict(schema_version=2,request_id=request,review_sha256=digest(review),
+        status="copy-completed-pending-boot",copy_complete=True,flushed=True,unmounted=True,
+        boot_reference_verified=True,boot_tested=False,restore_verified=False,
+        exhaustive_verified=False,offline_fs_check_verified=False,production_last_good=False,
+        enrollment_sha256=review["enrollment_sha256"],candidate_identity=generation["candidate_identity"],
+        marker_sha256=outcome["marker_sha256"])
+    require(digest(outcome)==digest(expected) and
+            path.name in ("copy-status.json","closed-"+digest(expected)+".json"),"owner-contract-invalid")
+    return coordinator.publish_closed(attempt,expected)
+
+
 def reconcile(pin,name,request=None):
     bundle,policy_raw,provider_raw=_installed_inputs(pin,None)
     if bundle["schema_version"]==3:
@@ -1557,7 +1594,8 @@ def public_reason(exc):
         frame = trace.tb_frame
         if frame.f_code is coordinator._execute.__code__:
             phase = frame.f_locals.get("failure_phase")
-            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database"):
+            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database",
+                                                "classify", "firmware", "metadata", "git", "boot", "flush", "unmount"):
                 waits = getattr(frame.f_locals.get("episode"), "pacing_waits", 0)
                 suffix = "-waits-"+str(waits) if type(waits) is int and 0 <= waits <= 999999 else ""
                 return reason + "-phase-" + phase + suffix

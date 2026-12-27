@@ -193,7 +193,8 @@ def _execute(**kwargs):
         failure_phase = getattr(episode, "phase_name", None)  # read from traceback
         episode.finish("failed" if isinstance(exc, Exception) else "interrupted")
         raise
-    episode.finish("verified" if result["status"] == "candidate-offline-verified"
+    episode.finish("pending" if result["status"] == "copy-completed-pending-boot" else
+                   "verified" if result["status"] == "candidate-offline-verified"
                    and result["offline_fs_check_verified"] is True else "failed")
     return result
 
@@ -473,6 +474,32 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 if (not opening<=datetime.now(timezone.utc)<closing
                         or early.copy_health() is not True or root.copy_health() is not True):
                     raise Deferred("unsafe live transfer")
+            if stream:
+                # Keep the continuation in the owning process. Never recreate
+                # quiescence, SQLite handles or mount authority from a pathname.
+                notices_sink = episode
+                class Checkpoints:
+                    def __getattr__(self, name):
+                        return getattr(notices_sink, name)
+
+                    def phase(self, name, total=None):
+                        notices_sink.phase(name, total)
+                        # Always let cleanup proceed after the final sync.
+                        if name == "unmount":
+                            return
+                        def validate():
+                            transfer_health()
+                            _proof(packages, {}, ("root_package_lock_held",))
+                            assembly.base_capture.verify_ipc(plan["base_capture"])
+                        validate()
+                        limit = min(deadline,time.monotonic()+6) if in_group else deadline
+                        measured = _paced_sample(budget, workspace, limit, validate,
+                            progress=notices_sink, binding=workspace_binding)
+                        if not all(measured.get(k) is True for k in
+                                   ("resource_pressure_clear","private_staging_storage_verified")):
+                            raise Deferred("checkpoint budget unavailable")
+                        validate()
+                episode = Checkpoints()
             def base_guard():
                 nonlocal next_sample
                 if stream:
@@ -531,8 +558,12 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             if not stream:
                 assembly.private_base_parent(base_root,base_firmware,workspace)
             _prepare_archive_base(root,bindings,base_root,deadline,base_guard)
-        base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
-              "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
+        if stream:
+            episode.phase("metadata")
+            base=card.mounted_base(base_root,base_firmware,deadline)
+        else:
+            base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
+                  "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
         base_seal=digest(base)
         if not autonomous and base_seal!=plan["base_sha256"]:
             raise Deferred("reviewed base content differs")
@@ -631,7 +662,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
                 base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted,seals=seals,
-                **({"on_target":early} if stream else {}),
+                **({"on_target":early,"mounted_base":base} if stream else {}),
                 **({"base_seal_sha256":base_seal} if autonomous else {}))
         del seals
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
@@ -706,7 +737,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             proof=WriterProof()
             if stream:
                 proof.started=mounted.started
-                replacement_options["on_target"]=True
+                replacement_options.update(on_target=True,projection=assembled["mounted_projection"])
             proof.recheck()
             written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
                 mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
@@ -716,36 +747,77 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 progress=episode,**replacement,**replacement_options)
             proof.recheck()
         if stream:
+            episode.phase("unmount")
             media_stack.close()
             early=None
         unmounted()
-        if (written.get("status")!="candidate-filesystems-verified"
+        required_status = "candidate-flushed" if stream else "candidate-filesystems-verified"
+        if (written.get("status")!=required_status
+                or (stream and written.get("boot_reference_verified") is not True)
                 or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())
                 or written.get("prior_generation_preserved") is not (not single)
                 or written.get("production_last_good") is not False):
             raise Deferred("candidate writer proof incomplete")
-        episode.phase("offline")
-        if offline(device,enrollment,deadline,unmounted,observe) is not True:
-            raise Deferred("candidate offline verification unavailable")
-        unmounted()
-        outcome={"schema_version":1,"request_id":request,"review_sha256":review_sha256,
-                 "execution_sha256":execution,"assembly_sha256":assembled["assembly_sha256"],
-                 "assembly_receipt_sha256":assembled["receipt_sha256"],
-                 "candidate_receipt_sha256":written["receipt_sha256"],
-                 "status":"candidate-offline-verified","offline_fs_check_verified":True,
-                 "boot_tested":False,"production_last_good":False}
-        if autonomous:
-            outcome["generated_base_sha256"]=base_seal
-        if single:
-            outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
-        if plan["schema_version"]==2:
-            outcome["generation_evidence"]=assembled["generation_evidence"]
+        if stream:
+            outcome={"schema_version":2,"request_id":request,"review_sha256":review_sha256,
+                     "status":"copy-completed-pending-boot","copy_complete":True,
+                     "flushed":True,"unmounted":True,"boot_reference_verified":True,
+                     "boot_tested":False,"restore_verified":False,"exhaustive_verified":False,
+                     "offline_fs_check_verified":False,"production_last_good":False,
+                     "enrollment_sha256":exact["enrollment_sha256"],
+                     "candidate_identity":generation_review["candidate_identity"],
+                     "marker_sha256":assembled["generation_evidence"]["marker_sha256"]}
+        else:
+            episode.phase("offline")
+            if offline(device,enrollment,deadline,unmounted,observe) is not True:
+                raise Deferred("candidate offline verification unavailable")
+            unmounted()
+            outcome={"schema_version":1,"request_id":request,"review_sha256":review_sha256,
+                     "execution_sha256":execution,"assembly_sha256":assembled["assembly_sha256"],
+                     "assembly_receipt_sha256":assembled["receipt_sha256"],
+                     "candidate_receipt_sha256":written["receipt_sha256"],
+                     "status":"candidate-offline-verified","offline_fs_check_verified":True,
+                     "boot_tested":False,"production_last_good":False}
+            if autonomous:
+                outcome["generated_base_sha256"]=base_seal
+            if single:
+                outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
+            if plan["schema_version"]==2:
+                outcome["generation_evidence"]=assembled["generation_evidence"]
     # Not terminal until all held owner boundaries exited normally.
     supervisor.remaining(deadline)
     if datetime.now(timezone.utc)>=closing:
         raise Deferred("run ended before terminal reconciliation")
+    if stream:
+        # One private inode. Publish only after the ledger commit. A crash
+        # between commit and publication can be resumed without media access.
+        seal = digest(outcome)
+        prepared = attempt/("closed-"+seal+".json")
+        supervisor.write_receipt(attempt,prepared.name,outcome)
+        ledger.finish(request,token,"completed")
+        return publish_closed(attempt, outcome)
     ledger.finish(request,token,"completed")
     return {**outcome,"receipt_sha256":supervisor.write_receipt(attempt,"completion.json",outcome)}
+
+
+def publish_closed(attempt, outcome):
+    seal = digest(outcome)
+    prepared = attempt/("closed-"+seal+".json")
+    final = attempt/"copy-status.json"
+    fd = os.open(attempt, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = supervisor.canonical_json(outcome)
+        if not os.path.lexists(final):
+            if card._boot_file(attempt,prepared.name) != raw:
+                raise Deferred("closed checkpoint changed")
+            os.rename(prepared, final)
+        if card._boot_file(attempt,final.name) != raw:
+            raise Deferred("published status changed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return {**outcome,"receipt_sha256":seal}
 
 
 def execute_recovery(**kwargs):

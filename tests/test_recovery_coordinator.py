@@ -550,10 +550,15 @@ class IntegrationTests(unittest.TestCase):
                 yield proof
             finally:
                 self.events.append("media-exit")
+                if fault=="unmount":
+                    raise OSError("unmount failed")
         target=[]
         self.kw.update(media_scope=media,assembled_verifier=lambda *a:target[0](*a))
         def copy(args,guard,deadline):
             self.assertIn("prepare-target",self.events)
+            self.assertNotIn("--dry-run", args)
+            self.assertNotIn("--checksum", args)
+            self.assertNotIn("--delete", args)
             self.assertTrue(guard())
             self.assertFalse(parent.exists())
             if "--dry-run" not in args:
@@ -561,6 +566,10 @@ class IntegrationTests(unittest.TestCase):
                 self.assertIn(dst,[directory/"root",directory/"firmware"])
                 shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
                 self.events.append("usb")
+                if fault in (23, 24):
+                    return fault, 0
+                if fault=="boot" and dst.name=="firmware":
+                    (dst/"cmdline.txt").write_text("root=/dev/wrong")
                 if fault=="interrupt":
                     raise InterruptedError("interrupted copy")
             return 0,0
@@ -577,14 +586,42 @@ class IntegrationTests(unittest.TestCase):
         finally:
             self.assertEqual((self.w.root/"etc/fstab").read_bytes(),source)
             self.assertFalse(parent.exists())
-        self.assertEqual(result["status"],"candidate-offline-verified")
+        self.assertEqual(result["status"],"copy-completed-pending-boot")
+        self.assertTrue(result["flushed"] and result["unmounted"])
+        for key in ("exhaustive_verified","restore_verified","offline_fs_check_verified","boot_tested"):
+            self.assertFalse(result[key])
+        self.assertTrue((directory.parent/"copy-status.json").is_file())
+        self.assertFalse((directory.parent/"completion.json").exists())
         self.assertEqual(self.events.count("usb"),2)
-        self.assertLess(self.events.index("media-exit"),self.events.index("offline"))
+        self.assertIn("media-exit", self.events)
+        self.assertNotIn("offline", self.events)
         self.assertFalse((directory.parent/"base-handoff-intent.json").exists())
         return result
 
     def test_stream_into_authorized_partitions(self):
         self.run_stream()
+
+    def assert_incomplete(self, fault):
+        with self.assertRaises((ValueError,OSError)):
+            self.run_stream(fault=fault)
+        self.assertFalse(list(self.workspace.rglob("copy-status.json")))
+        self.assertFalse(list(self.workspace.rglob("completion.json")))
+
+    def test_stream_rejects_partial_transfer(self):
+        self.assert_incomplete(23)
+
+    def test_stream_rejects_vanished_without_convergence(self):
+        self.assert_incomplete(24)
+
+    def test_stream_bad_boot_command(self):
+        self.assert_incomplete("boot")
+
+    def test_stream_failed_flush(self):
+        with patch.object(self.w,"sync",side_effect=OSError("sync failed")):
+            self.assert_incomplete(None)
+
+    def test_stream_failed_unmount(self):
+        self.assert_incomplete("unmount")
 
     def test_stream_scheduled(self):
         self.run_stream(mode="scheduled")

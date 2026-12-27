@@ -1,5 +1,8 @@
 # Local backup progress and lifecycle cues
 
+For installed disposable copies, [fast copy and independent review](fast-copy.md) supersedes the staged verification and completion rules below. A pending boot notice confirms copy closure only.
+
+
 Implementation for [Box #95](https://github.com/arthexis/gway-box/issues/95).
 Enabled by default for authenticated backup attempts. [LCD/Sound #137](https://github.com/arthexis/gway-lcd-sound/issues/137)
 requires [LCD/Sound #138](https://github.com/arthexis/gway-lcd-sound/pull/138).

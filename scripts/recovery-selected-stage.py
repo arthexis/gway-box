@@ -537,7 +537,7 @@ class DirectGit:
         self.verify_hooks(Path("/"),deadline)
         check()
 
-    def transfer(self, root, binding, deadline, check, manifest):
+    def transfer(self, root, binding, deadline, check, manifest, *, fast=False):
         """Write through an open mount handle even if its pathname disappears."""
         check()
         fd = os.open(root, supervisor.tree.DIR)
@@ -551,6 +551,8 @@ class DirectGit:
             check()
             temp.mkdir(mode=0o700)
             overlays = {}
+            if fast:
+                self.transferred = {}
             for item in self.items:
                 check()
                 label = item["id"]
@@ -578,6 +580,10 @@ class DirectGit:
                 supervisor.restore_tree.publish_noreplace(target, slot)
                 os.utime(slot.parent, ns=(parent.st_atime_ns, parent.st_mtime_ns))
                 supervisor.tree.sync_dir(slot.parent)
+                if fast:
+                    # Bind the published inode and the bounded Git administration
+                    # records collected while writing, never a second payload.
+                    self.transferred[label] = (info.st_dev, info.st_ino, copied.metadata)
             temp.rmdir()
             os.utime(anchored, ns=(current.st_atime_ns, current.st_mtime_ns))
             check()
@@ -585,7 +591,7 @@ class DirectGit:
         finally:
             os.close(fd)
 
-    def verify(self, root, overlays, deadline, check, manifest):
+    def verify(self, root, overlays, deadline, check, manifest, *, transferred=False):
         check()
         self.verify_hooks(root,deadline)
         nodes = {}
@@ -595,13 +601,21 @@ class DirectGit:
             path, label = Path(item["path"]), item["id"]
             target = root / path.relative_to("/")
             review = self.work["git_layout"].get("exceptions", {}).get(label, {})
-            actual = git_member(item, target, deadline, self.owner,
-                                delegated=self.delegated(item), review=review.get("restored"),
-                                shared_hook_target=self.hook_target(item))
-            if actual.portable.hexdigest() != self.seals[label]["portable"]:
-                raise Deferred("direct Git destination mismatch")
+            if transferred:
+                dev, ino, metadata = self.transferred.pop(label)
+                info = target.lstat()
+                if target.resolve(strict=True) != target or (info.st_dev,info.st_ino) != (dev,ino):
+                    raise Deferred("published Git member changed")
+            # Special ownership reviews bind the actual restored exception set.
+            if not transferred or review.get("restored") is not None:
+                actual = git_member(item, target, deadline, self.owner,
+                                    delegated=self.delegated(item), review=review.get("restored"),
+                                    shared_hook_target=self.hook_target(item))
+                if actual.portable.hexdigest() != self.seals[label]["portable"]:
+                    raise Deferred("direct Git destination mismatch")
+                metadata = actual.metadata
             if item["kind"] == "git-worktree":
-                nodes[path] = _git_metadata(target, actual.metadata, deadline)
+                nodes[path] = _git_metadata(target, metadata, deadline)
         _git_closure(nodes, self.work["git_layout"]["inactive"], deadline, self.exclusions)
         for path, (pointer, _, _) in nodes.items():
             selector = {"path": str((pointer or path / ".git").relative_to("/"))}
@@ -613,7 +627,10 @@ class DirectGit:
             if manifest(root / relative) != expected:
                 raise Deferred("delegated restore mismatch")
         self.verify_hooks(root,deadline)
-        self.recheck_sources(deadline, check)
+        if not transferred:
+            self.recheck_sources(deadline, check)
+        else:
+            check()
         return {"git_seals_sha256": _digest(self.seals), "git_heads_verified": len(nodes),
                 "direct_git": self.capacity()}
 

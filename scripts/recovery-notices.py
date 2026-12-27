@@ -11,7 +11,7 @@ import sys
 import time
 
 
-TERMINAL = {"verified": "completed", "failed": "failed", "interrupted": "interrupted"}
+TERMINAL = {"pending": "completed", "verified": "completed", "failed": "failed", "interrupted": "interrupted"}
 
 
 LCD_SECONDS = 3
