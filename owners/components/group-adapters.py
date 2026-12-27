@@ -413,9 +413,13 @@ class Group:
         return self.check()
 
     def prepare_archive_base(self, root, deadline, guard):
-        require(self.archive and self.admission is not None
-                and "base_capture" in self.bundle["plan"]
-                and Path(root) == Path(self.bundle["base_root"]))
+        require(self.archive and self.admission is not None and "base_capture" in self.bundle["plan"])
+        if self.review.get("disposable_target") is True:
+            verify = getattr(guard, "archive_mount", None)
+            require(Path(root) == self.base/"assembly"/"root" and callable(verify)
+                    and verify(Path(root)) is True)
+        else:
+            require(Path(root) == Path(self.bundle["base_root"]))
         deadline = min(deadline, self.deadline)
         self.check()
         prepare = getattr(self.admission, "prepare_archive_installation", None)

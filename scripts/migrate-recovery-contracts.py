@@ -146,6 +146,39 @@ def durable_scopes(raw):
     return raw
 
 
+# Exact legacy assertion, scoped to the private Kindle installation method.
+ARCHIVE_BASE = """need(root==Path(bundle["base_root"]) and root.name=="root"
+                     and root.parent.name.startswith("base-once-")
+                     and root.parent.parent==workspace.parent
+                     and root.resolve(strict=True)==root and not root.is_mount()
+                     and root.stat().st_dev==workspace.stat().st_dev)"""
+
+
+def migrate_archive_mount(raw):
+    """Build a new reviewed site input without importing or installing private code."""
+    require(type(raw) is bytes and 0<len(raw)<=c.installed.LIMIT)
+    module=ast.parse(raw)
+    methods=[fn for fn in ast.walk(module) if isinstance(fn,ast.FunctionDef)
+             and fn.name=="prepare_archive_installation"]
+    require(len(methods)==1 and [a.arg for a in methods[0].args.args]==["self","root","limit","guard"])
+    expected=ast.dump(ast.parse(ARCHIVE_BASE).body[0])
+    matches=[n for n in methods[0].body if ast.dump(n)==expected]
+    require(len(matches)==1)
+    node=matches[0]
+    lines=raw.splitlines(keepends=True)
+    start=sum(map(len,lines[:node.lineno-1]))+node.col_offset
+    end=sum(map(len,lines[:node.end_lineno-1]))+node.end_col_offset
+    indent=b" "*node.col_offset
+    require(lines[node.lineno-1].startswith(indent+b"need("))
+    replacement=(b'if bundle["review"].get("disposable_target") is True:\n'+indent+
+                 b'    need(guard.archive_mount(root) is True)\n'+indent+b'else:\n'+
+                 indent+b'    '+raw[start:end])
+    result=raw[:start]+replacement+raw[end:]
+    require(len(result)<=c.installed.LIMIT)
+    compile(result,"<archive destination migration>","exec",dont_inherit=True)
+    return result
+
+
 def migrate_site(raw, recurring=False):
     """Preserve every byte outside reviewed expressions, including comments."""
     module = ast.parse(raw)

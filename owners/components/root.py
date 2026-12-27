@@ -205,7 +205,21 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
                     group = next((proof for proof, binding in owners
                                   if binding["group"] == "kindle-replay"), None)
                     prepare = getattr(group, "prepare_archive_base", None)
-                    require(callable(prepare) and prepare(path, limit, guard) is True)
+                    def guarded():
+                        return guard()
+                    if streaming:
+                        def archive_mount(candidate):
+                            require(active and active[0][0] is self and media.used and media.streaming
+                                    and candidate == path == media.paths["root"]
+                                    and candidate.resolve(strict=True) == candidate)
+                            self.recheck()
+                            number = media.parts[1]
+                            require(media.allowed[number][:3] == (candidate,"ext4","rw")
+                                    and candidate.is_mount() and
+                                    candidate.stat().st_dev != Path(bundle["workspace"]).stat().st_dev)
+                            return guarded() is True
+                        guarded.archive_mount = archive_mount
+                    require(callable(prepare) and prepare(path, limit, guarded) is True)
                     require(guard() is True)
                     self.recheck()
                     return True

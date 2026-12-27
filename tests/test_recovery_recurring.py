@@ -117,6 +117,27 @@ class RecurringTests(unittest.TestCase):
     def attempt(self):
         return installed.Attempt(self.document, self.pin, "manual")
 
+    def test_archive_migration_changes_only_reviewed_destination(self):
+        prefix=b"class Owner:\n    def prepare_archive_installation(self,root,limit,guard):\n        "
+        suffix=b"\n        return guard()\n"
+        raw=prefix+migration.ARCHIVE_BASE.encode()+suffix
+        result=migration.migrate_archive_mount(raw)
+        self.assertTrue(result.startswith(prefix) and result.endswith(suffix))
+        self.assertIn(migration.ARCHIVE_BASE.encode(),result)
+        def need(value):
+            if not value:raise ValueError("fixture refused")
+        env=dict(bundle={"review":{"disposable_target":True}},need=need)
+        exec(result,env)
+        owner=env["Owner"]()
+        def guard():return True
+        guard.archive_mount=lambda root:root=="authorized"
+        self.assertTrue(owner.prepare_archive_installation("authorized",1,guard))
+        with self.assertRaises(ValueError):
+            owner.prepare_archive_installation("source",1,guard)
+        for invalid in (result,raw+raw,raw.replace(b"not root.is_mount()",b"True")):
+            with self.assertRaises(ValueError):
+                migration.migrate_archive_mount(invalid)
+
     def test_preserve_private_history_and_reject_drift(self):
         self.assertEqual(self.pin, migration.migrate(self.directory, self.old, self.modes)["dispatch_sha256"])
         self.assertEqual(self.document["template"]["approval"], self.bundle["approval"])
