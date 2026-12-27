@@ -425,7 +425,7 @@ def verify_generation_source(plan, enrollment, request_id, observation, *, tree=
 
 def assemble(destination, *, stage, execution_sha256, pins, inventory, dependencies, plan,
              plan_sha256, base_root, base_firmware, enrollment, deadline, guard,
-             copy_tree=_copy_tree, base_seal_sha256=None, seals=None):
+             copy_tree=_copy_tree, base_seal_sha256=None, seals=None, on_target=False):
     """Create a private, new boot/root tree; verify every mapped artifact."""
     if digest(plan)!=sha(plan_sha256):
         raise Deferred("assembly plan not authenticated")
@@ -449,7 +449,13 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     destination=Path(destination)
     parent=supervisor.private_directory(destination.parent)
     base_root,base_firmware=Path(base_root),Path(base_firmware)
-    if (not destination.is_absolute() or os.path.lexists(destination)
+    if on_target:
+        if ("base_capture" not in plan or not consumes_base(plan)
+                or base_root!=destination/"root" or base_firmware!=destination/"firmware"
+                or destination!=supervisor.private_directory(destination)
+                or supervisor.overlaps(destination,Path(stage))):
+            raise Deferred("invalid mounted assembly")
+    elif (not destination.is_absolute() or os.path.lexists(destination)
             or any(supervisor.overlaps(destination,p) for p in (Path(stage),base_root,base_firmware))
             or supervisor.overlaps(base_root,base_firmware)):
         raise Deferred("unsafe assembly destination/base")
@@ -479,7 +485,9 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     check()
     roots={name:destination/name for name in bases}
     handoff=None
-    if consumes_base(plan):
+    if on_target:
+        check()
+    elif consumes_base(plan):
         handoff=_consume_base(base_root,base_firmware,destination,base,plan_sha256,deadline,guard)
     else:
         destination.mkdir(mode=0o700)
@@ -531,7 +539,7 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     # specific boot references before the writer can receive the result.
     verify_execution(stage,pins=pins,execution_sha256=execution_sha256,
                      inventory=inventory,dependencies=dependencies,deadline=deadline,seals=seals)
-    if handoff is not None:
+    if handoff is not None or on_target:
         # The original base was consumed, not copied. Compare the actual
         # resulting base projection, omitting only authenticated overlays;
         # overlap and exact overlay content were independently checked above.

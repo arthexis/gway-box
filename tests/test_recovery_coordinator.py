@@ -497,6 +497,107 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"lost custody"):
                 c._paced_sample(budget,".",50,validate,clock=lambda:now[0],sleep=sleep)
 
+    def run_stream(self, fault=None, mode="manual"):
+        parent,builder=self.enable_autonomous_base()
+        self.prior=None
+        self.kw["guarded_mounts"]=True
+        self.root_flags.update(prior_generation_independent=False,single_reader_authorized=True,
+                               disposable_target_authorized=True,target_empty_preflight_verified=False)
+        self.media_flags.update(prior_generation_independent=False,single_reader_authorized=True,
+                                disposable_target_authorized=True,post_prepare_capacity_verified=True)
+        policy=c.selected.schedule.policy_module.parse(self.kw["policy_raw"])
+        policy["storage"].update(generation_strategy="single-reader",preserve_last_good=False)
+        raw=self.kw["policy_raw"]=c.supervisor.canonical_json(policy)
+        self.review.update(single_reader=True,disposable_target=True,prior_generation_sha256=None,
+                           mode=mode,policy_sha256=hashlib.sha256(raw).hexdigest())
+        directory=self.workspace/("attempt-"+self.review["request_id"])/"assembly"
+        source=(self.w.root/"etc/fstab").read_bytes()
+        original=c.assembly.base_capture.build
+        @contextlib.contextmanager
+        def media(pins,deadline,guard):
+            self.assertTrue(guard())
+            self.events.append("media-enter")
+            proof=Proof({**pins,**self.media_flags})
+            proof.target_root=directory/"root"
+            proof.target_firmware=directory/"firmware"
+            directory.mkdir(mode=0o700)
+            proof.target_root.mkdir()
+            proof.target_firmware.mkdir()
+            proof.started=False
+            def prepare(pin,check,limit):
+                self.assertFalse(proof.started)
+                self.assertTrue((self.w.state/("candidate-"+pins["request_id"])/"intent.json").is_file())
+                proof.started=True
+                self.events.append("prepare-target")
+            proof.prepare_disposable=prepare
+            proof.copy_boundary=lambda: fault!="mount"
+            def capacity():
+                if fault=="capacity":
+                    raise ValueError("capacity")
+            proof.require_capacity=capacity
+            def assembled(path,result):
+                proof.values.update(execution_sha256=result["execution_sha256"],
+                                    assembly_sha256=result["assembly_sha256"])
+                return self.assembled(path,result)
+            # The actual verifier is called after the mounted base receives overlays.
+            target.append(assembled)
+            try:
+                yield proof
+            finally:
+                self.events.append("media-exit")
+        target=[]
+        self.kw.update(media_scope=media,assembled_verifier=lambda *a:target[0](*a))
+        def copy(args,guard,deadline):
+            self.assertIn("prepare-target",self.events)
+            self.assertTrue(guard())
+            self.assertFalse(parent.exists())
+            if "--dry-run" not in args:
+                src,dst=map(Path,args[-2:])
+                self.assertIn(dst,[directory/"root",directory/"firmware"])
+                shutil.copytree(src,dst,dirs_exist_ok=True,symlinks=True)
+                self.events.append("usb")
+                if fault=="interrupt":
+                    raise InterruptedError("interrupted copy")
+            return 0,0
+        def build(*args,**kwargs):
+            kwargs.update(source_root=self.w.root,source_firmware=self.w.firmware,
+                          runner=copy,selected_sqlite=())
+            with patch.object(self.root_proof,"recheck",side_effect=AssertionError("replayed owner validation")):
+                return original(*args,**kwargs)
+        try:
+            with patch.object(c.assembly.base_capture,"build",side_effect=build), patch.object(
+                    c.assembly.base_capture,"_make_pair",side_effect=AssertionError("SD base")), patch.object(
+                    self.w,"copy",side_effect=AssertionError("second copy")):
+                result=self.run_fixture()
+        finally:
+            self.assertEqual((self.w.root/"etc/fstab").read_bytes(),source)
+            self.assertFalse(parent.exists())
+        self.assertEqual(result["status"],"candidate-offline-verified")
+        self.assertEqual(self.events.count("usb"),2)
+        self.assertLess(self.events.index("media-exit"),self.events.index("offline"))
+        self.assertFalse((directory.parent/"base-handoff-intent.json").exists())
+        return result
+
+    def test_stream_into_authorized_partitions(self):
+        self.run_stream()
+
+    def test_stream_mount_changed_before_first_effect(self):
+        with self.assertRaisesRegex(ValueError,"mount or window"):
+            self.run_stream("mount")
+        self.assertNotIn("prepare-target",self.events)
+
+    def test_stream_capacity_failure(self):
+        with self.assertRaisesRegex(ValueError,"capacity"):
+            self.run_stream("capacity")
+        self.assertNotIn("usb",self.events)
+
+    def test_stream_interruption_unwinds_without_certification(self):
+        with self.assertRaises(InterruptedError):
+            self.run_stream("interrupt")
+        self.assertIn("media-exit",self.events)
+        self.assertNotIn("offline",self.events)
+        self.assertNotIn("write",self.events)
+
     def test_autonomous_base_generated_within_one_transaction(self):
         parent,builder=self.enable_autonomous_base()
         def checked_build(*args, **kwargs):

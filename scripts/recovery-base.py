@@ -103,6 +103,8 @@ def _rsync(args, guard, deadline):
     # Keep subprocess in the normal bounded execution lifecycle; never detach.
     # Count verification changes without retaining paths or spooling to disk.
     size = 0
+    transfer = getattr(guard,"transfer",None) if "--out-format=%i %l %b" in args else None
+    pending=b""
     with selectors.DefaultSelector() as events:
         with subprocess.Popen(["/usr/bin/nice", "-n", "10", "/usr/bin/rsync", *args], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -138,6 +140,18 @@ def _rsync(args, guard, deadline):
                         if not block:
                             events.unregister(proc.stdout)
                             break
+                        if transfer:
+                            *lines,pending=(pending+block).split(b"\n")
+                            if len(pending)>256:
+                                pending=b""
+                            count=0
+                            for line in lines:
+                                fields=line.split()
+                                if len(fields)==3 and fields[0].startswith((b">f",b"<f")) and fields[1].isdigit() and len(fields[1])<=20:
+                                    count+=int(fields[1])
+                            if count:
+                                transfer(count)
+                            continue
                         size += len(block)
                         require(size <= 16 * 1024**2, "base verification output bound exceeded")
             finally:
@@ -340,7 +354,7 @@ def _independent_databases(root, source, native, guard, deadline, resumed, recor
             guarding=False
             return True
         issue=None
-        with tempfile.TemporaryDirectory(dir=root.parent,prefix=".sqlite-") as name:
+        with tempfile.TemporaryDirectory(dir=dst.parent,prefix=".sqlite-") as name:
             scratch=Path(name)
             tmp=scratch/"snapshot"
             try:
@@ -516,7 +530,7 @@ def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sq
 
 
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
-          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync):
+          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None):
     """Build privately during one admitted run; return only after stable copy.
 
     An existing partial is accepted only with the exact plan/inode checkpoint.
@@ -526,9 +540,13 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
     parent=root.parent
     require(root==parent/"root" and firmware==parent/"firmware"
-            and parent.name.startswith("base-once-") and parent.parent.resolve(strict=True)==parent.parent,
+            and (parent.name=="assembly" if on_target else parent.name.startswith("base-once-"))
+            and parent.parent.resolve(strict=True)==parent.parent,
             "private base pair required")
-    used_bytes,used_inodes=partial_allocation(root,firmware,capture_pin)
+    used_bytes,used_inodes=(0,0) if on_target else partial_allocation(root,firmware,capture_pin)
+    if on_target:
+        _check(guard,deadline)
+        require(not any(root.iterdir()) and not any(firmware.iterdir()),"nonempty direct mount")
     require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
     for src in (source_root,source_firmware):
         require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
@@ -627,7 +645,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             os.close(fd)
             raise
 
+    total=0
+    links=set()
+    possible_sidecars={}
     def scan_specials(src):
+        nonlocal total
         root_info=src.lstat()
         dev=root_info.st_dev
         exact={Path(p) for p in root_excluded if not p.endswith("/*")}
@@ -680,6 +702,13 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                                 raise
                             confirm_missing(rel,chain)
                             continue
+                        if on_target and src==source_root and stat.S_ISREG(info.st_mode) and not database and rel not in native:
+                            if info.st_nlink==1 or info.st_ino not in links:
+                                total+=info.st_size
+                                if info.st_nlink>1:
+                                    links.add(info.st_ino)
+                                if rel.name.endswith(sidecars):
+                                    possible_sidecars[rel]=info.st_size
                         if database:
                             native.add(rel)
                             require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
@@ -689,9 +718,10 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     for rel in native:
         root_excluded.add(str(rel))
         root_excluded.update(str(rel)+suffix for suffix in sidecars)
+    total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
     _check(guard, deadline)
-    resumed=_make_pair(root,firmware,capture_pin)
-    fs=os.statvfs(parent)
+    resumed=False if on_target else _make_pair(root,firmware,capture_pin)
+    fs=os.statvfs(root if on_target else parent)
     require(fs.f_bavail*fs.f_frsize>=spec["max_bytes"]-used_bytes and fs.f_favail>=spec["max_inodes"]-used_inodes,
             "base allocation below reviewed bound")
     def copy(src,dst,omits,fat):
@@ -699,9 +729,18 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         for p in sorted(omits):
             filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
         opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
+        if fat and on_target:
+            opts.append("--modify-window=1")
         for retry in range(spec["retries"]):
             _check(guard,deadline)
-            code,_=runner([*opts,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
+            samples=[]
+            if on_target and progress is not None and not fat and retry==0 and not getattr(guard,"transfer",None):
+                progress.phase("copy",total or None)
+                guard.transfer=progress.advance
+                samples=["--out-format=%i %l %b"]
+            code,_=runner([*opts,*samples,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
+            if samples:
+                progress.phase("recheck")
             if code not in (0,24):
                 raise TransferFailure(code, verifying=False)
             code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes","--out-format=%i",

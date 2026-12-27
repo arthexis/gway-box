@@ -428,7 +428,7 @@ def required_flags(single, disposable=False):
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, disposable_target=False, progress=None, direct=None, verify_direct=None):
+                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, disposable_target=False, progress=None, direct=None, verify_direct=None, on_target=False):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
@@ -461,7 +461,12 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     root, root_info = _tree_root(root)
     firmware, fat_info = _tree_root(firmware)
     target_root, target_firmware = Path(target_root), Path(target_firmware)
-    all_paths = (state, root, firmware, target_root, target_firmware)
+    if on_target:
+        if not disposable_target or (root,firmware)!=(target_root,target_firmware):
+            raise Deferred("in-place finalization requires the exact disposable mounts")
+        all_paths = (state,target_root,target_firmware)
+    else:
+        all_paths = (state, root, firmware, target_root, target_firmware)
     if any(supervisor.overlaps(a, b) for i, a in enumerate(all_paths) for b in all_paths[i+1:]):
         raise Deferred("overlapping source, target or journal paths")
     deadline = time.monotonic() + timeout
@@ -472,7 +477,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     state_info = state.lstat()
     state_binding = (state_info.st_dev, state_info.st_ino)
     if (state_info.st_dev in {x[0] for x in bindings} or
-            any(info.st_dev in {x[0] for x in bindings} for info in (root_info, fat_info))):
+            (not on_target and any(info.st_dev in {x[0] for x in bindings} for info in (root_info, fat_info)))):
         raise Deferred("candidate device overlaps protected staging or journal")
     reuse = replacement_sha256 is not None
     if reuse:
@@ -558,34 +563,43 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     # cleanup, or reuse of a partially written tree on failure.
     name = "candidate-" + pins["request_id"]
     journal = state / name
-    journal.mkdir(mode=0o700)
-    supervisor.tree.sync_dir(state)
-    supervisor.write_receipt(journal, "intent.json", {"schema_version": 1, **pins, **intent,
-                              "operation": "disposable-target-candidate" if disposable_target else ("single-reader-update" if single_reader else "independent-prepared-media-candidate")})
-    check()
-    if disposable_target or (reuse and not single_reader):
-        # Only the independently installed media owner may prepare the held
-        # mounts. Never accept a command, path or callable from a policy.
-        prepare(pins["enrollment_sha256"] if disposable_target else replacement_sha256, check, deadline)
-        check()
-        for volume in (target_root, target_firmware):
-            sync(volume)
+    if on_target:
+        if not proof.started or supervisor.private_directory(journal)!=journal:
+            raise Deferred("candidate write was not admitted")
+        for volume in (target_root,target_firmware):
             check()
-        require_empty_capacity()
+            sync(volume)
+            _capacity(volume, {"bytes":0,"entries":0}, reserve_bytes, reserve_inodes,
+                      firmware=volume==target_firmware)
+    else:
+        journal.mkdir(mode=0o700)
+        supervisor.tree.sync_dir(state)
+        supervisor.write_receipt(journal, "intent.json", {"schema_version": 1, **pins, **intent,
+                                  "operation": "disposable-target-candidate" if disposable_target else ("single-reader-update" if single_reader else "independent-prepared-media-candidate")})
         check()
-    if progress:
-        progress.phase("copy")
-    for source, target, is_firmware in ((root, target_root, False), (firmware, target_firmware, True)):
-        check()
-        if not single_reader or disposable_target:
-            _empty(target, firmware=is_firmware)
-        source_info = fat_info if is_firmware else root_info
-        source_binding = (source_info.st_dev, source_info.st_ino)
-        copy(source, target, is_firmware, supervisor.remaining(deadline),
-             source_binding, bindings[0 if is_firmware else 1], **({"incremental": True} if single_reader and not disposable_target else {}))
-        check()
-        sync(target)
-        check()
+        if disposable_target or (reuse and not single_reader):
+            # Only the independently installed media owner may prepare the held
+            # mounts. Never accept a command, path or callable from a policy.
+            prepare(pins["enrollment_sha256"] if disposable_target else replacement_sha256, check, deadline)
+            check()
+            for volume in (target_root, target_firmware):
+                sync(volume)
+                check()
+            require_empty_capacity()
+            check()
+        if progress:
+            progress.phase("copy")
+        for source, target, is_firmware in ((root, target_root, False), (firmware, target_firmware, True)):
+            check()
+            if not single_reader or disposable_target:
+                _empty(target, firmware=is_firmware)
+            source_info = fat_info if is_firmware else root_info
+            source_binding = (source_info.st_dev, source_info.st_ino)
+            copy(source, target, is_firmware, supervisor.remaining(deadline),
+                 source_binding, bindings[0 if is_firmware else 1], **({"incremental": True} if single_reader and not disposable_target else {}))
+            check()
+            sync(target)
+            check()
     # Verify actual destination bytes and metadata, not command exit status.
     if progress:
         progress.phase("check", expected["root"]["bytes"] + expected["firmware"]["bytes"])
@@ -609,6 +623,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         def subtree(path):
             return manifest(path, firmware=False, deadline=deadline)
         _capacity(target_root, direct.capacity(), reserve_bytes, reserve_inodes + 1, firmware=False)
+        outside_before = outside(target_root) if on_target else outside(root)
         overlays = direct.transfer(target_root, bindings[1], deadline, check, subtree)
         check()
         sync(target_root)
@@ -617,9 +632,9 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
             raise Deferred("direct owner restore not verified")
         check()
         intent.update(direct.verify(target_root, overlays, deadline, check, subtree))
-        if (outside(root) != outside(target_root)
+        if (outside_before != outside(target_root)
                 or manifest(target_firmware, firmware=True, deadline=deadline) != expected["firmware"]
-                or assembly(root, firmware, enrollment, deadline) != expected):
+                or (not on_target and assembly(root, firmware, enrollment, deadline) != expected)):
             raise Deferred("candidate changed outside authorized Git slots")
         _capacity(target_root, {"bytes": 0, "entries": 0}, reserve_bytes, reserve_inodes, firmware=False)
         intent["final_root"] = manifest(target_root, firmware=False, deadline=deadline,

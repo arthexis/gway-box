@@ -461,7 +461,12 @@ class Custody:
         return dict(self.devices)
 
     def bind_assembly(self, result, observed):
-        require(self.binding is None and not self.used and self.recheck() == self.devices)
+        early = self.disposable and self.used and getattr(self, "streaming", False)
+        if early:
+            require("assembly_sha256" not in self.binding and set(self.allowed)==set(self.parts))
+        else:
+            require(self.binding is None and not self.used)
+        require(self.recheck() == self.devices)
         require(self.runtime.digest(observed) == result["assembly_sha256"])
         for volume, bound in self.bundle["custody"]["target_projection"].items():
             for key in ("bytes", "entries"):
@@ -601,15 +606,37 @@ class Custody:
 
     @contextmanager
     def writable(self, pins, deadline, guard):
-        require(self.live and self.ready and not self.used and self.binding is not None)
+        require(self.live and self.ready and not self.used)
+        self.streaming = self.disposable and "base_capture" in self.bundle.get("plan", {})
+        if self.streaming:
+            require(self.binding is None)
+            review = self.bundle["review"]
+            self.binding = {**self.devices, "disposable_target": True, **{k:review[k] for k in
+                ("request_id","policy_sha256","selection_sha256","enrollment_sha256","prior_generation_sha256")}}
+            self.actual = self.bundle["custody"]["target_projection"]
+        require(self.binding is not None)
         require(dict(pins) == self.binding)
         require(callable(guard) and guard() is True)
         self.mount_guard = guard
         self.used = True
         self.deadline = min(self.deadline, deadline)
         # Recheck after the potentially long staging interval, still read-only.
-        self._preflight(self.actual)
-        with self._pair("rw") as paths:
+        if not self.streaming:
+            self._preflight(self.actual)
+        with ExitStack() as stack:
+            if self.streaming:
+                workspace = self.runtime.supervisor.private_directory(self.bundle["workspace"])
+                attempt = self.runtime.supervisor.private_directory(workspace/("attempt-"+review["request_id"]))
+                directory = attempt/"assembly"
+                directory.mkdir(mode=0o700)
+                stack.callback(directory.rmdir)
+                old = self.paths
+                stack.callback(setattr,self,"paths",old)
+                self.paths = {name:directory/name for name in ("root","firmware")}
+                for path in self.paths.values():
+                    path.mkdir(mode=0o700)
+                    stack.callback(path.rmdir)
+            paths = stack.enter_context(self._pair("rw"))
             _check_capacity(self.runtime, self.bundle, paths, self.actual, self)
             proof = Mounted(self, paths)
             try:
@@ -626,6 +653,35 @@ class Mounted:
         self.target_firmware = paths["firmware"]
         self.target_root = paths["root"]
         self.started = False
+
+    def require_capacity(self):
+        owner=self.custodian
+        require(self.started and self.copy_boundary())
+        review=owner.bundle["review"]
+        for volume,path in owner.paths.items():
+            fat=volume=="firmware"
+            owner.runtime.card._empty(path,firmware=fat)
+            owner.runtime.card._capacity(path,owner.actual[volume],review["target_reserve_bytes"],
+                                         review["target_reserve_inodes"],firmware=fat)
+        # An empty filesystem-created directory is not part of the source.
+        lost=self.target_root/"lost+found"
+        if os.path.lexists(lost):
+            lost.rmdir()
+
+    def copy_boundary(self):
+        """Only live descriptor identity and private mount bindings during transfer."""
+        owner = self.custodian
+        require(self.live and owner.streaming and owner.used and owner.live)
+        owner.runtime.supervisor.remaining(owner.deadline)
+        for number, (fd, path, size, seq) in owner.opened.items():
+            require(_block(fd, path, number, size) == seq)
+        rows = _mountinfo(_text("/proc/self/mountinfo"))
+        _check_mounts(rows,owner.numbers,owner.allowed)
+        for volume,number in zip(("firmware","root"),owner.parts):
+            path=owner.paths[volume]
+            require(owner.allowed[number][:3]==(path,owner.enrollment["partitions"][owner.parts.index(number)]["fstype"],"rw")
+                    and _number(path.lstat().st_dev)==number)
+        return True
 
     def prepare_replacement(self, pin, check, deadline):
         owner = self.custodian

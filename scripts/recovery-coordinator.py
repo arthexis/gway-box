@@ -302,6 +302,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                         "selection_sha256","approval_sha256","enrollment_sha256")):
         raise Deferred("assembly review differs")
     autonomous = "base_capture" in plan
+    stream = autonomous and disposable
+    early = None
     if not autonomous:
         selected._sha(plan["base_sha256"])
     # The independently pinned base, state and workspace may not overlap.
@@ -313,7 +315,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     consume_base=assembly.consumes_base(plan)
     if consume_base and not autonomous:
         assembly.private_base_parent(base_root,base_firmware,workspace)
-    if autonomous:
+    if stream and not consume_base:
+        raise Deferred("disposable live backup requires single-use assembly")
+    if autonomous and not stream:
         parent=base_root.parent
         if (base_root!=parent/"root" or base_firmware!=parent/"firmware"
                 or not parent.name.startswith("base-once-")
@@ -403,24 +407,70 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
         def unmounted():
+            if early is not None:
+                return transfer_guard()
             stable_root()
             return verify_source_and_media()
         unmounted()
         ledger.require_available(request)
         if autonomous:
-            direct_scope.enter_context(_private_base_writer(base_root.parent))
+            if not stream:
+                direct_scope.enter_context(_private_base_writer(base_root.parent))
             ledger.require_available(request)
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
-            partial_bytes,partial_inodes=assembly.base_capture.partial_allocation(base_root,base_firmware,review_sha256)
+            if stream:
+                attempt=workspace/("attempt-"+request)
+                attempt.mkdir(mode=0o700)
+                supervisor.tree.sync_dir(workspace)
+                start_pins={**device_pins, "disposable_target": True, **{k:review[k] for k in
+                    ("request_id","policy_sha256","selection_sha256","enrollment_sha256","prior_generation_sha256")}}
+                media_stack=direct_scope.enter_context(ExitStack())
+                early=media_stack.enter_context(media_scope(MappingProxyType(start_pins),deadline,guard=stable_root))
+                base_root,base_firmware=map(Path,(early.target_root,early.target_firmware))
+                if (base_root!=attempt/"assembly/root" or base_firmware!=attempt/"assembly/firmware"
+                        or any(path.resolve(strict=True)!=path for path in (base_root,base_firmware))):
+                    raise Deferred("candidate paths differ from isolated mounts")
+                target_flags=tuple(k for k in MEDIA_FLAGS if k!="prior_generation_independent")+(
+                    "single_reader_authorized","disposable_target_authorized","post_prepare_capacity_verified")
+                _proof(early,start_pins,target_flags)
+                def transfer_guard():
+                    supervisor.remaining(deadline)
+                    if not opening<=datetime.now(timezone.utc)<closing or early.copy_boundary() is not True:
+                        raise Deferred("candidate mount or window lost")
+                    return True
+                stable_root()
+                transfer_guard()
+                journal_dir=state/("candidate-"+request)
+                journal_dir.mkdir(mode=0o700)
+                supervisor.tree.sync_dir(state)
+                supervisor.write_receipt(journal_dir,"intent.json",{
+                    "schema_version":1,"operation":"disposable-target-candidate",
+                    "review_sha256":review_sha256,**start_pins})
+                early.prepare_disposable(exact["enrollment_sha256"],transfer_guard,deadline)
+                transfer_guard()
+                early.require_capacity()
+                partial_bytes,partial_inodes=0,0
+            else:
+                partial_bytes,partial_inodes=assembly.base_capture.partial_allocation(base_root,base_firmware,review_sha256)
             if partial_bytes>spec["max_bytes"] or partial_inodes>spec["max_inodes"]:
                 raise Deferred("private partial base exceeds reviewed capacity")
             free=os.statvfs(workspace)
-            if (free.f_bavail*free.f_frsize<spec["max_bytes"]-partial_bytes+budget.required_bytes+budget.reserve_bytes
+            if not stream and (free.f_bavail*free.f_frsize<spec["max_bytes"]-partial_bytes+budget.required_bytes+budget.reserve_bytes
                     or free.f_favail<spec["max_inodes"]-partial_inodes+budget.required_inodes+budget.reserve_inodes):
                 raise Deferred("autonomous base and selected staging capacity unavailable")
+            next_sample=0.
             def base_guard():
+                nonlocal next_sample
+                if stream:
+                    supervisor.remaining(deadline)
+                    if time.monotonic()>=next_sample:
+                        transfer_guard()
+                        _paced_sample(budget,workspace,deadline,transfer_guard,pause=pause_copy,
+                                      progress=episode,binding=workspace_binding)
+                        next_sample=time.monotonic()+15
+                    return True
                 unmounted()
                 resumed = False
                 def waited(_):
@@ -447,7 +497,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 source_root=Path("/"),source_firmware=Path("/boot/firmware"),exclusions=exclusions,
                 mappings=plan["mappings"],enrollment=enrollment,
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
-                capture_pin=review_sha256,selected_sqlite=selected_sqlite)
+                capture_pin=review_sha256,selected_sqlite=selected_sqlite,
+                **({"on_target":True,"progress":episode} if stream else {}))
             if base_result["status"] == "partial":
                 rows=base_result["databases"]
                 missing=[row for row in rows if row["status"]=="omitted"]
@@ -455,7 +506,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 if not (missing or mutable_errors) or not base_guard():
                     raise Deferred("partial base custody unavailable")
                 summary={"schema_version":1,"status":"partial","request_id":request,
-                         "phase":"base","review_required":True,"media_written":False,
+                         "phase":"base","review_required":True,"media_written":stream,
                          "restore_verified":False,"verified_databases":len(rows)-len(missing),
                          "omitted_databases":len(missing),
                          "blocked":["selected-stage","assembly","media","restore"]}
@@ -463,7 +514,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                         "pacing_waits":getattr(episode,"pacing_waits",0)}
             if base_result["status"]!="base-generated":
                 raise Deferred("unverified base result")
-            assembly.private_base_parent(base_root,base_firmware,workspace)
+            if not stream:
+                assembly.private_base_parent(base_root,base_firmware,workspace)
             _prepare_archive_base(root,bindings,base_root,deadline,base_guard)
         base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
               "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
@@ -482,7 +534,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         # measured capacity after hashing the actual base and before the first
         # selected group effect.
         if consume_base:
-            assembly.private_base_parent(base_root,base_firmware,workspace)
+            if not stream:
+                assembly.private_base_parent(base_root,base_firmware,workspace)
             projection=budget.verify_projection(bindings,base,workspace,consume_base=True)
         else:
             projection=budget.verify_projection(bindings,base,workspace)
@@ -494,9 +547,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         unmounted()
         ledger.require_available(request)
         token=ledger.reserve(request,"maintenance")
-        attempt=workspace/("attempt-"+request)
-        attempt.mkdir(mode=0o700)
-        supervisor.tree.sync_dir(workspace)
+        if not stream:
+            attempt=workspace/("attempt-"+request)
+            attempt.mkdir(mode=0o700)
+            supervisor.tree.sync_dir(workspace)
         if dispatch_sha256 is not None:
             supervisor.write_receipt(attempt,"restoration-binding.json",
                 restoration_binding(review,dispatch_sha256))
@@ -559,6 +613,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
                 base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted,seals=seals,
+                **({"on_target":True} if stream else {}),
                 **({"base_seal_sha256":base_seal} if autonomous else {}))
         del seals
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
@@ -608,7 +663,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 replacement_options = {"direct":direct, "verify_direct":verify_direct}
             else:
                 replacement_options = {}
-            mounted = stack.enter_context(media_scope(MappingProxyType(media_pins),deadline,**mount_options))
+            mounted = early if stream else stack.enter_context(media_scope(MappingProxyType(media_pins),deadline,**mount_options))
             class WriterProof:
                 def recheck(self):
                     stable_root()
@@ -631,6 +686,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     prepare(pin, check, limit)
                     check()
             proof=WriterProof()
+            if stream:
+                proof.started=mounted.started
+                replacement_options["on_target"]=True
             proof.recheck()
             written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
                 mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
@@ -639,6 +697,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],
                 progress=episode,**replacement,**replacement_options)
             proof.recheck()
+        if stream:
+            media_stack.close()
+            early=None
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
                 or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())
