@@ -1557,7 +1557,8 @@ def public_reason(exc):
         frame = trace.tb_frame
         if frame.f_code is coordinator._execute.__code__:
             phase = frame.f_locals.get("failure_phase")
-            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database"):
+            if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database",
+                                                "classify", "firmware", "metadata", "git", "boot", "flush", "unmount"):
                 waits = getattr(frame.f_locals.get("episode"), "pacing_waits", 0)
                 suffix = "-waits-"+str(waits) if type(waits) is int and 0 <= waits <= 999999 else ""
                 return reason + "-phase-" + phase + suffix

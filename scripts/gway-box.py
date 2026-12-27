@@ -30,6 +30,37 @@ def load_script(name):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["backup", "verify-copy"]:
+        parser = argparse.ArgumentParser(prog="gway-box backup verify-copy")
+        import signal
+        import subprocess
+        parser.add_argument("--device", type=Path, required=True)
+        parser.add_argument("--status-file", type=Path, required=True)
+        parser.add_argument("--reference-root", type=Path)
+        parser.add_argument("--reference-firmware", type=Path)
+        options = parser.parse_args(args[2:])
+        writer = load_script("recovery-card-writer.py")
+        # Defer cancellation until cleanup callbacks are registered. Never
+        # interrupt mount setup or teardown between a syscall and its guard.
+        cancelled = False
+        def cancel(*_):
+            nonlocal cancelled
+            cancelled = True
+        previous = {sig:signal.signal(sig,cancel) for sig in (signal.SIGINT,signal.SIGTERM)}
+        try:
+            result = writer.compare_copy(options.device, options.reference_root,
+                                         options.reference_firmware, options.status_file,
+                                         lambda:cancelled)
+        except KeyboardInterrupt:
+            print(json.dumps({"status":"comparison-cancelled","exhaustive_verified":False}))
+            return 130
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            result = {"status":"comparison-failed", "exhaustive_verified":False}
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["exhaustive_verified"] else 3
     if args[:2] == ["bundle", "build"]:
         return load_script("build-offline-bundle.py").main(args[2:])
     if args[:2] == ["bundle", "verify"]:

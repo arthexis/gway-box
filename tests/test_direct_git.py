@@ -62,6 +62,40 @@ class DirectTests(unittest.TestCase):
     def write(self, verify=lambda root,fw: True):
         return self.run_write(direct=self.direct,verify_direct=verify)
 
+    def test_fast_git_published_before_both_flushes(self):
+        self.prepare()
+        writer = card.writer
+        shutil.copytree(self.root,self.dst_root,dirs_exist_ok=True,symlinks=True)
+        shutil.copytree(self.firmware,self.dst_fw,dirs_exist_ok=True)
+        self.journal.mkdir(mode=0o700)
+        self.proof.started=True
+        self.proof.prepare_disposable=lambda *_: self.fail("second preparation")
+        self.pins["prior_generation_sha256"]=None
+        projection=writer.mounted_base(self.dst_root,self.dst_fw,self.deadline)
+        projection.update(kind="mounted-projection-v1",enrollment_sha256=self.pins["enrollment_sha256"])
+        for name,path in (("root",self.dst_root),("firmware",self.dst_fw)):
+            info=path.stat()
+            projection[name]["binding"]=[info.st_dev,info.st_ino]
+        self.pins["assembly_sha256"]=writer.supervisor.digest(writer.supervisor.canonical_json(projection))
+        self.witness.update(self.pins,prior_device_number=None,disposable_target=True,
+                            single_reader_authorized=True,disposable_target_authorized=True,
+                            post_prepare_capacity_verified=True)
+        events=[]
+        def verify(root, firmware):
+            self.assertEqual((root/self.link.relative_to("/")/"tracked").read_text(),"dirty")
+            events.append("owner")
+            return True
+        result=writer._write_candidate(self.state,self.dst_root,self.dst_fw,self.dst_root,self.dst_fw,
+            enrollment=self.media,pins=self.pins,partition_device_numbers=("8:1","8:2"),
+            protected_device_numbers=("179:2","8:9"),prior_devno=None,proof=self.proof,
+            timeout=20,reserve_bytes=1,reserve_inodes=1,mount_rows=lambda:[],copy=self.copy,
+            sync=events.append,single_reader=True,disposable_target=True,on_target=True,
+            direct=self.direct,verify_direct=verify,projection=projection)
+        self.assertEqual(events,["owner",self.dst_root,self.dst_fw])
+        self.assertEqual(result["status"],"candidate-flushed")
+        self.assertEqual(result["git_heads_verified"],2)
+        self.assertFalse((self.dst_root/".gway-direct-incomplete").exists())
+
     def test_direct_recovery_and_staging(self):
         def usage(*paths):
             stats = {(s.st_dev,s.st_ino):s for path in paths

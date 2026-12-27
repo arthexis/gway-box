@@ -729,20 +729,26 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         for p in sorted(omits):
             filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
         opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
-        if fat and on_target:
-            # FAT does not preserve POSIX timestamps, compare file bytes.
-            opts[0]="-rx"
-            opts.append("--checksum")
+        if on_target:
+            # Both volumes were authenticated and emptied before the first
+            # transfer. Never infer that an interrupted pair can be resumed.
+            if fat:
+                opts[0] = "-rx"
+            if progress is not None:
+                progress.phase("firmware" if fat else "copy", None if fat else total or None)
+                if not fat:
+                    guard.transfer = progress.advance
+                    opts.append("--out-format=%i %l %b")
+            _check(guard, deadline)
+            code, _ = runner([*opts, str(src)+"/", str(dst)+"/"], guard, deadline)
+            if code != 0:
+                # Exit 24 formerly depended on a clean checksum convergence pass.
+                raise TransferFailure(code, verifying=False)
+            _check(guard, deadline)
+            return
         for retry in range(spec["retries"]):
             _check(guard,deadline)
-            samples=[]
-            if on_target and progress is not None and not fat and retry==0 and not getattr(guard,"transfer",None):
-                progress.phase("copy",total or None)
-                guard.transfer=progress.advance
-                samples=["--out-format=%i %l %b"]
-            code,_=runner([*opts,*samples,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
-            if samples:
-                progress.phase("recheck")
+            code,_=runner([*opts,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
             if code not in (0,24):
                 raise TransferFailure(code, verifying=False)
             code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes","--out-format=%i",
@@ -753,6 +759,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             raise TransferFailure(code, verifying=True)
         raise Deferred("base source did not stabilize within reviewed retry bound")
     copy(source_root,root,root_excluded,False)
+    if on_target and progress is not None:
+        progress.phase("classify")
     # Reconcile the actual static payload: a new database introduced after
     # discovery must not slip through as an ordinary flat copy.
     known=set(native)
@@ -774,7 +782,10 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             for suffix in ("",*sidecars):
                 _remove_partial_file(root,Path(str(root/rel)+suffix))
                 root_excluded.add(str(rel)+suffix)
-        copy(source_root,root,root_excluded,False)
+        # All new families have been removed from the destination and
+        # scheduled for native capture. Never replay the whole live tree.
+        if not on_target:
+            copy(source_root,root,root_excluded,False)
         known=set(native)
         scan_specials(root)
         require(native==known,"base SQLite inventory did not stabilize")
@@ -829,6 +840,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require(_stamp(p)==s, "mutable base set changed")
         except FileNotFoundError as exc:
             missing_input(exc,p)
+    if on_target and progress is not None:
+        progress.phase("database")
     record=[]
     _independent_databases(root,source_root,native,guard,deadline,resumed,record)
     _rewrite_boot(root,firmware,enrollment,source_identity)

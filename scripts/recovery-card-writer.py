@@ -119,7 +119,7 @@ def worktree_manifest(path, *, deadline):
                      allow_empty_lost_found=False, delegated=("state", "devices"))
 
 
-def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None, direct_paths=(), replacement=False):
+def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, progress=None, direct_paths=(), replacement=False, metadata_only=False):
     """Hash actual payloads incrementally, including root metadata and links.
 
     FAT has no Unix xattrs/ACLs/ownership. Compare exact paths/types/contents,
@@ -136,6 +136,8 @@ def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, pr
         h.update(supervisor.canonical_json(row))
     def walk(node, relative, depth):
         nonlocal count, size
+        if progress and count % 256 == 0:
+            progress.advance(0)
         supervisor.remaining(deadline)
         if depth > 128:
             raise Deferred("tree depth exceeded")
@@ -174,7 +176,9 @@ def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, pr
             size += before.st_size
             if size > MAX_BYTES:
                 raise Deferred("candidate byte bound exceeded")
-            row.update(kind="file", bytes=before.st_size, sha256=_file_hash(node, before, deadline, progress))
+            row.update(kind="file", bytes=before.st_size)
+            if not metadata_only:
+                row["sha256"] = _file_hash(node, before, deadline, progress)
             if before.st_nlink > 1:
                 if firmware:
                     raise Deferred("FAT hardlinks unsupported")
@@ -211,7 +215,31 @@ def _manifest(path, *, firmware, deadline, allow_empty_lost_found, delegated, pr
     walk(path, ".", 0)
     if any(expected != seen for _, expected, seen in links.values()):
         raise Deferred("hardlink set extends outside assembled tree")
-    return {"sha256": h.hexdigest(), "entries": count, "bytes": size}
+    key = "metadata_sha256" if metadata_only else "sha256"
+    return {key: h.hexdigest(), "entries": count, "bytes": size}
+
+
+def mounted_base(root, firmware, deadline):
+    """One structural pass for safety and capacity, no ordinary payload reads."""
+    return {name: _manifest(path, firmware=name=="firmware", deadline=deadline,
+                            allow_empty_lost_found=False, delegated=(), metadata_only=True)
+            for name, path in (("root",root), ("firmware",firmware))}
+
+
+def check_projection(projection, root, firmware, enrollment, pin):
+    """Bind the already measured projection to the held directories."""
+    if (not isinstance(projection, dict) or projection.get("kind") != "mounted-projection-v1"
+            or supervisor.digest(supervisor.canonical_json(projection)) != pin
+            or projection["enrollment_sha256"] != media.digest(media.normalize_enrollment(enrollment))):
+        raise Deferred("mounted projection changed")
+    for name, path in (("root",root), ("firmware",firmware)):
+        info = path.lstat()
+        part = projection[name]
+        if ([info.st_dev, info.st_ino] != part["binding"] or not stat.S_ISDIR(info.st_mode)
+                or not 0 < part["entries"] <= MAX_ENTRIES or not 0 <= part["bytes"] <= MAX_BYTES):
+            raise Deferred("mounted projection binding or capacity changed")
+    boot_references(root, firmware, enrollment)
+    return projection
 
 
 def _boot_file(root, relative, limit=65536):
@@ -408,6 +436,74 @@ def assembly(root, firmware, enrollment, deadline):
             "enrollment_sha256": media.digest(media.normalize_enrollment(enrollment))}
 
 
+def compare_copy(device, reference_root, reference_firmware, status_file, cancelled):
+    """A fresh read-only session. Never promote or change the completed copy."""
+    import json
+    audit = load("recovery-audit")
+    if status_file.name != "copy-status.json":
+        raise Deferred("completed copy status required")
+    parent = supervisor.private_directory(status_file.parent)
+    status = json.loads(_boot_file(parent, status_file.name))
+    if (not isinstance(status, dict) or status.get("schema_version") != 2
+            or status.get("status") != "copy-completed-pending-boot"
+            or not all(status.get(k) is True for k in ("copy_complete","flushed","unmounted","boot_reference_verified"))
+            or parent.name != "attempt-" + str(status.get("request_id"))
+            or not REQUEST.fullmatch(str(status.get("request_id")))):
+        raise Deferred("completed copy required")
+    class Review:
+        def advance(self, count):
+            if cancelled():
+                raise KeyboardInterrupt
+
+    progress = Review()
+    progress.advance(0)
+    expected_id = status.get("candidate_identity")
+    audit.validate_identity(expected_id)
+    if (reference_root is None) != (reference_firmware is None):
+        raise Deferred("both frozen reference volumes required")
+    with audit.mounted_candidate(device,expected_id) as (tree,clean):
+        if not clean:
+            raise Deferred("unclean recovery filesystem")
+        root, firmware = tree.root, tree.firmware
+        paths = (root, firmware)
+        if reference_root is not None:
+            paths += (reference_root, reference_firmware)
+        identities = []
+        for i, path in enumerate(paths):
+            _, info = _tree_root(path)
+            if not os.statvfs(path).f_flag & os.ST_RDONLY or supervisor.overlaps(path, parent):
+                raise Deferred("independent read-only comparison trees required")
+            if any(supervisor.overlaps(path, other) for other in paths[:i]):
+                raise Deferred("overlapping comparison roots")
+            identities.append((info.st_dev, info.st_ino))
+        if len(set(identities)) != len(paths):
+            raise Deferred("aliased comparison roots")
+        raw = _boot_file(root, "var/lib/gway-box/recovery/provenance.json", 16384)
+        marker = json.loads(raw)
+        if (not isinstance(marker,dict) or marker.get("generation") != status["request_id"]
+                or marker.get("candidate_identity") != expected_id
+                or hashlib.sha256(raw).hexdigest() != status.get("marker_sha256")):
+            raise Deferred("wrong copy generation")
+        deadline = time.monotonic() + 86400
+        for destination, reference, fat in ((root, reference_root, False),
+                                            (firmware, reference_firmware, True)):
+            observed = manifest(destination, firmware=fat, deadline=deadline, progress=progress)
+            if observed["entries"] < 2:
+                raise Deferred("empty copy")
+            if reference is not None and manifest(reference, firmware=fat, deadline=deadline,
+                                                  progress=progress) != observed:
+                raise Deferred("content or metadata differs")
+        for path, identity in zip(paths, identities):
+            _, info = _tree_root(path)
+            if (info.st_dev, info.st_ino) != identity or not os.statvfs(path).f_flag & os.ST_RDONLY:
+                raise Deferred("comparison root changed")
+    progress.advance(0)
+    matched = reference_root is not None
+    return {"status":"matches-supplied-reference" if matched else "readable-without-reference",
+            "exhaustive_verified":matched, "scope":"root-and-firmware-manifests",
+            "boot_tested":False, "production_last_good":False}
+
+
 def replacement_digest(root, firmware, enrollment, deadline):
     """Pin both existing trees and their exact enrollment before preparation."""
     observed = {
@@ -428,7 +524,7 @@ def required_flags(single, disposable=False):
 def _write_candidate(state, root, firmware, target_root, target_firmware, *, enrollment,
                      pins, partition_device_numbers, protected_device_numbers, prior_devno,
                      proof, timeout, reserve_bytes, reserve_inodes,
-                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, disposable_target=False, progress=None, direct=None, verify_direct=None, on_target=False):
+                     mount_rows, copy, sync, replacement_sha256=None, single_reader=False, disposable_target=False, progress=None, direct=None, verify_direct=None, on_target=False, projection=None):
     """Trusted internal engine. Public wrapper fixes OS observations/actions."""
     if (set(pins) != set(BINDINGS) or not isinstance(pins["request_id"], str)
             or not REQUEST.fullmatch(pins["request_id"])):
@@ -513,7 +609,8 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         if (state.lstat().st_dev, state.lstat().st_ino) != state_binding:
             raise Deferred("journal binding changed")
     check()
-    expected = assembly(root, firmware, enrollment, deadline)
+    expected = (check_projection(projection, root, firmware, enrollment, pins["assembly_sha256"])
+                if on_target else assembly(root, firmware, enrollment, deadline))
     if supervisor.digest(supervisor.canonical_json(expected)) != pins["assembly_sha256"]:
         raise Deferred("assembled tree digest mismatch")
     root_capacity = dict(expected["root"])
@@ -541,7 +638,8 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 or root_capacity["bytes"] + root_capacity["entries"] * fs.f_frsize
                 + reserve_bytes > fs.f_blocks * fs.f_frsize):
             raise Deferred("direct Git exceeds target capacity")
-        direct.recheck_sources(deadline, check)
+        if not on_target:
+            direct.recheck_sources(deadline, check)
     if disposable_target:
         prepare = getattr(proof, "prepare_disposable", None)
         if not callable(prepare):
@@ -566,11 +664,34 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
     if on_target:
         if not proof.started or supervisor.private_directory(journal)!=journal:
             raise Deferred("candidate write was not admitted")
+        if direct is not None:
+            if progress:
+                progress.phase("git")
+            supervisor.write_receipt(journal, "direct-intent.json", {
+                "assembly_sha256": pins["assembly_sha256"], "direct_git": direct.capacity()})
+            _capacity(root, direct.capacity(), reserve_bytes, reserve_inodes + 1, firmware=False)
+            def subtree(path):
+                return manifest(path, firmware=False, deadline=deadline)
+            # transfer compares each source stream with its sealed owner state.
+            overlays = direct.transfer(root, bindings[1], deadline, check, subtree, fast=True)
+            check()
+            if verify_direct(root, firmware) is not True:
+                raise Deferred("direct owner restore not verified")
+            intent.update(direct.verify(root, overlays, deadline, check, subtree, transferred=True))
+        if progress:
+            progress.phase("boot")
+        boot_references(root, firmware, enrollment)
+        if progress:
+            progress.phase("flush")
         for volume in (target_root,target_firmware):
             check()
             sync(volume)
             _capacity(volume, {"bytes":0,"entries":0}, reserve_bytes, reserve_inodes,
                       firmware=volume==target_firmware)
+        check()
+        return {**pins, **intent, "status":"candidate-flushed", "boot_reference_verified":True,
+                "prior_generation_preserved":False, "production_last_good":False,
+                "exhaustive_verified":False, "boot_tested":False}
     else:
         journal.mkdir(mode=0o700)
         supervisor.tree.sync_dir(state)
@@ -609,7 +730,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                 "enrollment_sha256": pins["enrollment_sha256"]}
     if progress:
         progress.phase("recheck")
-    if observed != expected or (not on_target and assembly(root, firmware, enrollment, deadline) != expected):
+    if observed != expected or assembly(root, firmware, enrollment, deadline) != expected:
         raise Deferred("candidate copy or assembled source verification failed")
     if direct is not None:
         check()
@@ -623,7 +744,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         def subtree(path):
             return manifest(path, firmware=False, deadline=deadline)
         _capacity(target_root, direct.capacity(), reserve_bytes, reserve_inodes + 1, firmware=False)
-        outside_before = outside(target_root) if on_target else outside(root)
+        outside_before = outside(root)
         overlays = direct.transfer(target_root, bindings[1], deadline, check, subtree)
         check()
         sync(target_root)
@@ -634,7 +755,7 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
         intent.update(direct.verify(target_root, overlays, deadline, check, subtree))
         if (outside_before != outside(target_root)
                 or manifest(target_firmware, firmware=True, deadline=deadline) != expected["firmware"]
-                or (not on_target and assembly(root, firmware, enrollment, deadline) != expected)):
+                or assembly(root, firmware, enrollment, deadline) != expected):
             raise Deferred("candidate changed outside authorized Git slots")
         _capacity(target_root, {"bytes": 0, "entries": 0}, reserve_bytes, reserve_inodes, firmware=False)
         intent["final_root"] = manifest(target_root, firmware=False, deadline=deadline,

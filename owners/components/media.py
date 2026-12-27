@@ -285,6 +285,20 @@ def _mount(fd, path, fs, mode):
         raise OSError(ctypes.get_errno(), "candidate mount failed")
 
 
+def _require_clean(fd, fs):
+    """Check clean shutdown flags through the held fd after normal unmount."""
+    if fs == "ext4":
+        block = os.pread(fd, 1024, 1024)
+        require(len(block) == 1024 and block[56:58] == bytes.fromhex("53ef")
+                and int.from_bytes(block[58:60],"little") == 1
+                and not int.from_bytes(block[96:100],"little") & 4)
+    else:
+        block = os.pread(fd, 512, 0)
+        require(fs == "vfat" and len(block) == 512 and block[510:512] == bytes.fromhex("55aa"))
+        # Linux FAT dirty state lives alongside the drive number.
+        require(not block[37 if any(block[22:24]) else 65] & 1)
+
+
 def _unmount(path):
     unmount = ctypes.CDLL(None, use_errno=True).umount2
     unmount.argtypes = [ctypes.c_char_p, ctypes.c_int]
@@ -539,6 +553,8 @@ class Custody:
             _unmount(path)
             del self.allowed[number]
             require(os.path.samestat(before, path.lstat()))
+            if mode == "rw" and getattr(self, "streaming", False):
+                _require_clean(self.opened[number][0], fs)
 
     @contextmanager
     def _pair(self, mode):

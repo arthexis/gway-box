@@ -295,8 +295,13 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             held.recheck()
             require(guards[name][1](expected_path, result, deadline) is True)
         # Verify the resulting assembled configuration again after owner checks.
-        observed = runtime.card.assembly(expected_path / "root", expected_path / "firmware",
-                                         bundle["enrollment"], deadline)
+        if streaming:
+            observed = runtime.card.check_projection(result["mounted_projection"],
+                expected_path / "root", expected_path / "firmware", bundle["enrollment"],
+                result["assembly_sha256"])
+        else:
+            observed = runtime.card.assembly(expected_path / "root", expected_path / "firmware",
+                                             bundle["enrollment"], deadline)
         require(runtime.digest(observed) == result["assembly_sha256"])
         held.recheck()
         media.bind_assembly(result, observed)

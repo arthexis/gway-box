@@ -425,7 +425,7 @@ def verify_generation_source(plan, enrollment, request_id, observation, *, tree=
 
 def assemble(destination, *, stage, execution_sha256, pins, inventory, dependencies, plan,
              plan_sha256, base_root, base_firmware, enrollment, deadline, guard,
-             copy_tree=_copy_tree, base_seal_sha256=None, seals=None, on_target=False):
+             copy_tree=_copy_tree, base_seal_sha256=None, seals=None, on_target=False, mounted_base=None):
     """Create a private, new boot/root tree; verify every mapped artifact."""
     if digest(plan)!=sha(plan_sha256):
         raise Deferred("assembly plan not authenticated")
@@ -459,8 +459,9 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
             or any(supervisor.overlaps(destination,p) for p in (Path(stage),base_root,base_firmware))
             or supervisor.overlaps(base_root,base_firmware)):
         raise Deferred("unsafe assembly destination/base")
-    base={"root":card.manifest(base_root,firmware=False,deadline=deadline),
-          "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
+    base = mounted_base if on_target else {
+        "root":card.manifest(base_root,firmware=False,deadline=deadline),
+        "firmware":card.manifest(base_firmware,firmware=True,deadline=deadline)}
     live = "base_capture" in plan
     if live != (base_seal_sha256 is not None):
         raise Deferred("autonomous base seal binding unavailable")
@@ -517,7 +518,7 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
             evidence=_file_evidence(source,firmware,deadline)
             _copy_file(source,target,firmware,deadline)
             observe=lambda p:_file_evidence(p,firmware,deadline)
-        if observe(target)!=evidence or observe(source)!=evidence:
+        if not on_target and (observe(target)!=evidence or observe(source)!=evidence):
             raise Deferred("assembled selected output mismatch")
         expected.append((source,target,firmware,source.is_dir(),evidence))
     # Preserve base parent directory mtime, not incidental assembly time.
@@ -527,7 +528,7 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         os.utime(directory,ns=(info.st_atime_ns,info.st_mtime_ns),follow_symlinks=False)
         supervisor.tree.sync_dir(directory)
     for source,target,firmware,is_dir,evidence in expected:
-        for path in (source,target):
+        for path in ((target,) if on_target else (source,target)):
             if path == target and not firmware and (target / "state").relative_to(roots["root"]) in overlays:
                 # Each delegated directory is checked independently below.
                 actual = card.worktree_manifest(target, deadline=deadline)
@@ -539,7 +540,21 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     # specific boot references before the writer can receive the result.
     verify_execution(stage,pins=pins,execution_sha256=execution_sha256,
                      inventory=inventory,dependencies=dependencies,deadline=deadline,seals=seals)
-    if handoff is not None or on_target:
+    if on_target:
+        # Overlay paths were absent before the copy. Account for each
+        # verified addition once, including nested delegated resources.
+        actual = {"kind":"mounted-projection-v1", "base_metadata_sha256":digest(base),
+                  "execution_sha256":execution_sha256, "plan_sha256":plan_sha256,
+                  "enrollment_sha256":plan["enrollment_sha256"]}
+        for name, path in roots.items():
+            info = path.lstat()
+            actual[name] = {"binding":[info.st_dev,info.st_ino],
+                            "bytes":base[name]["bytes"], "entries":base[name]["entries"]}
+        for _,_,fat,_,evidence in expected:
+            part = actual["firmware" if fat else "root"]
+            part["bytes"] += evidence["bytes"]
+            part["entries"] += evidence.get("entries", 1)
+    elif handoff is not None:
         # The original base was consumed, not copied. Compare the actual
         # resulting base projection, omitting only authenticated overlays;
         # overlap and exact overlay content were independently checked above.
@@ -557,17 +572,28 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         check()
         reviewed,raw,baseline,parent=validate_plan(plan,enrollment=enrollment,request_id=pins["request_id"])
         reviewed.update(staging_root=str(roots["root"]),staging_firmware=str(roots["firmware"]))
+        if on_target:
+            new_parent = not (roots["root"]/"var/lib/gway-box").exists()
         prepared=generation.prepare_verified(roots["root"],roots["firmware"],reviewed,plan_sha256,raw,baseline,parent,
                                              **({"mounted":on_target} if on_target else {}))
         check()
-    actual=card.assembly(roots["root"],roots["firmware"],enrollment,deadline)
+    if on_target:
+        if prepared is not None:
+            actual["root"]["entries"] += 4 + int(new_parent)
+            for name in (generation.BASELINE, generation.RUNTIME_MANIFEST, generation.MARKER):
+                actual["root"]["bytes"] += (roots["root"]/name).lstat().st_size
+        card.boot_references(roots["root"],roots["firmware"],enrollment)
+    else:
+        actual=card.assembly(roots["root"],roots["firmware"],enrollment,deadline)
     check()
     outcome={"schema_version":1,**pins,"execution_sha256":execution_sha256,"plan_sha256":plan_sha256,
              "assembly_sha256":digest(actual),"status":"assembled-selected-candidate",
              "boot_reference_verified":True,"boot_tested":False,"production_last_good":False}
     if handoff is not None:
         outcome["base_handoff_sha256"]=handoff
-    if live:
+    if on_target:
+        outcome["mounted_projection"] = actual
+    elif live:
         outcome["generated_base_sha256"]=base_seal_sha256
     if prepared is not None:
         outcome["generation_evidence"]=prepared
