@@ -53,12 +53,18 @@ Do not delay unmount after the final flush.
 After clean closure and all owner exits, the coordinator stages the final
 status in a single private inode named closed-<digest>.json, commits the
 existing maintenance reservation, then renames the inode to copy-status.json.
-If interrupted between journal commit and publication, run
+If interrupted after the private status is durable, including just before
+journal commit, run
 
     backup resume-closed --dispatch-sha256 PIN --request-id REQUEST
 
-The command checks the approved review, request, enrollment, candidate identity
-and committed maintenance row. Repetition returns the same historical outcome.
+The command checks the approved dispatch, request, enrollment and candidate
+identity under the exclusive transfer lock. For an active maintenance row it
+requires the original process to be gone, the same boot, a complete canonical
+private status and its binding to the final flush cursor and exact reservation.
+Only after all checks pass can it commit the interrupted row and publish.
+A flush notice or an incomplete status alone cannot establish closure.
+An already committed row still permits publication of the original status. Repetition returns the same historical outcome.
 It cannot assert that the device is still attached or unchanged. No new
 opportunity, media access, transfer or exhaustive review occurs.
 
@@ -90,7 +96,7 @@ a different dispatch or an unrelated active reservation block adoption.
 | Root synced, firmware, native capture or base preparation | Retain eligible static root files and reconcile the current namespace. |
 | Inside a provider scope or with uncertain restoration | Refuse automatic takeover. Reconcile services and the reservation separately. |
 | Between restored groups, after provider exit, during assembly, Git, boot or final flush | Under fresh custody, retire only the exact abandoned maintenance row as failed. Reuse the static root interval. Repeat the consistency-dependent stages. |
-| After journal commit | Use resume-closed for publication only. |
+| After durable status preparation, before or after journal commit | Use resume-closed for publication only. |
 
 A phase label never certifies the named operation. The restart walk uses
 held directory descriptors. It prunes excluded, stale, linked, changed,
