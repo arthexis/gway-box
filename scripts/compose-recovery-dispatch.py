@@ -1,4 +1,4 @@
-"""Offline private review for 001. Never load site code or inspect selected paths."""
+"""Offline private review for legacy 001 or independently approved node profiles. Never load site code or inspect selected paths."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -240,6 +240,55 @@ def check_window(run, raw, now):
         policy_sha256=raw_hash(raw), scheduled_date=run["scheduled_date"])
     require(gate["eligible"])
     return raw_hash(gate["opportunity_id"].encode("ascii"))[:32]
+
+
+def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, system_fd,
+                 components, provider, policy, modes, services):
+    """Build a recurring candidate from a private direct plan. No effects or grants.
+
+    The caller supplies independently reviewed runtime inputs, opened directory
+    descriptors and standalone owner packages. Never consult the 001 catalog.
+    Return a new document for separate operator approval and installation.
+    """
+    import copy
+    fleet = load("recovery-fleet")
+    require(template["schema_version"] == 2 and "fleet" not in template)
+    require(type(modes) is list and modes and template["review"]["mode"] in modes)
+    profile = installed._parse(profile_bytes)
+    binding = fleet.dispatch_binding(profile_bytes, profile_pin, profile["direct"]["paths"])
+    source = selected.supervisor.canonical_json(template)
+    result = copy.deepcopy(template)
+    groups = {row["id"] for row in result["inventory"]["groups"]}
+    require(set(components) == {"media","root"} | {"group-"+name for name in groups})
+    result["provider_components"] = {k: raw_hash(v) for k,v in components.items()}
+    require(all(components.values()) and provider and raw_hash(provider)==result["provider_sha256"])
+    result["fleet"] = binding
+    result["review"]["owner_runtime_sha256"] = installed._runtime_pin(result)
+    envelope = dict(schema_version=3, template=result, modes=list(modes),
+                    legacy_dispatch_sha256=raw_hash(source), services=copy.deepcopy(services))
+    installed.validate_recurring(envelope)
+    with installed._node_scope(envelope):
+        review = result["review"]
+        installed._validate(result, policy, provider, review["mode"])
+        generation = result["plan"]["generation_evidence"]
+        require(binding["root_partuuid"]==generation["baseline"]["source_identity"]["root_partuuid"])
+        require(profile["machine_sha256"]==result["custody"]["machine_id_sha256"]
+                and profile["enrollment"]==result["enrollment"]
+                and profile["direct"]["base_capture_sha256"]==digest(result["plan"]["base_capture"]))
+        require(all(generation["runtime_manifest"].get("scripts/"+key+".py")==value
+                    for key,value in binding["tools"].items()))
+        exclusions = binding["exclusions"]
+        paths = {str(p) for p in selected.reviewed_exclusions(selected.schedule.policy_module.parse(policy))}
+        require(set(exclusions.values())==paths and len(paths)==len(exclusions))
+        for mode in modes:
+            plan = fleet.profile_plan(release_fd, system_fd, profile_pin, mode, None)
+            fleet.verify_choices(choices,plan,profile)
+            fleet.bind_selection(plan,result["inventory"],result["dependencies"])
+            require(plan["stage"]==dict(approved_sha256=review["approval_sha256"],
+                                        policy_sha256=review["policy_sha256"]))
+            require(all(result["provider_components"]["group-"+name]==row["package_sha256"]
+                        for name,row in plan["pins"].items()))
+    return envelope
 
 
 def compose(review, data, now):

@@ -238,10 +238,18 @@ class InstalledTests(unittest.TestCase):
                                       base_capture_sha256=installed.digest(b["plan"]["base_capture"])),
                           stage=dict(policy_sha256=b["review"]["policy_sha256"],
                                      approved_sha256=b["review"]["approval_sha256"]))
+        claims = local.fleet.legacy_selection(b["inventory"],b["dependencies"])["claims"]
+        raw_choices = json.dumps(dict(version=1,box_id=self.fixture_node,
+            machine_sha256=fx.profile["machine_sha256"],providers={},
+            resources={key:dict(row,choice="include",present=True) for key,row in claims.items()})).encode()
+        fx.profile["node_profile_sha256"] = local.sha(raw_choices)
         fx.packages(b["inventory"],b["dependencies"])
         release = system/"etc/gway-box/fleet"
         import shutil
         shutil.copytree(fx.root,release)
+        decisions = release.parent/"node-profile.json"
+        decisions.write_bytes(raw_choices)
+        decisions.chmod(0o600)
         system.chmod(0o700)
         (release/"profile.json").chmod(0o600)
         b["fleet"] = local.fleet.dispatch_binding((release/"profile.json").read_bytes(),fx.pin,{})
@@ -265,9 +273,30 @@ class InstalledTests(unittest.TestCase):
         if getattr(self,"drift",False):
             b["fleet"]["exclusions"]={"extra":"/etc"}
         self.refresh()
+        document = b
+        if getattr(self,"recurring",False):
+            composer = local.fleet.load("compose-recovery-dispatch")
+            template = {k:v for k,v in b.items() if k!="fleet"}
+            with ExitStack() as files:
+                def directory(path):
+                    fd = os.open(path,local.fleet.discovery.DIRECTORY)
+                    files.callback(os.close,fd)
+                    return fd
+                options = dict(profile_bytes=(release/"profile.json").read_bytes(),profile_pin=fx.pin,
+                    release_fd=directory(release),system_fd=directory(system),components=sources,
+                    provider=self.provider,policy=self.f.kw["policy_raw"],modes=["manual","scheduled"],services={})
+                with self.assertRaisesRegex(ValueError,"node-profile-changed"):
+                    composer.compose_node(template,choices=raw_choices+b" ",**options)
+                document = composer.compose_node(template,choices=raw_choices,**options)
+                self.assertEqual(document["template"],b)
+                self.pin = local.sha(installed.selected.supervisor.canonical_json(document))
         def read(path, **kwargs):
+            if path==installed.AUTHORIZATION:
+                return json.dumps(dict(schema_version=1,dispatch_sha256=self.pin,enabled=True,
+                    erase_enrollment_sha256=b["review"]["enrollment_sha256"],modes=["manual","scheduled"],
+                    valid_from=0,valid_until=int(time.time())+600)).encode()
             if path==installed.DISPATCH:
-                return installed.selected.supervisor.canonical_json(b)
+                return installed.selected.supervisor.canonical_json(document)
             if path==installed.POLICY:
                 return self.f.kw["policy_raw"]
             if path==installed.PROVIDER:
@@ -280,6 +309,14 @@ class InstalledTests(unittest.TestCase):
             raise exc
         with ExitStack() as stack:
             stack.enter_context(patch.object(installed,"public_reason",unexpected))
+            if getattr(self,"recurring",False):
+                def remember(pin,current,template):
+                    saved = installed._restoration_record(pin,current,template)
+                    installed._history(current["review"]["request_id"]).write_text(json.dumps(saved))
+                stack.enter_context(patch.object(installed,"_remember",remember))
+                stack.enter_context(patch.object(installed,"refresh_baseline",return_value=None))
+                stack.enter_context(patch.object(installed,"secrets",SimpleNamespace(
+                    token_hex=lambda n:b["review"]["request_id"])))
             for target, name, value in ((installed,"__file__",str(runtime/"scripts/recovery-installed.py")),
                     (installed,"_read",read),(installed,"SYSTEM_ROOT",system),
                     (installed,"FLEET_ROOT",release),(installed.socket,"gethostname",lambda:self.fixture_node),
@@ -306,8 +343,11 @@ class InstalledTests(unittest.TestCase):
             self.refresh()
             f.media_scope=f.kw["media_scope"]
             verifier=f.kw["assembled_verifier"]
-            def provider(raw):
+            def provider(raw, **kwargs):
                 def build(bundle):
+                    if getattr(self,"recurring",False):
+                        self.assertEqual(bundle["fleet"],b["fleet"])
+                        self.bundle = bundle
                     return {**self.builder(bundle),"assembled_verifier":verifier}
                 return build
             spec=importlib.util.spec_from_file_location("stream_cli",ROOT/"scripts/gway-box.py")
@@ -914,8 +954,9 @@ class LiveSQLiteBaseline(unittest.TestCase):
 
 
 class FleetWriterTests(unittest.TestCase):
-    def attempt(self, node, mode):
+    def attempt(self, node, mode, recurring=False):
         case = InstalledTests()
+        case.recurring = recurring
         case.fixture_node = node
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -939,6 +980,12 @@ class FleetWriterTests(unittest.TestCase):
 
     def test_004_scheduled(self):
         self.attempt("gway-004","scheduled")
+
+    def test_recurring_manual(self):
+        self.attempt("gway-004","manual",True)
+
+    def test_recurring_scheduled(self):
+        self.attempt("gway-004","scheduled",True)
 
     def test_001_cutover(self):
         self.attempt("gway-001","manual")
