@@ -230,14 +230,28 @@ class InstalledTests(unittest.TestCase):
         fx.system = system
         (system/"boot").mkdir(exist_ok=True)
         (system/"etc/hostname").write_text(self.fixture_node)
-        fx.profile.update(box_id=self.fixture_node, enrollment=b["enrollment"],
+        fx.profile.update(box_id=self.fixture_node, enrollment=b["enrollment"], exclusions={},
                           stage=dict(policy_sha256=b["review"]["policy_sha256"],
                                      approved_sha256=b["review"]["approval_sha256"]))
         fx.packages(b["inventory"],b["dependencies"])
         release = system/"etc/gway-box/fleet"
         import shutil
         shutil.copytree(fx.root,release)
+        system.chmod(0o700)
+        (release/"profile.json").chmod(0o600)
         b["fleet"] = local.fleet.dispatch_binding((release/"profile.json").read_bytes(),fx.pin,{})
+        checker = local.fleet.load("check-timer-install-target")
+        files = checker.preflight_recovery_runtime(stage_root=system, fleet_pin=fx.pin)
+        generation = b["plan"]["generation_evidence"]
+        runtime = system/"opt/gway-box"
+        for name in files:
+            target = runtime/name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(ROOT/name,target)
+        manifest = {k:local.sha((runtime/k).read_bytes()) for k in files}
+        generation.update(runtime_manifest=manifest, runtime_manifest_sha256=installed.digest(manifest))
+        b["custody"]["runtime_manifest_sha256"] = generation["runtime_manifest_sha256"]
+        b["review"]["assembly_plan_sha256"] = installed.digest(b["plan"])
         sources = {key:key.encode() for key in b["provider_components"]}
         for group in b["inventory"]["groups"]:
             name = group["id"]
@@ -255,7 +269,8 @@ class InstalledTests(unittest.TestCase):
                 return sources[path.stem]
             return path.read_bytes()
         with ExitStack() as stack:
-            for target, name, value in ((installed,"_read",read),(installed,"SYSTEM_ROOT",system),
+            for target, name, value in ((installed,"__file__",str(runtime/"scripts/recovery-installed.py")),
+                    (installed,"_read",read),(installed,"SYSTEM_ROOT",system),
                     (installed,"FLEET_ROOT",release),(installed.socket,"gethostname",lambda:self.fixture_node),
                     (installed.os,"getresuid",lambda:(0,0,0)),
                     (installed,"sys",SimpleNamespace(flags=SimpleNamespace(isolated=True)))):

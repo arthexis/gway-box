@@ -1258,6 +1258,9 @@ def _node_scope(document):
 
 def _check_profile(bundle, policy_raw, mode):
     binding = bundle["fleet"]
+    manifest = bundle["plan"]["generation_evidence"]["runtime_manifest"]
+    require(all(manifest.get("scripts/"+key+".py")==binding["tools"].get(key)
+                for key in FLEET_TOOLS), "owner-contract-changed")
     fleet = _fleet_tools(binding["tools"])
     require(binding["root_partuuid"]==bundle["plan"]["generation_evidence"]["baseline"]
             ["source_identity"]["root_partuuid"], "owner-contract-changed")

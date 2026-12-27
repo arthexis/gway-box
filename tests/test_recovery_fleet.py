@@ -121,6 +121,39 @@ class Fleet(unittest.TestCase):
         self.pin = "0"*64
         self.run_plan(valid=False)
 
+    def test_inactive_fleet_package_is_opt_in(self):
+        checker = CLI.with_name("check-timer-install-target.py")
+        release = self.system/"etc/gway-box/fleet"
+        release.mkdir(parents=True, mode=0o700)
+        self.system.chmod(0o700)
+        path = release/"profile.json"
+        path.write_bytes((self.root/"profile.json").read_bytes())
+        path.chmod(0o600)
+        def check(*extra):
+            return subprocess.run([sys.executable, "-IB", checker, "--recovery-runtime-only",
+                                   "--stage-root", self.system, *extra],
+                                  capture_output=True, text=True)
+        baseline = json.loads(check().stdout)
+        args = ["--fleet-profile-sha256",self.pin]
+        fleet_check = check(*args)
+        self.assertEqual(fleet_check.returncode, 0, fleet_check.stderr)
+        self.assertEqual(json.loads(fleet_check.stdout), baseline + [
+            "scripts/recovery-fleet.py", "scripts/recovery_discovery.py", "scripts/recovery_providers.py"])
+        self.assertEqual(check("--fleet-profile-sha256","0"*64).returncode, 2)
+        (self.system/"etc/machine-id").write_bytes(b"2"*32)
+        self.assertEqual(check(*args).returncode, 2)
+        self.assertFalse((self.system/"opt").exists())
+
+    def test_held_root_recheck_and_reset(self):
+        obs = self.dev.obs
+        with fleet.media.profile_scope("gway-004",self.source["partuuid"],["/"]):
+            first = fleet.media.match(self.dev.policy,obs)
+            self.source["partuuid"] = "00000000-02"
+            with self.assertRaises(ValueError):
+                fleet.media.recheck(first,self.dev.policy,obs)
+        with self.assertRaises(ValueError):
+            fleet.media.match(self.dev.policy,obs)
+
     def test_other_role_native_restore(self):
         cfg = self.fx.config
         app = "meter"

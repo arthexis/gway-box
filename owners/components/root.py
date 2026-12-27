@@ -75,6 +75,12 @@ def _identity(bundle, runtime):
     for name in RECOVERY_RUNTIME_FILES:
         data = _trusted_bytes(directory / name, runtime.card)
         manifest[name] = hashlib.sha256(data).hexdigest()
+    if "fleet" in bundle:
+        for key in ("recovery-fleet","recovery_discovery","recovery_providers"):
+            name = "scripts/"+key+".py"
+            data = _trusted_bytes(directory / name, runtime.card)
+            manifest[name] = hashlib.sha256(data).hexdigest()
+            require(manifest[name] == bundle["fleet"]["tools"][key])
     raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
     require(hashlib.sha256(raw).hexdigest() == spec["runtime_manifest_sha256"])
     for name, digest in bundle["provider_components"].items():
