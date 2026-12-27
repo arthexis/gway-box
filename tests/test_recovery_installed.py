@@ -553,7 +553,19 @@ class LiveSQLiteBaseline(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.audit = installed.coordinator.assembly.generation.audit
         self.tree = self.audit.Tree(self.root, self.root)
-        self.native = {("worker", "work.db")}
+        baseline = {"resources":[dict(kind="sqlite", stage="offline", owner="worker",
+                                      selector={"path":"work.db"})]}
+        plan = {"mappings":[dict(resource="db", volume="root", source="file", destination="work.db")]}
+        binding = dict(method="sqlite-discovery", owner="worker",
+                       selectors=[dict(id="file", path="/work.db", kind="sqlite")])
+        self.native = installed._sqlite_generation_coverage(plan, {"db":binding}, baseline)
+        self.assertEqual(self.native, {("worker","work.db")})
+        self.assertEqual(installed._sqlite_generation_coverage(plan, {}, baseline), set())
+        binding["method"] = "sqlite"
+        self.assertEqual(installed._sqlite_generation_coverage(plan, {"db":binding}, baseline), self.native)
+        plan["mappings"][0]["destination"] = "other.db"
+        with self.assertRaises(installed.Deferred):
+            installed._sqlite_generation_coverage(plan, {"db":binding}, baseline)
 
     def refresh(self, native):
         row = dict(id="work", owner="worker", category="databases", stage="offline",
@@ -600,13 +612,33 @@ class LiveSQLiteBaseline(unittest.TestCase):
         self.assertTrue(Path(str(self.path)+"-journal").is_file())
         self.db.commit()
 
-    def test_corrupt_source_and_unsafe_auxiliary_refused(self):
+    def test_changed_access_and_denied_snapshot_refused(self):
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE t(x)")
+        provider = installed.selected.supervisor.sqlite_capture
+        capture = provider.snapshot
+        def change_access(*args, **kwargs):
+            receipt = capture(*args, **kwargs)
+            self.path.chmod(0o400)
+            return receipt
+        with patch.object(provider, "snapshot", side_effect=PermissionError):
+            with self.assertRaises(installed.SQLiteBaselineRefused):
+                self.refresh(self.native)
+        with patch.object(provider, "snapshot", side_effect=change_access):
+            with self.assertRaises(installed.SQLiteBaselineRefused) as refused:
+                self.refresh(self.native)
+            self.assertEqual(refused.exception.reason, "sqlite-source-changed")
+
+    def test_unsafe_auxiliary_refused(self):
+        self.db.execute("CREATE TABLE t(x)")
+        self.path.with_name("work.db-shm").symlink_to(self.path)
+        with self.assertRaises(installed.SQLiteBaselineRefused):
+            self.refresh(self.native)
+
+    def test_corrupt_source_refused(self):
         self.db.close()
         self.path.write_bytes(b"invalid database"*100)
         self.path.with_name("work.db-journal").touch()
-        with self.assertRaises(installed.SQLiteBaselineRefused):
-            self.refresh(self.native)
-        self.path.with_name("work.db-shm").symlink_to(self.path)
         with self.assertRaises(installed.SQLiteBaselineRefused):
             self.refresh(self.native)
 

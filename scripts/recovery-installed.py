@@ -189,6 +189,7 @@ def _sqlite_generation_coverage(plan, bindings, baseline):
     audited={row["selector"]["path"] for row in baseline["resources"] if row["kind"]=="sqlite"}
     offline={(row["selector"]["path"],row["owner"]) for row in baseline["resources"]
              if row["kind"]=="sqlite" and row["stage"]=="offline"}
+    covered=set()
     selected_paths=set()
     for key,binding in bindings.items():
         if binding["method"] not in ("sqlite","sqlite-discovery"):
@@ -207,12 +208,14 @@ def _sqlite_generation_coverage(plan, bindings, baseline):
             actual={row["source"]:row["destination"] for row in maps}
         if len(maps)!=len({row["source"] for row in maps}) or any(row["volume"]!="root" for row in maps) or actual!=rows:
             raise Deferred("SQLite generation restore paths differ")
+        covered.update((binding["owner"], path) for path in rows.values())
     if not selected_paths<=audited:
         raise Deferred("SQLite generation baseline missing reviewed database")
     for path in audited:
         if (path.startswith(("home/arthe/.codex/","home/arthe/.local/share/gway-agent-ops/codex-home/")) or
                 path=="var/lib/gway-fault-retention/faults.sqlite3") and path not in selected_paths:
             raise Deferred("SQLite generation baseline database was not selected for snapshot")
+    return covered
 
 
 def _validate(bundle,policy_raw,provider_raw,mode):
@@ -1007,12 +1010,9 @@ class Attempt:
         plan = self.bundle["plan"]
         scope_base(self.bundle, request)
         if "generation_evidence" in plan:
-            # _installed_inputs already validated the pinned selection, owner
-            # and restore mapping before deriving this attempt.
-            native = {(b["owner"], Path(r["path"]).relative_to("/").as_posix())
-                      for b in self.bundle["selection"]["bindings"]
-                      if b["method"] in ("sqlite", "sqlite-discovery")
-                      for r in b["selectors"] if r["kind"] == "sqlite"}
+            bindings = {b["id"]: b for b in self.bundle["selection"]["bindings"]}
+            native = _sqlite_generation_coverage(
+                plan, bindings, plan["generation_evidence"]["baseline"])
             refresh_baseline(plan["generation_evidence"], request, self.deadline, native)
             review["assembly_plan_sha256"] = digest(plan)
         self.check()
@@ -1065,6 +1065,7 @@ class SQLiteBaselineRefused(Refused):
 
 def _live_sqlite(audit, tree, path, limit):
     """Observe committed pages only. This receipt never replaces restore evidence."""
+    source = tree.root / path
     with tree.parent(path) as (parent, name, dev):
         def identity():
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -1083,13 +1084,15 @@ def _live_sqlite(audit, tree, path, limit):
             return info, size
 
         before, size = identity()
+        if source.resolve(strict=True) != source or not os.path.samestat(before, source.lstat()):
+            raise audit.SQLiteUnknown("sqlite-source-changed")
         if size > audit.MAX_READ:
             raise audit.SQLiteUnknown("sqlite-source-unavailable")
         with audit._sqlite_directory(size) as directory:
             audit._sqlite_time(limit)
             try:
                 receipt = selected.supervisor.sqlite_capture.snapshot(
-                    tree.root / path, directory / "snapshot.db",
+                    source, directory / "snapshot.db",
                     timeout=min(30, limit - time.monotonic()))
             except (sqlite3.Error, ValueError, OSError):
                 audit._sqlite_time(limit)
@@ -1098,7 +1101,8 @@ def _live_sqlite(audit, tree, path, limit):
             after, _ = identity()
             with tree.parent(path) as (current, leaf, _):
                 named = os.stat(leaf, dir_fd=current, follow_symlinks=False)
-            if not os.path.samestat(before, after) or not os.path.samestat(before, named):
+            # WAL checkpoints may change size and timestamps, never identity or access.
+            if any(audit.stamp(info)[:5] != audit.stamp(before)[:5] for info in (after, named)):
                 raise audit.SQLiteUnknown("sqlite-source-changed")
             if (receipt["status"] != "sqlite-snapshot-verified"
                     or not 0 < receipt["bytes"] <= audit.MAX_READ):
