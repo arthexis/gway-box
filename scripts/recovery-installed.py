@@ -1382,7 +1382,7 @@ def run(pin,mode,resume_from=None):
         return _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from)
 
 
-def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from):
+def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from=None):
     if bundle["schema_version"]==3:
         attempt=Attempt(bundle,pin,mode)
         try:

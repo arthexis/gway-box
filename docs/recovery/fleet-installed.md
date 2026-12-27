@@ -71,8 +71,14 @@ is no fleet release and its own runtime hashes are correct.
 The candidate must contain the approved profile and inventory under the
 same private path. Verify both digests after overlay assembly. #160 publication
 recovery still requires the exact original request, completed maintenance
-transaction and closed checkpoint. It runs no media operation. A partial
-root copy is never resumable as a closed copy. The optional comparison and
+transaction and closed checkpoint. It runs no media operation. An incomplete root copy cannot be published as closed.
+For transfer recovery use a recurring v3 dispatch and a fresh authorized
+request under the same dispatch pin with `run-installed --resume-from OLD_ID`.
+A one-shot v2 dispatch cannot produce a new request under that same pin.
+The exact prior cursor must be eligible under the [transfer rules](fast-copy.md).
+Changing the profile, machine, boot, target or installed pins invalidates reuse.
+Keep the same enrolled target under custody. Recapture mutable resources and
+never adopt an active provider's unfinished work. The optional comparison and
 physical boot acceptance remain distinct from successful copy publication.
 
 Follow the [004-first rehearsal plan](fleet-profiles.md#first-field-rehearsal-after-integration).
