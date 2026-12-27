@@ -245,6 +245,7 @@ class ActivityTests(unittest.TestCase):
             with self.assertRaises(system.Deferred) as failure:
                 self.observe(initial=True)
             self.assertNotIsInstance(failure.exception, system.SwapReadDeferred)
+            self.t += 0.2
         def busy_disk():
             cold()
             self.disk_weight += 100000

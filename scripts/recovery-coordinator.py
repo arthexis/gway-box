@@ -419,14 +419,16 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
 
         def stable_root():
             return stable_evidence(check())
-        def unmounted():
-            stable_root()
+        def verify_source_and_media():
             if autonomous:
                 assembly.base_capture.verify_ipc(plan["base_capture"])
             observation=observe(deadline)
             card.media.recheck(device,enrollment,observation)
             assembly.verify_generation_source(plan,enrollment,request,observation)
             return True
+        def unmounted():
+            stable_root()
+            return verify_source_and_media()
         unmounted()
         ledger.require_available(request)
         if autonomous:
@@ -445,7 +447,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 raise Deferred("autonomous base and selected staging capacity unavailable")
             def base_guard():
                 unmounted()
-                measured=measure(workspace,binding=workspace_binding,initial=True)
+                resumed = False
+                def waited(_):
+                    nonlocal resumed
+                    resumed = True
+                measured=measure(workspace,waited,binding=workspace_binding,initial=True)
+                if resumed:
+                    verify_source_and_media()
                 current=os.statvfs(workspace)
                 return (measured.get("initial_budget_verified") is True
                         and partial_bytes+(free.f_bfree-current.f_bfree)*free.f_frsize<=spec["max_bytes"]

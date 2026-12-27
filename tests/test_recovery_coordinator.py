@@ -354,6 +354,32 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(result["status"],"candidate-offline-verified")
         self.assertTrue((self.workspace/("attempt-"+self.review["request_id"])/"generated-base.json").is_file())
 
+    def test_second_base_sample_rechecks_generation_before_return(self):
+        parent,_=self.enable_autonomous_base()
+        events=self.events
+        class Cold(Budget):
+            def observe(self,*args,**kwargs):
+                if kwargs.get("initial") and "polling" in events and "waiting" not in events:
+                    events.append("waiting")
+                    raise c.system.LoadPressure("block activity exceeds reviewed bound")
+                return super().observe(*args,**kwargs)
+        self.kw["budget_factory"]=Cold
+        original=c.assembly.verify_generation_source
+        def verify(*args,**kwargs):
+            if "waiting" in events:
+                raise ValueError("generation changed while paused")
+            return original(*args,**kwargs)
+        def copy(*args,**kwargs):
+            events.append("polling")
+            kwargs["guard"].copy_guard(lambda:events.append("paused"))
+            self.fail("resumed with changed source")
+        with patch.object(c.assembly,"verify_generation_source",side_effect=verify), \
+                patch.object(c.assembly.base_capture,"build",side_effect=copy):
+            with self.assertRaisesRegex(ValueError,"generation changed while paused"):
+                self.run_fixture()
+        self.assertIn("paused",events)
+        self.assertNotIn("write",events)
+
     def test_sustained_pressure_stops_at_deadline_and_rechecks_identity(self):
         from unittest.mock import Mock
         now=[0.]
