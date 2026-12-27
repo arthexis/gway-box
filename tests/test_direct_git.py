@@ -167,7 +167,7 @@ class DirectTests(unittest.TestCase):
 
     def assertRejected(self):
         self.assertFalse((self.journal/"receipt.json").exists())
-        self.assertTrue((self.journal/"direct-failure.json").exists())
+        self.assertFalse((self.journal/"direct-failure.json").exists())
 
     def test_missing_destination(self):
         self.prepare()

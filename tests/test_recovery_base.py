@@ -118,22 +118,20 @@ else:
         self.assertTrue(seen)
         return result
 
-    def test_transfer_diagnostics_preserve_output_limit(self):
-        from unittest.mock import patch, MagicMock
+    def test_verification_counts_pipe_bytes_without_spooling(self):
+        import subprocess, sys
+        from unittest.mock import patch
+        popen = subprocess.Popen
         def start(args, **kw):
-            out=kw["stdout"]
-            out.seek(16*1024*1024)
-            out.write(b"x")
-            proc=MagicMock()
-            proc.returncode=0
-            proc.poll.return_value=0
-            proc.__enter__.return_value=proc
-            return proc
-        def guard():return True
-        guard.record_transfer=lambda *args:None
-        with patch.object(base.subprocess,"Popen",side_effect=start):
-            with self.assertRaisesRegex(base.Deferred,"output bound"):
-                base._rsync([],guard,time.monotonic()+15)
+            self.assertEqual(kw["stderr"], subprocess.DEVNULL)
+            self.assertEqual(kw["stdout"], subprocess.PIPE)
+            return popen([sys.executable, "-IB", "-c", f"import sys; sys.stdout.buffer.write(b'x'*{count})"], **kw)
+        with patch.object(base.subprocess, "Popen", side_effect=start):
+            count = 65537
+            self.assertEqual(base._rsync([], lambda: True, time.monotonic()+15), (0,count))
+            count = 16*1024**2+1
+            with self.assertRaisesRegex(base.Deferred, "output bound"):
+                base._rsync([], lambda: True, time.monotonic()+15)
 
     def test_required_mutable_missing_keeps_independent_sqlite(self):
         (self.source/"state/cursor").unlink()

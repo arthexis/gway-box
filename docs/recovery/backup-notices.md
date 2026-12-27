@@ -37,7 +37,7 @@ first 32 hex characters). Use the reviewed box ID for both nodes.
 | Coordinator invokes assemble | assemble |
 | recovery-card-writer.py, actual root and firmware copy loop | copy, including sync |
 | Destination manifest pass | check with measured bytes as described below |
-| Coordinator invokes offline after validating the candidate receipt | offline |
+| Coordinator invokes offline after checking the in-memory writer result | offline |
 | Normal return with candidate-offline-verified and offline_fs_check_verified true | completed / verified |
 | Error or cooperative cancellation after start | failed / failed or interrupted / interrupted, preserve original exception and exit status |
 

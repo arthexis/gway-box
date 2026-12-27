@@ -143,8 +143,11 @@ only returns a proposal.
 
 Keep the existing private 0700 opportunity directory provisioned for both
 modes. Preserve review-<request-id>.json, claims and maintenance journals.
-For interrupted schema 3 system groups, reconcile-installed additionally
-requires --request-id with the recorded ID. It verifies the original
+New reviews contain the dispatch and review hashes, request, date, mode and
+only changed baseline expectations needed to reconstruct the approved plan.
+The reader still accepts existing full reviews. For interrupted schema 3
+system groups, reconcile-installed requires --request-id with the recorded ID.
+It verifies the original
 restoration binding and obtains independent restoration proofs. It cannot
 resume a backup. Historical files confer no execution authority.
 

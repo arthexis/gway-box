@@ -440,40 +440,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     return base_guard()
                 finally:
                     pause_copy = None
-            missing_count = 0
-            def record_missing(relative):
-                nonlocal missing_count
-                if missing_count>=16:
-                    return
-                # Bounded private evidence only. Never send paths to notices.
-                info=workspace.lstat()
-                if (info.st_dev,info.st_ino)!=workspace_binding:
-                    raise Deferred("private staging binding changed")
-                supervisor.private_directory(workspace)
-                missing_count+=1
-                raw=os.fsencode("/"+relative.as_posix())
-                entry={"request_id":request,"phase":"base","errno":2,
-                       "path_sha256":hashlib.sha256(raw).hexdigest()}
-                if len(raw)<=4096:
-                    entry["path"]=os.fsdecode(raw)
-                supervisor.write_receipt(workspace,f"missing-{request}-{missing_count}.json",entry)
-            base_guard.record_missing = record_missing
-            transfer_count = 0
-            def record_transfer(name, kind, code):
-                nonlocal transfer_count
-                if transfer_count >= 16:
-                    return
-                info=workspace.lstat()
-                if (info.st_dev,info.st_ino)!=workspace_binding:
-                    raise Deferred("private staging binding changed")
-                supervisor.private_directory(workspace)
-                transfer_count+=1
-                entry={"request_id":request,"phase":"base","kind":kind,"exit":code,
-                       "rsync_name_sha256":hashlib.sha256(name).hexdigest()}
-                if len(name)<=4096:
-                    entry["rsync_name"]=name.decode("utf-8","backslashreplace")
-                supervisor.write_receipt(workspace,f"transfer-{request}-{transfer_count}.json",entry)
-            base_guard.record_transfer = record_transfer
             base_guard.copy_guard = copy_guard
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
             ledger.require_available(request)
@@ -483,8 +449,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 source_identity=generation_review["source_identity"],guard=base_guard,deadline=deadline,
                 capture_pin=review_sha256,selected_sqlite=selected_sqlite)
             if base_result["status"] == "partial":
-                # The base is a prerequisite for every later stage. This is a
-                # private inventory only, never a seal or a completion receipt.
                 rows=base_result["databases"]
                 missing=[row for row in rows if row["status"]=="omitted"]
                 mutable_errors=base_result.get("mutable_errors",[])
@@ -495,12 +459,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "restore_verified":False,"verified_databases":len(rows)-len(missing),
                          "omitted_databases":len(missing),
                          "blocked":["selected-stage","assembly","media","restore"]}
-                manifest={**summary,"vanished_entries":base_result.get("vanished_entries",0),"review_sha256":review_sha256,"databases":rows,
-                          "captured":["static-root","firmware"]+([] if mutable_errors else ["mutable-set"])}
-                if mutable_errors:
-                    manifest["mutable_errors"]=mutable_errors
-                pin=supervisor.write_receipt(workspace,"exceptions-"+request+".json",manifest)
-                return {**summary,"manifest_sha256":pin,"pacing_waits":getattr(episode,"pacing_waits",0)}
+                return {**summary,"mutable_errors":len(mutable_errors),
+                        "pacing_waits":getattr(episode,"pacing_waits",0)}
             if base_result["status"]!="base-generated":
                 raise Deferred("unverified base result")
             assembly.private_base_parent(base_root,base_firmware,workspace)
@@ -540,19 +500,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if dispatch_sha256 is not None:
             supervisor.write_receipt(attempt,"restoration-binding.json",
                 restoration_binding(review,dispatch_sha256))
-        if autonomous:
-            supervisor.write_receipt(attempt,"generated-base.json",{"status":"base-generated-verified",
-                "plan_sha256":review["assembly_plan_sha256"],"base_sha256":base_seal,
-                "base":base,"resumed":base_result["resumed"],"vanished_entries":base_result.get("vanished_entries",0),"media_written":False})
         pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
-        peaks = {}
-        start = os.statvfs(attempt)
-        phase = "capture"
-        def sample():
-            fs = os.statvfs(attempt)
-            row = peaks.setdefault(phase, {"bytes": 0, "inodes": 0})
-            row["bytes"] = max(row["bytes"], (start.f_bfree - fs.f_bfree) * fs.f_frsize)
-            row["inodes"] = max(row["inodes"], start.f_ffree - fs.f_ffree)
         active=[]
         @contextmanager
         def admit(stage_pins, staging_binding):
@@ -569,7 +517,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     return True
                 def recheck(self):
                     unmounted()
-                    sample()
                     measured=measure(attempt,binding=staging_binding)
                     if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
                         raise Deferred("selected staging budget not held")
@@ -596,7 +543,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     yield scope
             finally:
                 in_group = False
-        result=selected.execute_selected_stage(attempt/"stage",policy_raw=policy_raw,
+        seals = {}
+        result=selected.execute_selected_stage(attempt/"stage",seals=seals,policy_raw=policy_raw,
                 policy_sha256=exact["policy_sha256"],inventory=inventory,dependencies=dependencies,
                 selection=selection,approval=approval,approved_sha256=exact["approval_sha256"],
                 request_id=request,estimated_seconds=min(capture,int(supervisor.remaining(deadline))),
@@ -606,17 +554,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 progress=episode, **({"direct":direct} if direct else {}))
         execution=result["execution_receipt_sha256"]
         unmounted()
-        sample()
-        phase = "assemble"
-        def assembly_guard():
-            sample()
-            return unmounted()
         episode.phase("assemble")
         assembled=assemble(attempt/"assembly",stage=attempt/"stage",execution_sha256=execution,
                 pins=pins,inventory=inventory,dependencies=dependencies,plan=plan,
                 plan_sha256=review["assembly_plan_sha256"],base_root=base_root,
-                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=assembly_guard,
+                base_firmware=base_firmware,enrollment=enrollment,deadline=deadline,guard=unmounted,seals=seals,
                 **({"base_seal_sha256":base_seal} if autonomous else {}))
+        del seals
         if plan["schema_version"]==2 and assembled.get("generation_evidence",{}).get("status")!="generation-evidence-prepared":
             raise Deferred("sealed generation evidence unavailable")
         selected.verify_boot_closure(attempt/"assembly/root", attempt/"assembly/firmware", policy)
@@ -656,9 +600,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         # Schema 2 repeats full live admission immediately before each
         # writable mount, including after the read-only filesystem checks.
         mount_options={"guard":stable_root} if guarded_mounts else {}
-        sample()
-        phase = "candidate"
-        supervisor.write_receipt(attempt, "staging-before-write.json", peaks)
         with ExitStack() as stack:
             if direct:
                 def verify_direct(root, firmware):
@@ -670,7 +611,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             mounted = stack.enter_context(media_scope(MappingProxyType(media_pins),deadline,**mount_options))
             class WriterProof:
                 def recheck(self):
-                    sample()
                     stable_root()
                     _proof(mounted,media_pins,flags)
                     held = card.required_flags(single, disposable)
@@ -692,32 +632,19 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     check()
             proof=WriterProof()
             proof.recheck()
-            try:
-                written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
-                    mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
-                    partition_device_numbers=partitions,protected_device_numbers=protected,
-                    prior_devno=prior,single_reader=single,proof=proof,timeout=int(supervisor.remaining(deadline)),
-                    reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],
-                    progress=episode,**replacement,**replacement_options)
-                proof.recheck()
-            except BaseException as error:
-                sample()
-                supervisor.write_receipt(attempt, "writer-failure.json", {
-                    "status":"unaccepted", "error":type(error).__name__, "errno":getattr(error,"errno",None),
-                    "staging_peaks":peaks, **writer_pins})
-                raise
+            written=writer(state,attempt/"assembly/root",attempt/"assembly/firmware",
+                mounted.target_root,mounted.target_firmware,enrollment=enrollment,pins=writer_pins,
+                partition_device_numbers=partitions,protected_device_numbers=protected,
+                prior_devno=prior,single_reader=single,proof=proof,timeout=int(supervisor.remaining(deadline)),
+                reserve_bytes=review["target_reserve_bytes"],reserve_inodes=review["target_reserve_inodes"],
+                progress=episode,**replacement,**replacement_options)
+            proof.recheck()
         unmounted()
         if (written.get("status")!="candidate-filesystems-verified"
                 or any(written.get(k)!=v for k,v in {**writer_pins,**replacement}.items())
                 or written.get("prior_generation_preserved") is not (not single)
                 or written.get("production_last_good") is not False):
             raise Deferred("candidate writer proof incomplete")
-        sample()
-        supervisor.write_receipt(attempt, "staging-peaks.json", peaks)
-        candidate_dir=supervisor.private_directory(state/("candidate-"+request))
-        candidate_raw=supervisor.contract.bundle.read_regular(candidate_dir,"receipt.json",selected.inv.LIMIT)
-        if hashlib.sha256(candidate_raw).hexdigest()!=written["receipt_sha256"]:
-            raise Deferred("candidate receipt changed")
         episode.phase("offline")
         if offline(device,enrollment,deadline,unmounted,observe) is not True:
             raise Deferred("candidate offline verification unavailable")
@@ -734,7 +661,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
         if plan["schema_version"]==2:
             outcome["generation_evidence"]=assembled["generation_evidence"]
-        supervisor.write_receipt(attempt,"verification.json",outcome)
     # Not terminal until all held owner boundaries exited normally.
     supervisor.remaining(deadline)
     if datetime.now(timezone.utc)>=closing:

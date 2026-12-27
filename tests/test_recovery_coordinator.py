@@ -397,10 +397,9 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("media-enter",self.events)
         self.assertNotIn("write",self.events)
         report=self.workspace/("exceptions-"+self.review["request_id"]+".json")
-        self.assertEqual(report.stat().st_mode&0o777,0o600)
-        self.assertEqual(hashlib.sha256(report.read_bytes()).hexdigest(),result["manifest_sha256"])
-        data=json.loads(report.read_bytes())
-        self.assertEqual(data["omitted_databases"],1)
+        self.assertFalse(report.exists())
+        self.assertNotIn("manifest_sha256",result)
+        data=result
         self.assertEqual(data["verified_databases"],1)
         self.assertIn("restore",data["blocked"])
         self.assertFalse(list(self.workspace.rglob("completion.json")))
@@ -419,18 +418,16 @@ class IntegrationTests(unittest.TestCase):
         for event in ("cold","root-enter","write"):
             self.assertEqual(events.count(event),1)
 
-    def test_private_missing_file_evidence_is_bounded_and_not_published(self):
+    def test_no_diagnostic_callbacks_or_samples(self):
         parent,builder=self.enable_autonomous_base()
         def build(*args,**kw):
-            for i in range(20):
-                kw["guard"].record_missing(Path("secret")/str(i))
+            self.assertFalse(hasattr(kw["guard"],"record_missing"))
+            self.assertFalse(hasattr(kw["guard"],"record_transfer"))
             return builder(*args,**kw)
         with patch.object(c.assembly.base_capture,"build",side_effect=build):
             result=self.run_fixture()
         files=list(self.workspace.glob("missing-*.json"))
-        self.assertEqual(len(files),16)
-        self.assertTrue(all(p.stat().st_mode&0o777==0o600 for p in files))
-        self.assertTrue(any("/secret/1" in p.read_text() for p in files))
+        self.assertFalse(files)
         self.assertNotIn("secret",str(result))
 
     def test_transient_pressure_resumes_the_same_base(self):
@@ -449,7 +446,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(build.call_count,1)
         self.assertEqual(events.count("write"),1)
         self.assertEqual(result["status"],"candidate-offline-verified")
-        self.assertTrue((self.workspace/("attempt-"+self.review["request_id"])/"generated-base.json").is_file())
+        self.assertFalse((self.workspace/("attempt-"+self.review["request_id"])/"generated-base.json").is_file())
 
     def test_second_base_sample_rechecks_generation_before_return(self):
         parent,_=self.enable_autonomous_base()
@@ -517,7 +514,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.events.count("root-enter"),1)
         self.assertLess(self.events.index("base-build"),self.events.index("write"))
         attempt=self.workspace/("attempt-"+self.review["request_id"])
-        self.assertTrue((attempt/"generated-base.json").is_file())
+        self.assertFalse((attempt/"generated-base.json").is_file())
         self.assertTrue((attempt/"base-handoff-intent.json").is_file())
 
     def test_archive_base_callback_is_only_for_reviewed_archive(self):
@@ -577,7 +574,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(base.exists())
         self.assertEqual((attempt/"assembly/root").stat().st_ino,inode)
         self.assertTrue((attempt/"base-handoff-intent.json").is_file())
-        self.assertTrue((attempt/"assembly/base-handoff.json").is_file())
+        self.assertFalse((attempt/"assembly/base-handoff.json").exists())
         self.assertTrue((self.w.root/"state.txt").is_file())
         self.assertEqual((self.w.dst_root/"state.txt").read_text(),"private fixture")
         self.assertEqual(result["status"],"candidate-offline-verified")
@@ -777,12 +774,16 @@ class IntegrationTests(unittest.TestCase):
                     evidence["baseline_sha256"])
             self.assertFalse((w.dst_root/relative/".gway-direct-v1").exists())
         attempt = self.workspace / ("attempt-" + self.review["request_id"])
-        self.assertEqual(set(json.loads((attempt/"staging-peaks.json").read_bytes())),
-                         {"capture","assemble","candidate"})
+        self.assertFalse((attempt/"assembly/receipt.json").exists())
+        self.assertFalse((attempt/"stage/receipt.json").exists())
+        self.assertFalse((attempt/"stage/execution.json").exists())
+        self.assertFalse(list((attempt/"stage").glob("*/receipt.json")))
+        for name in ("staging-peaks", "staging-before-write", "verification", "writer-failure"):
+            self.assertFalse((attempt/(name+".json")).exists())
         self.assertFalse((attempt/"assembly/root"/relative/"dirty").exists())
         if consume:
             self.assertFalse(base_once.exists())
-            self.assertTrue((attempt/"assembly/base-handoff.json").is_file())
+            self.assertFalse((attempt/"assembly/base-handoff.json").exists())
 
     def test_end_to_end_real_capture_assembly_payload_and_journal(self):
         outcome=self.run_fixture()

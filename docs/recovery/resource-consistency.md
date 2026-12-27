@@ -282,12 +282,11 @@ selectors under group-specific held scopes. Other methods require exact
 source-owned trusted capture/restore adapters; a plan cannot provide shell
 commands or implement an owner contract. It checks the capture window,
 bounded runtime, source inode identity, free staging space and group owner
-restore invariants. Group receipts bind capture/restore artifact hashes,
-dependencies and any reconciled quiescence journal. Only after complete
-outer-scope exit and rehashing the group evidence can it record an immutable
-selected-stage execution receipt. This is staged logical resource evidence,
-not whole-box backup admission, install authorization, a media generation,
-or boot verification.
+restore invariants. In installed manual and scheduled runs, in-memory seals bind the
+capture and restored content, dependencies and reconciled service journals.
+Rehash actual resources after scope exit and during assembly. Standalone
+offline stage tools retain their file exchange format. See the
+[live backup contract](live-backup-failure-policy.md).
 
 Still required before any live run: authenticate private selections and
 reviewed installed owner adapters; implement the remaining complete admission

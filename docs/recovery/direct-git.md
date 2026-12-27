@@ -72,10 +72,8 @@ the new proposal budgets three sets of N small seals and directories plus a
 temporary receipt. Keep the full target projection and the unchanged non-Git
 and owner temporary budgets. Recompute required_bytes and required_inodes with
 ResourceBudget.verify_projection and the real allocation unit before approval.
-No production bounds have changed. staging-before-write.json and staging-peaks.json
-record sampled high-water deltas in allocated bytes and inodes since attempt
-creation at capture, assembly and candidate guard checks. Concurrent allocations
-and short-lived peaks between samples can affect these measurements.
+Production capacity checks still apply. Measure high-water usage in isolated
+fixtures. The installed coordinator does not write staging telemetry.
 
 Run `python3 -B -m unittest discover -s tests -v`. The two-worktree disposable
 fixture with a 1 MiB hardlinked untracked file measured 3,674,112 allocated bytes

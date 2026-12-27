@@ -39,8 +39,7 @@ device writes are needed. Mutable files are captured as a stable set.
 
 Only the staged fstab and boot command line are rewritten, using the
 verified source identity and enrolled candidate identity. The actual
-manifest is calculated by the coordinator, recorded in
-`generated-base.json`, and verified again during assembly. The original
+manifest is calculated in memory and verified again during assembly. The original
 private base is moved into assembly, not copied. The final writer and
 offline candidate verification are unchanged and still mandatory. When the
 policy excludes reviewed disposable paths, the generated assembled candidate

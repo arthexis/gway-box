@@ -47,20 +47,21 @@ def sha(value):
     return value
 
 
-def _metadata(directory, name, expected=None):
-    raw = supervisor.contract.bundle.read_regular(directory, name, inv.LIMIT)
+def _metadata(directory, name, expected=None, seals=None):
+    raw = (supervisor.contract.bundle.read_regular(directory, name, inv.LIMIT)
+           if seals is None else seals[directory / name])
     actual = hashlib.sha256(raw).hexdigest()
     if expected is not None and actual != sha(expected):
         raise Deferred("selected execution evidence changed")
     return json.loads(raw, object_pairs_hook=inv.unique_pairs), actual
 
 
-def verify_execution(stage, *, pins, execution_sha256, inventory, dependencies, deadline):
+def verify_execution(stage, *, pins, execution_sha256, inventory, dependencies, deadline, seals=None):
     """Reverify the actual entire selected stage after owner release."""
     stage = supervisor.private_directory(stage)
     info = stage.lstat()
     identity = (info.st_dev, info.st_ino)
-    execution, actual = _metadata(stage, "execution.json", execution_sha256)
+    execution, actual = _metadata(stage, "execution.json", execution_sha256, seals)
     expected_flags = {"schema_version":1, "status":"selected-stage-verified",
                       "outer_scope_exit_verified":True, "backup_admitted":False,
                       "production_last_good":False, "boot_tested":False}
@@ -69,7 +70,7 @@ def verify_execution(stage, *, pins, execution_sha256, inventory, dependencies, 
             or any(execution.get(k) is not v if type(v) is bool else execution.get(k) != v
                    for k,v in expected_flags.items())):
         raise Deferred("selected execution binding unavailable")
-    receipt, receipt_digest = _metadata(stage, "receipt.json", execution["stage_receipt_sha256"])
+    receipt, receipt_digest = _metadata(stage, "receipt.json", execution["stage_receipt_sha256"], seals)
     attempt, attempt_digest = _metadata(stage, "attempt.json", receipt["attempt_sha256"])
     order = supervisor.contract.order_groups(inventory, dependencies)
     expected_attempt = {"schema_version":1, "scope":"selected-resource-stage", "box_id":inventory["box_id"],
@@ -84,12 +85,12 @@ def verify_execution(stage, *, pins, execution_sha256, inventory, dependencies, 
             or receipt.get("restore_verified") is not False
             or receipt.get("install_authorized") is not False or receipt.get("boot_tested") is not False
             or type(receipt.get("groups")) is not dict or set(receipt["groups"]) != set(groups)
-            or set(p.name for p in stage.iterdir()) != set(groups)|{"attempt.json","receipt.json","execution.json"}):
+            or set(p.name for p in stage.iterdir()) != set(groups)|{"attempt.json"}|({"receipt.json","execution.json"} if seals is None else set())):
         raise Deferred("selected stage graph changed")
     paths = {}
     for group in order:
         directory = supervisor.private_directory(stage/group)
-        row, _ = _metadata(directory,"receipt.json",receipt["groups"][group])
+        row, _ = _metadata(directory,"receipt.json",receipt["groups"][group],seals)
         if (row.get("schema_version") != 1 or row.get("scope") != "selected-resource-group"
                 or row.get("attempt_sha256") != attempt_digest or row.get("group") != group
                 or row.get("owner_restore_invariant_verified") is not True
@@ -97,7 +98,7 @@ def verify_execution(stage, *, pins, execution_sha256, inventory, dependencies, 
                 or row.get("requires") != {name:receipt["groups"][name] for name in requires[group]}
                 or type(row.get("members")) is not dict or set(row["members"]) != set(groups[group])):
             raise Deferred("selected group binding unavailable")
-        names = set(groups[group])|{"receipt.json"}
+        names = set(groups[group])|({"receipt.json"} if seals is None else set())
         journal = row.get("quiescence_journal_sha256")
         if journal is not None:
             names.add("quiescence.json")
@@ -117,8 +118,8 @@ def verify_execution(stage, *, pins, execution_sha256, inventory, dependencies, 
             paths[(group,resource)] = path/"restored"
     # Existing source-owned verifier hashes all captured/restored payloads
     # and journal/receipt bindings, not just metadata assertions.
-    selected._verify_stage_after_exit(stage,{**receipt,"receipt_sha256":receipt_digest},identity,deadline)
-    if _metadata(stage,"execution.json",actual)[0] != execution:
+    selected._verify_stage_after_exit(stage,{**receipt,"receipt_sha256":receipt_digest},identity,deadline,seals)
+    if seals is None and _metadata(stage,"execution.json",actual)[0] != execution:
         raise Deferred("selected execution changed")
     return paths
 
@@ -331,7 +332,7 @@ def _consume_base(base_root,base_firmware,destination,base,plan_sha256,deadline,
               for v in ("root","firmware")}
     if observed!=base:
         raise Deferred("moved private base manifest mismatch")
-    return supervisor.write_receipt(destination,"base-handoff.json",
+    return digest(
         {"schema_version":1,"plan_sha256":plan_sha256,"base_sha256":digest(base),
          "status":"single-use-private-base-moved"})
 
@@ -424,7 +425,7 @@ def verify_generation_source(plan, enrollment, request_id, observation, *, tree=
 
 def assemble(destination, *, stage, execution_sha256, pins, inventory, dependencies, plan,
              plan_sha256, base_root, base_firmware, enrollment, deadline, guard,
-             copy_tree=_copy_tree, base_seal_sha256=None):
+             copy_tree=_copy_tree, base_seal_sha256=None, seals=None):
     """Create a private, new boot/root tree; verify every mapped artifact."""
     if digest(plan)!=sha(plan_sha256):
         raise Deferred("assembly plan not authenticated")
@@ -441,7 +442,7 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
             raise Deferred("assembly custody unavailable")
     check()
     paths=verify_execution(stage,pins=pins,execution_sha256=execution_sha256,
-                           inventory=inventory,dependencies=dependencies,deadline=deadline)
+                           inventory=inventory,dependencies=dependencies,deadline=deadline,seals=seals)
     mappings=_mapping(plan,paths)
     overlays = kindle_overlays(plan["mappings"])
     worktrees = {dest: src for src, vol, dest in mappings if vol == "root"}
@@ -529,7 +530,7 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
     # Verify no mutation of the validated stage or base, and exact target-
     # specific boot references before the writer can receive the result.
     verify_execution(stage,pins=pins,execution_sha256=execution_sha256,
-                     inventory=inventory,dependencies=dependencies,deadline=deadline)
+                     inventory=inventory,dependencies=dependencies,deadline=deadline,seals=seals)
     if handoff is not None:
         # The original base was consumed, not copied. Compare the actual
         # resulting base projection, omitting only authenticated overlays;
@@ -561,4 +562,4 @@ def assemble(destination, *, stage, execution_sha256, pins, inventory, dependenc
         outcome["generated_base_sha256"]=base_seal_sha256
     if prepared is not None:
         outcome["generation_evidence"]=prepared
-    return {**outcome,"receipt_sha256":supervisor.write_receipt(destination,"receipt.json",outcome)}
+    return {**outcome,"receipt_sha256":supervisor.digest(supervisor.canonical_json(outcome))}

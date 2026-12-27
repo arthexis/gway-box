@@ -92,6 +92,16 @@ def write_receipt(parent, name, evidence):
     return digest(raw)
 
 
+def stage_seal(parent, name, data, seals):
+    # Standalone stages still support offline consumption. Installed backups
+    # pass the compact content seals directly to assembly within one process.
+    if seals is None:
+        return write_receipt(parent, name, data)
+    raw = canonical_json(data)
+    seals[parent / name] = raw
+    return digest(raw)
+
+
 def remaining(deadline):
     value = deadline - time.monotonic()
     if value <= 0:
@@ -456,7 +466,7 @@ def stage_fixture_generation(destination, *, source_root, inventory, dependencie
 
 def _stage_graph(destination, *, parent, order, resources, groups, requires, scopes,
                  verifiers, capture, deadline, attempt, group_scope, invariant_flag,
-                 final_flags, external_check, git_set=False):
+                 final_flags, external_check, git_set=False, seals=None):
     """Shared verified staging engine; callers must validate exact bindings first.
 
     It never establishes or publishes a bootable last-good generation.
@@ -530,8 +540,9 @@ def _stage_graph(destination, *, parent, order, resources, groups, requires, sco
                     "production_last_good": False,
                     "backup_admitted": False}
         receipt_path = group_dir / "receipt.json"
-        records[group] = write_receipt(group_dir, "receipt.json", evidence)
-        group_files[receipt_path] = records[group]
+        records[group] = stage_seal(group_dir, "receipt.json", evidence, seals)
+        if seals is None:
+            group_files[receipt_path] = records[group]
         outputs[group] = group_restored
         all_artifacts.update(current_artifacts)
     # Later groups must not mutate already accepted dependencies or staged
@@ -548,4 +559,4 @@ def _stage_graph(destination, *, parent, order, resources, groups, requires, sco
     remaining(deadline)
     external_check()
     final = {**attempt, "attempt_sha256": attempt_digest, "groups": records, **final_flags}
-    return {**final, "receipt_sha256": write_receipt(destination, "receipt.json", final)}
+    return {**final, "receipt_sha256": stage_seal(destination, "receipt.json", final, seals)}
