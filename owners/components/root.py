@@ -188,6 +188,12 @@ def build_authorities(bundle, *, runtime, hold_custody, guards):
             media = stack.enter_context(hold_custody(deadline, check))
 
             class Held:
+                def copy_health(self):
+                    require(streaming and active and active[0][0] is self)
+                    _power(bundle["custody"]["max_temperature_millicelsius"],
+                           runtime.supervisor.remaining(deadline))
+                    return True
+
                 def prepare_archive_base(self, path, limit, guard):
                     require(active and active[0][0] is self and "base_capture" in bundle["plan"]
                             and Path(path) == (media.paths["root"] if streaming else Path(bundle["base_root"]))

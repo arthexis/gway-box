@@ -668,6 +668,15 @@ class Mounted:
         if os.path.lexists(lost):
             lost.rmdir()
 
+    def copy_health(self):
+        owner=self.custodian
+        require(self.copy_boundary())
+        for volume,path in owner.paths.items():
+            owner.runtime.card._capacity(path, {"bytes":0, "entries":0},
+                owner.bundle["review"]["target_reserve_bytes"],
+                owner.bundle["review"]["target_reserve_inodes"],firmware=volume=="firmware")
+        return True
+
     def copy_boundary(self):
         """Only live descriptor identity and private mount bindings during transfer."""
         owner = self.custodian

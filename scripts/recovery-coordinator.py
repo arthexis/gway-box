@@ -472,8 +472,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 if stream:
                     supervisor.remaining(deadline)
                     if time.monotonic()>=next_sample:
-                        transfer_guard()
-                        _paced_sample(budget,workspace,deadline,transfer_guard,pause=pause_copy,
+                        def health():
+                            supervisor.remaining(deadline)
+                            if (not opening<=datetime.now(timezone.utc)<closing
+                                    or early.copy_health() is not True or root.copy_health() is not True):
+                                raise Deferred("unsafe live transfer")
+                        health()
+                        _paced_sample(budget,workspace,deadline,health,pause=pause_copy,
                                       progress=episode,binding=workspace_binding)
                         next_sample=time.monotonic()+15
                     return True

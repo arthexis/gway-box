@@ -534,6 +534,8 @@ class IntegrationTests(unittest.TestCase):
                 self.events.append("prepare-target")
             proof.prepare_disposable=prepare
             proof.copy_boundary=lambda: fault!="mount"
+            proof.copy_health=proof.copy_boundary
+            self.root_proof.copy_health=lambda: True
             def capacity():
                 if fault=="capacity":
                     raise ValueError("capacity")

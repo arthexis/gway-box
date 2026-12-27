@@ -245,6 +245,7 @@ class InstalledTests(unittest.TestCase):
                  patch.object(installed,"_installed_inputs",return_value=(b,f.kw["policy_raw"],self.provider)), \
                  patch.object(installed,"_sqlite_generation_coverage",return_value=set()), \
                  patch.object(installed,"_provider",side_effect=provider), \
+                 patch.object(installed,"selected",fixture.c.selected), \
                  patch.object(installed,"coordinator",fixture.c), \
                  patch.object(installed,"OPPORTUNITIES",self.slot), \
                  patch.object(installed.systemd,"verify_legacy_inactive",return_value=True), \
