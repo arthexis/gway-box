@@ -267,14 +267,14 @@ class Fleet(unittest.TestCase):
         methods = {r["id"]:r["method"] for r in inv["resources"]}
         self.check_rich(inv, graph, methods, read)
 
-    def packages(self, inv, deps):
+    def packages(self, inv, deps, *, sources=None):
         plan = fleet.legacy_selection(inv, deps)["profile"]
         self.fx.config.update(profile=plan, catalog={}, probes={})
         methods = {r["id"]:r["method"] for r in inv["resources"]}
         sample = json.loads((self.fx.provider/"manifest.json").read_bytes())
         graph = {r["id"]:r["requires"] for r in deps["groups"]}
         for name, members in plan["resources"].items():
-            package = name.encode()
+            package = name.encode() if sources is None else sources["group-"+name]
             folder = self.root/"providers"/name
             folder.mkdir(exist_ok=True)
             row = dict(sample, id=name, requires=graph[name], package_sha256=sha(package),
