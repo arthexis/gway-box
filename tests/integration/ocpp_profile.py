@@ -191,6 +191,15 @@ class InstalledOwner:
         generation = f.plan["generation_evidence"]
         baseline = generation["baseline"]
         audit = installed_case.fixture.c.assembly.generation.audit
+        real_tree = audit.Tree
+        def tree(root,firmware):
+            if root==Path("/"):
+                case.assertEqual(firmware,Path("/boot/firmware"))
+                return real_tree(f.w.root,f.w.firmware)
+            return real_tree(root,firmware)
+        override = patch.object(audit,"Tree",side_effect=tree)
+        override.start()
+        case.addCleanup(override.stop)
         item = dict(id="csms",owner="ocpp-csms",category="databases",stage="offline",kind="sqlite",
                     selector={"path":str(self.paths["csms"].relative_to("/"))},disposition="required")
         spec = {key:baseline[key] for key in ("schema_version","source_node","scope","generation")}
