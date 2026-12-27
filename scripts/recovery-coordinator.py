@@ -487,7 +487,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "restore_verified":False,"verified_databases":len(rows)-len(missing),
                          "omitted_databases":len(missing),
                          "blocked":["selected-stage","assembly","media","restore"]}
-                manifest={**summary,"review_sha256":review_sha256,"databases":rows,
+                manifest={**summary,"vanished_entries":base_result.get("vanished_entries",0),"review_sha256":review_sha256,"databases":rows,
                           "captured":["static-root","firmware","mutable-set"]}
                 pin=supervisor.write_receipt(workspace,"exceptions-"+request+".json",manifest)
                 return {**summary,"manifest_sha256":pin,"pacing_waits":getattr(episode,"pacing_waits",0)}
@@ -534,7 +534,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if autonomous:
             supervisor.write_receipt(attempt,"generated-base.json",{"status":"base-generated-verified",
                 "plan_sha256":review["assembly_plan_sha256"],"base_sha256":base_seal,
-                "base":base,"resumed":base_result["resumed"],"media_written":False})
+                "base":base,"resumed":base_result["resumed"],"vanished_entries":base_result.get("vanished_entries",0),"media_written":False})
         pins={k:review[k] for k in ("request_id","policy_sha256","selection_sha256","approval_sha256")}
         peaks = {}
         start = os.statvfs(attempt)

@@ -1368,6 +1368,8 @@ _BASE_FAILURES = frozenset({
     "base pair identity changed",
     "base source did not stabilize within reviewed retry bound",
     "base source identity changed",
+    "required base source disappeared",
+    "base discovery churn limit exceeded",
     "base verification failed",
     "partial base custody unavailable",
     "unverified base result",
@@ -1477,7 +1479,7 @@ def _failure_operation(exc):
                 "verify_source_closure", "verify_package_closure", "_package_closure",
                 "read", "_checkpoint", "partial_allocation", "_make_pair", "_remove_partial_file",
                 "selected_databases", "capture_filters", "build", "sqlite_header", "verify_link",
-                "scan_specials", "copy"}:
+                "scan_specials", "confirm_missing", "copy"}:
             operation = name.lstrip("_").replace("_", "-")
             line = trace.tb_lineno
         elif frame.f_globals is vars(coordinator) and name in {

@@ -539,24 +539,65 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         value=Path(os.path.normpath("/"+str(relative.parent/target).lstrip("/"))).relative_to("/")
         require(not any(value==p or p in value.parents for p in disposables),
                 "retained symlink depends on an excluded disposition")
+    vanished=0
+    required={path(p).relative_to("/") for name in ("native_sqlite","raw_sqlite_archives",
+              "mutable_files","swap") for p in spec[name]}
+    required.update(path(p).relative_to("/") for p in selected_sqlite)
+    required.update(Path(row["destination"]) for row in mappings if row["volume"]=="root")
+    required.add(Path("etc/fstab"))
+
+    def confirm_missing(rel, ancestors):
+        """Re-walk the live namespace only. Never infer absence from a failed open."""
+        nonlocal vanished
+        _check(guard,deadline)
+        flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC
+        fd=os.open(source_root,flags)
+        try:
+            for depth,name in enumerate(rel.parts):
+                require(os.path.samestat(os.fstat(fd),ancestors[depth]),"base source identity changed")
+                try:
+                    info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                except FileNotFoundError:
+                    missing=Path(*rel.parts[:depth+1])
+                    require(not any(p==missing or missing in p.parents for p in required|native),
+                            "required base source disappeared")
+                    vanished+=1
+                    require(vanished<=MAX_ITEMS,"base discovery churn limit exceeded")
+                    return
+                require(depth+1<len(rel.parts) and stat.S_ISDIR(info.st_mode),
+                        "base source identity changed")
+                child=os.open(name,flags,dir_fd=fd)
+                os.close(fd)
+                fd=child
+        finally:
+            os.close(fd)
+        raise Deferred("base source identity changed")
+
     def scan_specials(src):
-        dev=src.stat().st_dev
+        root_info=src.lstat()
+        dev=root_info.st_dev
         exact={Path(p) for p in root_excluded if not p.endswith("/*")}
         contents={Path(p[:-2]) for p in root_excluded if p.endswith("/*")}
         last=0.0
         # Stream directory entries instead of retaining every filename in a
         # wide directory. Keep only pending directories and the SQLite set.
-        pending=[src]
+        pending=[(src,(root_info,))]
         while pending:
-            directory=pending.pop()
+            directory,chain=pending.pop()
             relative=directory.relative_to(src)
             if time.monotonic()-last>=5:
                 _check(guard,deadline)
                 last=time.monotonic()
             require(time.monotonic()<deadline,"base capture deadline exceeded")
-            fd=os.open(directory,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC)
             try:
-                require(os.fstat(fd).st_dev==dev,"base source identity changed")
+                fd=os.open(directory,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC)
+            except FileNotFoundError:
+                if src!=source_root or directory==src:
+                    raise
+                confirm_missing(relative,chain[:-1])
+                continue
+            try:
+                require(os.path.samestat(os.fstat(fd),chain[-1]),"base source identity changed")
                 with os.scandir(fd) as entries:
                     for index,entry in enumerate(entries,1):
                         if index%256==0 and time.monotonic()-last>=5:
@@ -565,15 +606,28 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                         rel=relative/entry.name
                         if rel in exact:continue
                         item=directory/entry.name
-                        info=entry.stat(follow_symlinks=False)
+                        try:
+                            info=entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            if src!=source_root:
+                                raise
+                            confirm_missing(rel,chain)
+                            continue
                         if stat.S_ISDIR(info.st_mode):
                             if rel not in contents and info.st_dev==dev:
-                                pending.append(item)
+                                pending.append((item,chain+(info,)))
                             continue
                         require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
                                 "unclassified special object in base capture")
-                        if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
-                        if stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info):
+                        try:
+                            if stat.S_ISLNK(info.st_mode):verify_link(item,rel)
+                            database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info)
+                        except FileNotFoundError:
+                            if src!=source_root:
+                                raise
+                            confirm_missing(rel,chain)
+                            continue
+                        if database:
                             native.add(rel)
                             require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
             finally:
@@ -650,5 +704,5 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     verify_ipc(spec,source_root)
     _check(guard,deadline)
     if any(row["status"]=="omitted" for row in record):
-        return {"status":"partial","databases":record,"media_written":False,"restore_verified":False}
-    return {"status":"base-generated","resumed":resumed,"source_untouched":True,"media_written":False}
+        return {"status":"partial","vanished_entries":vanished,"databases":record,"media_written":False,"restore_verified":False}
+    return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":False}
