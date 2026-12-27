@@ -781,11 +781,14 @@ def _policy_paths(policy, bindings):
     return tuple(reviewed)
 
 
-def _verify_stage_after_exit(destination, staged, identity, deadline):
+def _verify_stage_after_exit(destination, staged, identity, deadline, seals=None):
     info = supervisor.private_directory(destination).lstat()
     if (info.st_dev, info.st_ino) != identity:
         raise Deferred("selected staging directory changed")
-    read = supervisor.contract.bundle.read_regular
+    def read(directory, name, limit):
+        if seals is not None and name == "receipt.json":
+            return seals[directory / name]
+        return supervisor.contract.bundle.read_regular(directory, name, limit)
     if supervisor.digest(read(destination, "receipt.json", inv.LIMIT)) != staged["receipt_sha256"]:
         raise Deferred("selected stage receipt changed")
     if supervisor.digest(read(destination, "attempt.json", inv.LIMIT)) != staged["attempt_sha256"]:
@@ -828,7 +831,7 @@ def stage_attempt(inventory,dependencies,pins):
 def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory, dependencies,
                            selection, approval, approved_sha256, request_id, estimated_seconds,
                            minimum_free_bytes, admission, scopes, verifiers, owner_adapters, selected_user=None,
-                           progress=None, direct=None):
+                           progress=None, direct=None, seals=None):
     """Run all selected resources/groups with real captures and restore checks.
 
     This trusted Python API never constructs authority from a file or CLI
@@ -988,7 +991,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                     final_flags={"selected_resource_stage_verified": True,
                                  "production_inventory_complete": False, "restore_verified": False,
                                  "install_authorized": False, "boot_tested": False},
-                    external_check=check)
+                    external_check=check, seals=seals)
         check()
         stage_info = supervisor.private_directory(destination).lstat()
         stage_identity = (stage_info.st_dev, stage_info.st_ino)
@@ -999,7 +1002,7 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     parent_info = supervisor.private_directory(parent).lstat()
     if (parent_info.st_dev, parent_info.st_ino) != staging_binding:
         raise Deferred("private staging binding changed after scope exit")
-    _verify_stage_after_exit(destination, staged, stage_identity, deadline)
+    _verify_stage_after_exit(destination, staged, stage_identity, deadline, seals)
     supervisor.remaining(deadline)
     if datetime.now(timezone.utc) >= closing.astimezone(timezone.utc):
         raise Deferred("approved capture window ended before execution receipt")
@@ -1008,4 +1011,4 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
                "outer_scope_exit_verified": True, "backup_admitted": False,
                "production_last_good": False, "boot_tested": False}
     return {**outcome, "execution_receipt_sha256":
-            supervisor.write_receipt(destination, "execution.json", outcome)}
+            supervisor.stage_seal(destination, "execution.json", outcome, seals)}

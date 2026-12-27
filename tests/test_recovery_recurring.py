@@ -153,7 +153,14 @@ class RecurringTests(unittest.TestCase):
             requests = set()
             for day, mode in enumerate(["scheduled", "manual", "scheduled", "manual"]):
                 clock.now.return_value = self.now + timedelta(days=day)
-                result = installed.run(self.pin, mode)
+                from contextlib import redirect_stdout
+                import io
+                cli = c.load("gway-box")
+                output = io.StringIO()
+                with patch.object(cli, "load_script", return_value=installed), redirect_stdout(output):
+                    self.assertEqual(cli.main(["backup","run-installed","--mode",mode,
+                                               "--dispatch-sha256",self.pin]), 0)
+                result = json.loads(output.getvalue())
                 self.assertEqual(result["scheduled_date"], clock.now.return_value.date().isoformat())
                 requests.add(result["request_id"])
                 with self.assertRaisesRegex(ValueError, "replayed"):
@@ -615,6 +622,11 @@ def exports():
             request = bundle["review"]["request_id"]
             paths.add(bundle["base_root"])
             self.assertEqual(bundle["base_root"], "/stage/base-once-approved-"+request+"/root")
+            compact = installed._restoration_record(self.pin, bundle, template)
+            self.assertNotIn("bundle", compact)
+            self.assertEqual(installed.verify_history(self.document, compact, self.pin, request), bundle)
+            with self.assertRaises(ValueError):
+                installed.verify_history(self.document, dict(compact, scheduled_date="changed"), self.pin, request)
             saved = dict(dispatch_sha256=self.pin, authority_sha256=c.digest(self.record), bundle=bundle)
             self.assertEqual(installed.verify_history(self.document, saved, self.pin, request), bundle)
             bundle["base_root"] = template["base_root"]
@@ -741,6 +753,10 @@ def exports():
             for day in (0, 1):
                 current = self.attempt().derive(self.policy, self.now+timedelta(days=day))
                 installed._validate(current, self.policy, c.source_inputs()[2], "manual")
+                compact = installed._restoration_record(self.pin, current, template)
+                self.assertLess(len(encode(compact)), len(encode(current)))
+                self.assertEqual(installed.verify_history(self.document, json.loads(encode(compact)),
+                                 self.pin, current["review"]["request_id"]), current)
                 data = current["plan"]["generation_evidence"]["baseline"]["resources"]
                 self.assertEqual([r["expected"] for r in data[:128]], [None]*128)
                 self.assertEqual(sum(r["disposition"]=="required" and bool(r["expected"]) for r in data), 87)

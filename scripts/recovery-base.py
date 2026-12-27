@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import selectors
 import time
 
 MAX_ITEMS = 4096
@@ -100,11 +101,11 @@ def _check(guard, deadline):
 
 def _rsync(args, guard, deadline):
     # Keep subprocess in the normal bounded execution lifecycle; never detach.
-    # The verification output is captured to a bounded local temporary file,
-    # never reported verbatim (source names can be private).
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    # Count verification changes without retaining paths or spooling to disk.
+    size = 0
+    with selectors.DefaultSelector() as events:
         with subprocess.Popen(["/usr/bin/nice", "-n", "10", "/usr/bin/rsync", *args], stdin=subprocess.DEVNULL,
-                              stdout=out, stderr=err, start_new_session=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
             # A local rsync can fork sender/receiver workers. Keep them in the
             # unit cgroup, and stop the entire private group before waiting.
@@ -116,7 +117,8 @@ def _rsync(args, guard, deadline):
                     paused = True
             try:
                 poll_guard = getattr(guard, "copy_guard", None)
-                while proc.poll() is None:
+                events.register(proc.stdout, selectors.EVENT_READ)
+                while events.get_map() or proc.poll() is None:
                     if poll_guard is None:
                         _check(guard, deadline)
                     else:
@@ -125,7 +127,19 @@ def _rsync(args, guard, deadline):
                         require(time.monotonic()<deadline, "base capture deadline exceeded")
                         os.killpg(proc.pid, signal.SIGCONT)
                         paused = False
-                    time.sleep(.2)
+                    until = min(deadline, time.monotonic() + .2)
+                    while time.monotonic() < until:
+                        if not events.get_map():
+                            time.sleep(.02)
+                            break
+                        if not events.select(max(0, until - time.monotonic())):
+                            break
+                        block = os.read(proc.stdout.fileno(), 65536)
+                        if not block:
+                            events.unregister(proc.stdout)
+                            break
+                        size += len(block)
+                        require(size <= 16 * 1024**2, "base verification output bound exceeded")
             finally:
                 if proc.returncode is None:
                     try:
@@ -134,27 +148,6 @@ def _rsync(args, guard, deadline):
                         pass
                     proc.wait()
             code = proc.returncode
-        size = out.tell()
-        require(size <= 16 * 1024 * 1024, "base verification output bound exceeded")
-        report = getattr(guard, "record_transfer", None)
-        if report and (code or out.tell()):
-            for stream, kind in ((err,"transfer-error"),(out,"verification-change")):
-                stream.seek(0)
-                for _ in range(16):
-                    line=stream.readline(8193)
-                    if not line or len(line)>8192:
-                        break
-                    name=line.rstrip(b"\n")
-                    if kind=="transfer-error":
-                        match=re.fullmatch(rb'file has vanished: "(.+)"',name)
-                        if not match:
-                            continue
-                        name=match[1]
-                    else:
-                        if len(name)<13 or name[11:12]!=b" ":
-                            continue
-                        name=name[12:]
-                    report(name,kind,code)
         return code, size
 
 
@@ -592,9 +585,6 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     def confirm_once(rel, ancestors):
         """Re-walk the live namespace only. Never infer absence from a failed open."""
         nonlocal vanished
-        report=getattr(guard,"record_missing",None)
-        if report is not None:
-            report(rel)
         _check(guard,deadline)
         flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC
         fd=os.open(source_root,flags)
@@ -714,7 +704,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             code,_=runner([*opts,"--delete",*(["--checksum"] if retry or resumed else []),str(src)+"/",str(dst)+"/"],guard,deadline)
             if code not in (0,24):
                 raise TransferFailure(code, verifying=False)
-            code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes",
+            code,changes=runner([*opts,"--dry-run","--checksum","--delete","--itemize-changes","--out-format=%i",
                                  str(src)+"/",str(dst)+"/"],guard,deadline)
             if code==0 and changes==0:
                 return

@@ -1,5 +1,10 @@
 # Adaptive operational recovery — P0 design and inventory
 
+**Installed backup update (#153).** The [live backup contract](live-backup-failure-policy.md)
+supersedes earlier diagnostic retention and proof requirements for #3 and #152.
+Keep application data, restoration metadata and live checks. Never require a
+diagnostic file to admit or complete a backup.
+
 Epic [#3](https://github.com/arthexis/gway-box/issues/3). Status: design only, not an operational implementation. No installation, timer change, service suspension, media mount, write, or physical boot test is authorized by this PR.
 
 ## Observed baseline (2026-12-16, America/Monterrey)

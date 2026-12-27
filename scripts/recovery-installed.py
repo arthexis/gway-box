@@ -1034,6 +1034,39 @@ def scope_base(bundle, request):
 
 def verify_history(envelope, saved, pin, request):
     """Only request-derived fields may differ from the pinned template."""
+    if "bundle" not in saved:
+        # Only interrupted service restoration consumes this record. Recover
+        # immutable fields from the pinned dispatch, never from a second copy.
+        selected.inv.fields(saved, ("dispatch_sha256", "request_id", "mode", "scheduled_date",
+                                    "changes", "review_sha256"))
+        require(saved["dispatch_sha256"] == pin and saved["request_id"] == request
+                and saved["mode"] in envelope["modes"], "run-evidence-replayed")
+        bundle = copy.deepcopy(envelope["template"])
+        scope_base(bundle, request)
+        review = bundle["review"]
+        review.update({key: saved[key] for key in ("mode", "scheduled_date", "request_id")})
+        generation = bundle["plan"].get("generation_evidence")
+        changes = saved["changes"]
+        require(type(changes) is dict, "owner-contract-changed")
+        if generation is not None:
+            baseline = generation["baseline"]
+            baseline["generation"] = request
+            rows = baseline["resources"]
+            for index, value in changes.items():
+                require(index.isdecimal() and str(int(index)) == index and int(index) < len(rows),
+                        "owner-contract-changed")
+                rows[int(index)]["expected"] = value
+            spec = {key: baseline[key] for key in ("schema_version","source_node","scope","generation")}
+            spec["resources"] = [{k:v for k,v in row.items() if k != "expected"} for row in rows]
+            audit = coordinator.assembly.generation.audit
+            baseline["spec_sha256"] = audit.digest(spec)
+            generation["baseline_sha256"] = audit.digest(baseline)
+            review["assembly_plan_sha256"] = digest(bundle["plan"])
+        else:
+            require(not changes, "owner-contract-changed")
+        require(digest(review) == saved["review_sha256"], "owner-contract-changed")
+        return bundle
+    # Historical full reviews must remain usable for interrupted runs.
     selected.inv.fields(saved, ("dispatch_sha256", "authority_sha256", "bundle"))
     selected._sha(saved["authority_sha256"])
     bundle = saved["bundle"]
@@ -1197,10 +1230,21 @@ def _history(request):
     return OPPORTUNITIES/("review-"+request+".json")
 
 
-def _remember(pin, bundle, record):
+def _restoration_record(pin, bundle, template):
+    review = bundle["review"]
+    changes = {}
+    if "generation_evidence" in bundle["plan"]:
+        old = template["plan"]["generation_evidence"]["baseline"]["resources"]
+        rows = bundle["plan"]["generation_evidence"]["baseline"]["resources"]
+        changes = {str(i): row["expected"] for i,row in enumerate(rows)
+                   if row["expected"] != old[i]["expected"]}
+    return dict(dispatch_sha256=pin, request_id=review["request_id"], mode=review["mode"],
+                scheduled_date=review["scheduled_date"], changes=changes, review_sha256=digest(review))
+
+
+def _remember(pin, bundle, template):
     path=_history(bundle["review"]["request_id"])
-    raw=selected.supervisor.canonical_json(dict(dispatch_sha256=pin, bundle=bundle,
-                                               authority_sha256=digest(record)))
+    raw=selected.supervisor.canonical_json(_restoration_record(pin, bundle, template))
     if len(raw)>LIMIT or path.parent.resolve(strict=True)!=path.parent:
         raise Deferred("attempt evidence unavailable")
     info=path.parent.lstat()
@@ -1228,7 +1272,7 @@ def run(pin,mode):
 
             def execute(**options):
                 attempt.check()
-                _remember(pin,current,attempt.record)
+                _remember(pin,current,bundle["template"])
                 attempt.check()
                 return coordinator.execute_recovery(**options)
 

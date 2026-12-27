@@ -608,35 +608,30 @@ def _write_candidate(state, root, firmware, target_root, target_firmware, *, enr
                              allow_empty_lost_found=True, delegated=(), direct_paths=direct.paths)
         def subtree(path):
             return manifest(path, firmware=False, deadline=deadline)
-        try:
-            _capacity(target_root, direct.capacity(), reserve_bytes, reserve_inodes + 1, firmware=False)
-            overlays = direct.transfer(target_root, bindings[1], deadline, check, subtree)
-            check()
-            sync(target_root)
-            check()
-            if verify_direct(target_root, target_firmware) is not True:
-                raise Deferred("direct owner restore not verified")
-            check()
-            intent.update(direct.verify(target_root, overlays, deadline, check, subtree))
-            if (outside(root) != outside(target_root)
-                    or manifest(target_firmware, firmware=True, deadline=deadline) != expected["firmware"]
-                    or assembly(root, firmware, enrollment, deadline) != expected):
-                raise Deferred("candidate changed outside authorized Git slots")
-            _capacity(target_root, {"bytes": 0, "entries": 0}, reserve_bytes, reserve_inodes, firmware=False)
-            intent["final_root"] = manifest(target_root, firmware=False, deadline=deadline,
-                                            allow_empty_lost_found=True)
-            check()
-        except BaseException as error:
-            supervisor.write_receipt(journal, "direct-failure.json", {
-                "status": "unaccepted", "error": type(error).__name__, "errno": getattr(error, "errno", None)})
-            raise
+        _capacity(target_root, direct.capacity(), reserve_bytes, reserve_inodes + 1, firmware=False)
+        overlays = direct.transfer(target_root, bindings[1], deadline, check, subtree)
+        check()
+        sync(target_root)
+        check()
+        if verify_direct(target_root, target_firmware) is not True:
+            raise Deferred("direct owner restore not verified")
+        check()
+        intent.update(direct.verify(target_root, overlays, deadline, check, subtree))
+        if (outside(root) != outside(target_root)
+                or manifest(target_firmware, firmware=True, deadline=deadline) != expected["firmware"]
+                or assembly(root, firmware, enrollment, deadline) != expected):
+            raise Deferred("candidate changed outside authorized Git slots")
+        _capacity(target_root, {"bytes": 0, "entries": 0}, reserve_bytes, reserve_inodes, firmware=False)
+        intent["final_root"] = manifest(target_root, firmware=False, deadline=deadline,
+                                        allow_empty_lost_found=True)
+        check()
     boot_references(target_root, target_firmware, enrollment)
     check()
     outcome = {"schema_version": 1, **pins, **intent, "status": "candidate-filesystems-verified",
                "prior_generation_preserved": not single_reader, "boot_reference_verified": True,
                "offline_fs_check_verified": False, "boot_tested": False,
                "production_last_good": False, "backup_admitted": False}
-    return {**outcome, "receipt_sha256": supervisor.write_receipt(journal, "receipt.json", outcome)}
+    return {**outcome, "receipt_sha256": supervisor.digest(supervisor.canonical_json(outcome))}
 
 
 def write_candidate(state, root, firmware, target_root, target_firmware, **kwargs):

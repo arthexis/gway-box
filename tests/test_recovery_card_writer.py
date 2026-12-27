@@ -153,7 +153,7 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(self.effects,["copy","sync","copy","sync"])
         self.assertEqual((self.dst_root/"state.txt").read_text(),"private fixture")
         self.assertTrue((self.dst_root/"link").is_symlink())
-        self.assertTrue((self.state/("candidate-"+self.pins["request_id"])/"receipt.json").is_file())
+        self.assertFalse((self.state/("candidate-"+self.pins["request_id"])/"receipt.json").is_file())
         with self.assertRaises(ValueError):
             self.run_write()
 

@@ -275,31 +275,12 @@ class GuardTests(unittest.TestCase):
             media._check_capacity(runtime, self.bundle, paths, projection)
         self.assertEqual(previous.read_bytes(), b"untouched")
 
-    def test_namespace_evidence_never_follows_replaced_workspace(self):
-        import tempfile
-        from unittest.mock import Mock
-        with tempfile.TemporaryDirectory() as d:
-            workspace=Path(d)/"workspace"
-            workspace.mkdir(mode=0o700)
-            value=media.Custody.__new__(media.Custody)
-            value.bundle={"workspace":str(workspace),"review":{"request_id":"a"*32}}
-            value.workspace_info=workspace.lstat()
-            value.runtime=Mock()
-            value.runtime.supervisor.private_directory.return_value=workspace
-            workspace.rename(Path(d)/"old")
-            workspace.mkdir(mode=0o700)
-            with self.assertRaises(ValueError):
-                value._record_race("/proc/1/task/2/ns/mnt",2,0,113)
-            value.runtime.supervisor.write_receipt.assert_not_called()
-
     def test_task_exit_rechecks_entire_namespace_proof(self):
         name="/proc/55/task/56/ns/mnt"
         error=FileNotFoundError(2,"gone",name)
-        records=[]
         with patch.object(media,"_namespace_scan",side_effect=[error,None]) as scan:
-            media._namespaces({},{},"mnt",time.monotonic()+5,lambda *x:records.append(x))
+            media._namespaces({},{},"mnt",time.monotonic()+5)
         self.assertEqual(scan.call_count,2)
-        self.assertEqual(records[0][:3],(name,2,0))  # callback index, receipt scan is one-based
         for exc,count in [(error,3),(PermissionError(13,"denied",name),1),
                           (FileNotFoundError(2,"gone","/proc/1/ns/mnt"),1),
                           (ValueError("mounted"),1)]:

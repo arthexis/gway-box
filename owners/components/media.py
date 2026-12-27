@@ -95,7 +95,7 @@ def _exited_task(task):
     return len(tail)>0 and tail[0] in ("Z","X","x")
 
 
-def _namespaces(numbers, allowed, namespace, deadline, report=None):
+def _namespaces(numbers, allowed, namespace, deadline):
     # A task may still have a running stat during namespace teardown.
     # Discard all partial observations. Never skip an unreadable live task.
     for attempt in range(3):
@@ -105,12 +105,6 @@ def _namespaces(numbers, allowed, namespace, deadline, report=None):
         except (FileNotFoundError, ProcessLookupError) as exc:
             path = str(exc.filename or "")
             task = re.fullmatch(r"/proc/[0-9]+/task(?:/[0-9]+/(?:ns/mnt|mountinfo|stat))?", path)
-            if report is not None and (task or path in ("/proc","/proc/self/mountinfo",
-                                                        "/proc/self/ns/mnt","/proc/1/ns/mnt")):
-                trace=exc.__traceback__
-                while trace.tb_next and trace.tb_frame.f_code.co_name != "_namespace_scan":
-                    trace=trace.tb_next
-                report(path, exc.errno, attempt, trace.tb_lineno)
             if not task:
                 raise
             delay = 0.025 * (attempt + 1)
@@ -440,20 +434,6 @@ class Custody:
     def _observe(self):
         return self.runtime._observe(self.deadline)
 
-    def _record_race(self, path, number, attempt, line):
-        count = getattr(self, "_race_count", 0)
-        if count >= 16:
-            return
-        request = self.bundle["review"]["request_id"]
-        require(re.fullmatch("[a-f0-9]{32}", request))
-        sv = self.runtime.supervisor
-        workspace = sv.private_directory(self.bundle["workspace"])
-        require(os.path.samestat(self.workspace_info, workspace.lstat()))
-        self._race_count = count + 1
-        sv.write_receipt(workspace, f"namespace-{request}-{count+1}.json",
-                         {"request_id":request,"operation":"task-namespace",
-                          "path":path,"errno":number,"scan":attempt+1,"line":line})
-
     def _inspect(self, probe=False):
         require(self.live and self.guard() is True)
         self.runtime.supervisor.remaining(self.deadline)
@@ -462,8 +442,7 @@ class Custody:
                            self.previous[5]) == self.prior_seq)
         for number, (fd, path, size, seq) in self.opened.items():
             require(_block(fd, path, number, size) == seq)
-        _namespaces(self.numbers, self.allowed, self.namespace, self.deadline,
-                    self._record_race)
+        _namespaces(self.numbers, self.allowed, self.namespace, self.deadline)
         _holders_swap(self.numbers)
         observation = self._observe()
         if not self.single:
@@ -565,7 +544,6 @@ class Custody:
     @contextmanager
     def hold(self):
         require(os.getresuid() == (0, 0, 0) and not self.live and self.guard() is True)
-        self.workspace_info = self.runtime.supervisor.private_directory(self.bundle["workspace"]).lstat()
         self.namespace = os.readlink("/proc/self/ns/mnt")
         require(self.namespace != os.readlink("/proc/1/ns/mnt"))
         observation = self._observe()
