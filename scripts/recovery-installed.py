@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1006,7 +1007,13 @@ class Attempt:
         plan = self.bundle["plan"]
         scope_base(self.bundle, request)
         if "generation_evidence" in plan:
-            refresh_baseline(plan["generation_evidence"], request, self.deadline)
+            # _installed_inputs already validated the pinned selection, owner
+            # and restore mapping before deriving this attempt.
+            native = {(b["owner"], Path(r["path"]).relative_to("/").as_posix())
+                      for b in self.bundle["selection"]["bindings"]
+                      if b["method"] in ("sqlite", "sqlite-discovery")
+                      for r in b["selectors"] if r["kind"] == "sqlite"}
+            refresh_baseline(plan["generation_evidence"], request, self.deadline, native)
             review["assembly_plan_sha256"] = digest(plan)
         self.check()
         return self.bundle
@@ -1056,7 +1063,50 @@ class SQLiteBaselineRefused(Refused):
         self.reason = reason
 
 
-def refresh_baseline(evidence, request, deadline):
+def _live_sqlite(audit, tree, path, limit):
+    """Observe committed pages only. This receipt never replaces restore evidence."""
+    with tree.parent(path) as (parent, name, dev):
+        def identity():
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_dev != dev
+                    or not 0 < info.st_size <= audit.MAX_READ):
+                raise audit.SQLiteUnknown("sqlite-source-unavailable")
+            size = info.st_size
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    side = os.stat(name + suffix, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(side.st_mode) or side.st_dev != dev:
+                    raise audit.SQLiteUnknown("sqlite-source-unavailable")
+                size += side.st_size
+            return info, size
+
+        before, size = identity()
+        if size > audit.MAX_READ:
+            raise audit.SQLiteUnknown("sqlite-source-unavailable")
+        with audit._sqlite_directory(size) as directory:
+            audit._sqlite_time(limit)
+            try:
+                receipt = selected.supervisor.sqlite_capture.snapshot(
+                    tree.root / path, directory / "snapshot.db",
+                    timeout=min(30, limit - time.monotonic()))
+            except (sqlite3.Error, ValueError, OSError):
+                audit._sqlite_time(limit)
+                raise audit.SQLiteUnknown("sqlite-check-unavailable") from None
+            audit._sqlite_time(limit)
+            after, _ = identity()
+            with tree.parent(path) as (current, leaf, _):
+                named = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+            if not os.path.samestat(before, after) or not os.path.samestat(before, named):
+                raise audit.SQLiteUnknown("sqlite-source-changed")
+            if (receipt["status"] != "sqlite-snapshot-verified"
+                    or not 0 < receipt["bytes"] <= audit.MAX_READ):
+                raise audit.SQLiteUnknown("sqlite-check-unavailable")
+            return {"integrity": "ok", "content_sha256": receipt["sha256"]}
+
+
+def refresh_baseline(evidence, request, deadline, native=frozenset()):
     audit = coordinator.assembly.generation.audit
     old = audit.validate_baseline(evidence["baseline"])
     spec = {k: old[k] for k in ("schema_version", "source_node", "scope")}
@@ -1080,7 +1130,13 @@ def refresh_baseline(evidence, request, deadline):
             if row["kind"] == "owner-evidence":
                 value = {"proof": row["selector"]["proof"]}
             else:
-                value = audit.observe(tree, row, limit, live=True)
+                path = row["selector"].get("path")
+                if (row["kind"] == "sqlite" and row["stage"] == "offline"
+                        and (row["owner"], path) in native
+                        and any(tree.exists(path+s) for s in ("-wal", "-shm", "-journal"))):
+                    value = _live_sqlite(audit, tree, path, limit)
+                else:
+                    value = audit.observe(tree, row, limit, live=True)
         except audit.SQLiteUnknown as exc:
             raise SQLiteBaselineRefused(index, str(exc)) from None
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):

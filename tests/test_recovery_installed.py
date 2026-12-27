@@ -542,5 +542,74 @@ class PrivateReadTests(unittest.TestCase):
             with self.assertRaises(ValueError): installed._read(other,uid=os.geteuid(),private=True)
 
 
+class LiveSQLiteBaseline(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "work.db"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.audit = installed.coordinator.assembly.generation.audit
+        self.tree = self.audit.Tree(self.root, self.root)
+        self.native = {("worker", "work.db")}
+
+    def refresh(self, native):
+        row = dict(id="work", owner="worker", category="databases", stage="offline",
+                   kind="sqlite", selector={"path":"work.db"}, disposition="required")
+        spec = dict(schema_version=1, generation="a"*32, source_node="source",
+                    scope="partial", resources=[row])
+        identity = dict(machine_sha256="1"*64, root_uuid="a", root_partuuid="b",
+                        boot_uuid="c", boot_partuuid="d")
+        evidence = {"baseline":dict(spec, spec_sha256=self.audit.digest(spec),
+                    source_identity=identity, resources=[dict(row, expected={"integrity":"ok"})])}
+        with patch.object(self.audit, "Tree", return_value=self.tree):
+            installed.refresh_baseline(evidence, "b"*32, time.monotonic()+10, native)
+        return evidence["baseline"]["resources"][0]["expected"]
+
+    def test_committed_wal_with_concurrent_writer(self):
+        import sqlite3
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE t(x)")
+        self.db.execute("INSERT INTO t VALUES (1)")
+        self.db.commit()
+        self.db.execute("INSERT INTO t VALUES (2)")
+        for missing in (set(), {("other","work.db")}, {("worker","other.db")}):
+            with self.assertRaises(installed.SQLiteBaselineRefused) as refused:
+                self.refresh(missing)
+            self.assertEqual(refused.exception.reason, "sqlite-snapshot-required")
+        actual = self.refresh(self.native)
+        captured, restored = self.root/"capture", self.root/"restore"
+        installed.selected.supervisor.native_roundtrip(
+            "sqlite", self.path, captured, restored, time.monotonic()+10)
+        self.assertEqual(actual, {"integrity":"ok",
+                                  "content_sha256":hashlib.sha256(captured.read_bytes()).hexdigest()})
+        from contextlib import closing
+        with closing(sqlite3.connect(restored)) as check:
+            self.assertEqual(check.execute("SELECT * FROM t").fetchall(), [(1,)])
+        self.assertTrue(self.db.in_transaction)
+        for suffix in ("-wal", "-shm"):
+            self.assertTrue(Path(str(self.path)+suffix).exists())
+
+    def test_rollback_journal_remains_owned_by_writer(self):
+        self.db.execute("PRAGMA journal_mode=DELETE")
+        self.db.execute("CREATE TABLE t(x)")
+        self.db.execute("INSERT INTO t VALUES (3)")
+        self.assertEqual(self.refresh(self.native)["integrity"], "ok")
+        self.assertTrue(Path(str(self.path)+"-journal").is_file())
+        self.db.commit()
+
+    def test_corrupt_source_and_unsafe_auxiliary_refused(self):
+        self.db.close()
+        self.path.write_bytes(b"invalid database"*100)
+        self.path.with_name("work.db-journal").touch()
+        with self.assertRaises(installed.SQLiteBaselineRefused):
+            self.refresh(self.native)
+        self.path.with_name("work.db-shm").symlink_to(self.path)
+        with self.assertRaises(installed.SQLiteBaselineRefused):
+            self.refresh(self.native)
+
+
 if __name__=="__main__":
     unittest.main()
