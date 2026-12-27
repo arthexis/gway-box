@@ -81,6 +81,24 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
                 optional=selection["optional"], exclusions=exclusions, restore_verified=False)
 
 
+def separate_release(root, system):
+    # Check the actual directory descriptors, including aliases of the fixture.
+    stop = os.fstat(system)
+    current = os.dup(root)
+    try:
+        for _ in range(1024):
+            here = os.fstat(current)
+            require(not os.path.samestat(here, stop), "release inside observed tree")
+            parent = os.open("..", discovery.DIRECTORY, dir_fd=current)
+            os.close(current)
+            current = parent
+            if os.path.samestat(here, os.fstat(current)):
+                return
+        raise ValueError("release path too deep")
+    finally:
+        os.close(current)
+
+
 def publish(root, raw):
     """Publish once in a prepared private release. Never replace another profile."""
     name = ".profile-" + secrets.token_hex(16)
@@ -104,7 +122,31 @@ def legacy_selection(inventory, graph):
     order = load("verify-recovery-contract").order_groups(inventory, graph)
     members = {row["id"]: row["members"] for row in inventory["groups"]}
     require(contract.BASE in order, "missing baseline")
-    return dict(required=order, optional=[], resources=members)
+    methods = {r["id"]: r["method"] for r in inventory["resources"]}
+    claims = {key: dict(owner=group, method=methods[key])
+              for group, keys in members.items() for key in keys}
+    return dict(box_id=inventory["box_id"], claims=claims,
+                profile=dict(required=order, optional=[], resources=members),
+                requires={r["id"]: sorted(r["requires"]) for r in graph["groups"]})
+
+
+def bind_selection(plan, inventory, graph):
+    expected = legacy_selection(inventory, graph)
+    require(plan["box_id"] == expected["box_id"] and plan["claims"] == expected["claims"]
+            and {k: sorted(v) for k, v in plan["requires"].items()} == expected["requires"],
+            "private selection differs from approved node profile")
+
+
+def execute_profile_stage(root, system, pin, mode, observation, *, selected, destination,
+                          provider_pins, **inputs):
+    """Trusted caller supplies authenticated owner adapters and original stage authority."""
+    plan = profile_plan(root, system, pin, mode, observation)
+    require(plan["purpose"] == "operational-recovery" and plan["pins"] == provider_pins,
+            "wrong recovery purpose or owner packages")
+    bind_selection(plan, inputs["inventory"], inputs["dependencies"])
+    # Preserve every existing selector, owner review, capacity, native snapshot,
+    # isolated replay, policy, window and admission check in the selected engine.
+    return selected.execute_selected_stage(destination, **inputs)
 
 
 def rehearse(plan, providers):
@@ -142,6 +184,7 @@ def main(argv=None):
             system = os.open(args.system_root, discovery.DIRECTORY)
             try:
                 if args.publish is not None:
+                    separate_release(root, system)
                     with args.publish.open("rb") as stream:
                         candidate = stream.read(discovery.MIB + 1)
                     profile_plan(root, system, args.profile_sha256, args.mode, decode(raw),

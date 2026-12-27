@@ -7,7 +7,7 @@ here installs a writer or authorizes erasure. The existing 001 writer, its
 34-file allowlist, its policy and its installed dispatch remain separate.
 The source command reports profile-tools-unavailable in a runtime lacking
 the offline tools. Keep the active release and its independent approval
-outside the source checkout. A Git update must never overwrite them.
+outside the source checkout and the observed system fixture. A Git update must never overwrite them.
 
 Prepare a new private directory (0700, owned by the operator) per version
 on the node's durable local filesystem. Use the [provider format](provider-contract-v1.md)
@@ -58,8 +58,12 @@ users and numeric ownership, ACLs, units, networking and durable system state.
 Opt in to protected credentials separately. Applications own consistency,
 capture, isolated restore and verification for every private resource.
 For migration use legacy_selection with the reviewed inventory and graph.
-Keep all corresponding owner methods and dependency edges in the pinned
-packages. Compare compiled claims, graph, exclusions and restore gates before
+The projection includes provider membership, method claims and graph edges.
+Use bind_selection to reject missing dependencies or changed methods.
+A trusted caller supplies the authenticated provider pins and native adapters
+to execute_profile_stage. It recompiles the local plan before entering the
+existing selected stage with the original approvals. The fixture exercises
+stable resources, SQLite and an owner callback through isolated replay. Compare compiled claims, graph, exclusions and restore gates before
 approving the release. A present service alone cannot authorize private data.
 The 001 test projects the real public nine groups and all 23 resources using
 synthetic packages. 004 is a minimal *test fixture*, not a field inventory.

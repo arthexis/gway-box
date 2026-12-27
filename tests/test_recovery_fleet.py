@@ -1,5 +1,6 @@
 """Disposable releases and native SQLite. No host probes or device opens."""
 import json
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -82,6 +83,18 @@ class Fleet(unittest.TestCase):
         self.assertEqual(target.read_bytes(), original)
         self.assertFalse(list(self.root.glob(".profile-*")))
 
+    def test_publication_separate_from_system(self):
+        import os
+        with TemporaryDirectory(dir=self.system) as folder:
+            root = os.open(folder, fleet.discovery.DIRECTORY)
+            system = os.open(self.system, fleet.discovery.DIRECTORY)
+            try:
+                with self.assertRaises(ValueError):
+                    fleet.separate_release(root, system)
+            finally:
+                os.close(root)
+                os.close(system)
+
     def test_minimal_and_isolation(self):
         plan = self.run_plan()
         self.assertEqual(plan, self.run_plan("scheduled"))
@@ -156,11 +169,41 @@ class Fleet(unittest.TestCase):
         (folder/"package").write_bytes(b"changed")
         self.run_plan(valid=False)
 
+    def test_real_selected_stage_uses_compiled_closure(self):
+        import os
+        import test_recovery_selected_stage as native
+        fx = native.SelectedStageTests()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        for row in (fx.inventory, fx.graph, fx.policy, fx.selection, fx.approval):
+            row["box_id"] = "gway-004"
+        fx.selection.update(inventory_sha256=native.digest(fx.inventory),
+                            dependencies_sha256=native.digest(fx.graph))
+        fx.refresh_review()
+        fx.policy_pins()
+        self.packages(fx.inventory, fx.graph)
+        plan = self.run_plan()
+        root = os.open(self.root, fleet.discovery.DIRECTORY)
+        system = os.open(self.system, fleet.discovery.DIRECTORY)
+        self.addCleanup(os.close, root)
+        self.addCleanup(os.close, system)
+        def execute(pins):
+            return fleet.execute_profile_stage(root, system, self.pin, "manual", self.dev.obs,
+                                               selected=native.selected, destination=fx.dest,
+                                               provider_pins=pins, **fx.kw)
+        with self.assertRaises(ValueError):
+            execute({})
+        self.assertFalse(fx.dest.exists())
+        result = execute(plan["pins"])
+        self.assertEqual(result["status"], "selected-stage-verified")
+        self.assertFalse(result["backup_admitted"])
+
     def test_rich_existing_selection(self):
         def read(kind):
             return json.loads((ROOT/"docs/recovery"/("gway-001."+kind+".json")).read_bytes())
         inv = read("resources")
-        plan = fleet.legacy_selection(inv, read("dependencies"))
+        migrated = fleet.legacy_selection(inv, read("dependencies"))
+        plan = migrated["profile"]
         self.assertEqual(len(plan["required"]), 9)
         self.assertEqual({k for row in plan["resources"].values() for k in row},
                          {r["id"] for r in inv["resources"]})
@@ -170,10 +213,16 @@ class Fleet(unittest.TestCase):
         (self.system/"etc/hostname").write_text("gway-001")
         self.profile.update(box_id="gway-001", enrollment=self.dev.policy,
                             protected_mounts=["/", "/mnt/bastion-unlock"])
+        graph = self.packages(inv, read("dependencies"))
+        methods = {r["id"]:r["method"] for r in inv["resources"]}
+        self.check_rich(inv, graph, methods, read)
+
+    def packages(self, inv, deps):
+        plan = fleet.legacy_selection(inv, deps)["profile"]
         self.fx.config.update(profile=plan, catalog={}, probes={})
         methods = {r["id"]:r["method"] for r in inv["resources"]}
         sample = json.loads((self.fx.provider/"manifest.json").read_bytes())
-        graph = {r["id"]:r["requires"] for r in read("dependencies")["groups"]}
+        graph = {r["id"]:r["requires"] for r in deps["groups"]}
         for name, members in plan["resources"].items():
             package = name.encode()
             folder = self.root/"providers"/name
@@ -186,8 +235,15 @@ class Fleet(unittest.TestCase):
             self.fx.config["catalog"][name] = dict(package_sha256=sha(package), manifest_sha256=sha(raw))
             self.fx.config["probes"][name] = dict(installation=["boot"], state=["boot"])
         self.release()
+        return graph
+
+    def check_rich(self, inv, graph, methods, read):
         compiled = self.run_plan()
         self.assertEqual(compiled, self.run_plan("scheduled"))
+        fleet.bind_selection(compiled, inv, read("dependencies"))
+        for key in ("claims", "requires"):
+            with self.assertRaises(ValueError):
+                fleet.bind_selection(dict(compiled, **{key:{}}), inv, read("dependencies"))
         self.assertEqual(set(compiled["order"]), set(graph))
         self.assertEqual({k:v["method"] for k,v in compiled["claims"].items()}, methods)
         self.dev.obs["blockdevices"].pop(1)
