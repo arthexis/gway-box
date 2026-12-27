@@ -1,0 +1,19 @@
+name: OCPP owner profile laboratory
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  owner-round-trip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/ocpp-csms
+          ref: faf50593118ce395b34b606ee295e0ecc303abbd
+          path: upstream
+          persist-credentials: false
+      - run: PYTHONPATH=upstream/src python3 -B tests/integration/ocpp_profile.py -v
