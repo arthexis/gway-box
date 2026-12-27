@@ -42,6 +42,9 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
                              "protected_mounts inventory_sha256 enrollment exclusions stage"
                              + (" direct" if "direct" in profile else "")
                              + (" node_profile_sha256" if "node_profile_sha256" in profile else ""))
+    if "node_profile_sha256" in profile:
+        require(type(profile["node_profile_sha256"]) is str and
+                re.fullmatch("[0-9a-f]{64}",profile["node_profile_sha256"]), "invalid node pin")
     if "direct" in profile:
         direct = profile["direct"]
         contract.fields(direct, "scope base_capture_sha256 paths")
@@ -471,7 +474,7 @@ def verify_choices(raw, plan, profile):
     excluded = {k:("excluded" if r["choice"]=="exclude" else "regenerable")
                 for k,r in rows.items() if r["choice"] in ("exclude","regenerable")}
     ensure(selected==plan["claims"] and excluded==profile["exclusions"],"node-selection-changed")
-    ensure(not any(r["choice"]=="pending" and r["present"] for r in rows.values()),
+    ensure(not any(r["choice"]=="pending" for r in rows.values()),
            "unreviewed-local-resources")
 
 

@@ -5,10 +5,10 @@ Use box_profile_tools=true to include them on gway-001. Installation never creat
 a profile, starts a timer or authorizes a medium. Run the following as local root.
 
 ```
-gway-box profile init -j
-gway-box profile init --include boot-root --exclude cache -j
-gway-box profile init --include boot-root --exclude cache --apply REVIEWED_PROPOSAL_SHA256
-gway-box profile update -M -j
+/usr/bin/python3 -IB /opt/gway-box/scripts/gway-box.py profile init -j
+/usr/bin/python3 -IB /opt/gway-box/scripts/gway-box.py profile init --include boot-root --exclude cache -j
+/usr/bin/python3 -IB /opt/gway-box/scripts/gway-box.py profile init --include boot-root --exclude cache --apply REVIEWED_PROPOSAL_SHA256
+/usr/bin/python3 -IB /opt/gway-box/scripts/gway-box.py profile update -M -j
 ```
 
 Use only resource names shown by the first preview. Repeat the exact reviewed
@@ -31,7 +31,7 @@ The private /etc/gway-box/node-profile.json is the durable decision set.
 Applying it invalidates incompatible execution releases. Bind node_profile_sha256
 in the separately approved fleet/profile.json and regenerate its release pin.
 The writer checks exact selected claims and dispositions and rejects unresolved
-present resources. Keep declarations distinct from operational provider packages.
+resources even if they were absent during discovery. Keep declarations distinct from operational provider packages.
 An approved profile alone cannot authorize a backup.
 
 For legacy migration, provision the private, root-only dispatch copy as

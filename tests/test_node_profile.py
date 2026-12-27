@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,15 @@ class NodeProfile(unittest.TestCase):
         (self.root/"etc/machine-id").write_text("a"*32)
         self.medium = self.root/"target"
         self.medium.write_bytes(b"unchanged")
+        self.runtime = self.root/"opt/gway-box"
+        files = json.loads(subprocess.check_output([
+            sys.executable,"-IB",str(ROOT/"scripts/check-timer-install-target.py"),
+            "--recovery-runtime-only","--stage-root",str(self.root),"--profile-tools"]))
+        for relative in files:
+            target = self.runtime/relative
+            target.parent.mkdir(exist_ok=True,parents=True)
+            shutil.copyfile(ROOT/relative,target)
+        self.assertFalse(self.profile.exists())
         self.medium_stat = self.medium.stat()
         (self.root/"var/lib").mkdir(parents=True)
 
@@ -51,7 +61,7 @@ class NodeProfile(unittest.TestCase):
         return path, marker
 
     def invoke(self,*args,rc=0):
-        p = subprocess.run([sys.executable,"-IB","-c",RUN,str(ROOT/"scripts/gway-box.py"),
+        p = subprocess.run([sys.executable,"-IB","-c",RUN,str(self.runtime/"scripts/gway-box.py"),
                             str(self.root),*args],capture_output=True,text=True,timeout=15)
         self.assertEqual(p.returncode,rc,p.stderr+p.stdout)
         self.assertEqual(self.medium.read_bytes(),b"unchanged")
@@ -133,3 +143,29 @@ class NodeProfile(unittest.TestCase):
         self.assertEqual({k for k,r in rows.items() if r["choice"]=="include"},
                          {key for g in inventory["groups"] for key in g["members"]})
         self.assertEqual(source.read_bytes(),raw)
+
+    def test_writer_selection(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fleet",self.runtime/"scripts/recovery-fleet.py")
+        fleet = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fleet)
+        _, marker = self.provider("meter","events")
+        marker.unlink()
+        plan = dict(box_id="gway-004",claims={"boot-root":dict(owner="system-rebuild",method="stable-tree")})
+        def binding():
+            data = self.profile.read_bytes()
+            return data,dict(node_profile_sha256=hashlib.sha256(data).hexdigest(),
+                             machine_sha256=json.loads(data)["machine_sha256"],exclusions={})
+        self.approve("init","--include","boot-root")
+        raw, profile = binding()
+        marker.touch()
+        with self.assertRaisesRegex(ValueError,"unreviewed-local-resources"):
+            fleet.verify_choices(raw,plan,profile)
+        self.approve("update","--exclude","events")
+        raw, new = binding()
+        with self.assertRaisesRegex(ValueError,"node-profile-changed"):
+            fleet.verify_choices(raw,plan,profile)
+        with self.assertRaisesRegex(ValueError,"node-selection-changed"):
+            fleet.verify_choices(raw,plan,new)
+        new["exclusions"]["events"]="excluded"
+        fleet.verify_choices(raw,plan,new)
