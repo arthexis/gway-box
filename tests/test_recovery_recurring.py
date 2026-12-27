@@ -213,7 +213,7 @@ class RecurringTests(unittest.TestCase):
                 attempt.check()
 
     def test_upgrade_recurring_preserves_scope_and_history(self):
-        old = site_source()
+        old = self.site
         for _, before, after in migration.RULES:
             old = old.replace(before.encode(), after.encode())
         doc = json.loads(self.raw)
@@ -349,7 +349,7 @@ def exports():
                 disposition(reviewed)
 
     def test_upgrade_measured_client_proof_uses_anchored_reader(self):
-        old = self.site
+        old = site_source()
         for _, before, after in migration.RULES:
             if before.startswith("need("):
                 old = old.replace(before.encode(), after.encode())
