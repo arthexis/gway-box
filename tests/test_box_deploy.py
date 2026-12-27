@@ -36,7 +36,12 @@ class InactiveBox(unittest.TestCase):
         with patch.dict(globals_, __file__=str(app["RUNNER"]), trusted=Mock(), install=Mock()), \
                 patch("socket.gethostname", return_value="gway-001"), \
                 patch.object(Path, "cwd", return_value=app["ROOT"]), \
-                patch("os.geteuid", return_value=1000), patch("subprocess.run") as run:
+                patch("os.geteuid", return_value=1000), patch("subprocess.run") as run, \
+                patch("pwd.getpwuid") as account:
+            account.return_value.pw_name = "arthe"
+            self.assertEqual(main([]), 3)
+            run.assert_not_called()
+            account.return_value.pw_name = "gway-box-deploy"
             run.return_value.returncode = 1
             self.assertEqual(main([]), 1)
             self.assertEqual(run.call_args.args[0], ["/usr/bin/sudo", "-n", "--", str(app["RUNNER"])])
@@ -73,9 +78,31 @@ class InactiveBox(unittest.TestCase):
         output.seek(0)
         with tarfile.open(fileobj=output) as archive:
             names = archive.getnames()
-            self.assertEqual(len(names), 42)
+            self.assertEqual(len(names), 43)
             root = str(app["ROOT"]).lstrip("/")
-            self.assertEqual(set(names), {"review/box.json", root + "/box-deploy"} |
+            self.assertEqual(set(names), {"review/box.json", "review/gway-box-deploy", root + "/box-deploy"} |
                              {root + "/source/" + name for name in app["PINS"]})
             self.assertEqual(json.load(archive.extractfile("review/box.json")), app["declaration"]())
             self.assertEqual(archive.getmember(root + "/box-deploy").mode, 0o755)
+
+            import hashlib
+            digest = hashlib.sha256(archive.extractfile(root + "/box-deploy").read()).hexdigest()
+            self.assertEqual(archive.extractfile("review/gway-box-deploy").read().decode(),
+                             f'gway-box-deploy gway-001 = (root:root) CWD=/{root} NOPASSWD: NOSETENV: sha256:{digest} /{root}/box-deploy ""\n')
+
+            visudo = Path("/usr/sbin/visudo")
+            if visudo.is_file():
+                subprocess.run([str(visudo), "-c", "-f", "-"], check=True,
+                               input=archive.extractfile("review/gway-box-deploy").read())
+
+    def test_sudo_descriptor_only_for_same_installed_inode(self):
+        with patch.dict(globals_, __file__="/dev/fd/9", trusted=Mock(), install=Mock()), \
+                patch("socket.gethostname", return_value="gway-001"), \
+                patch.object(Path, "cwd", return_value=app["ROOT"]), \
+                patch("os.geteuid", return_value=0), patch("os.getegid", return_value=0), \
+                patch.object(Path, "samefile", return_value=False) as same:
+            self.assertEqual(main([]), 2)
+            globals_["install"].assert_not_called()
+            same.return_value = True
+            self.assertEqual(main([]), 0)
+            globals_["install"].assert_called_once_with()
