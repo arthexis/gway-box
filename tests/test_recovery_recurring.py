@@ -120,6 +120,99 @@ class RecurringTests(unittest.TestCase):
     def attempt(self):
         return installed.Attempt(self.document, self.pin, "manual")
 
+
+    def pilot_grant(self):
+        now = int(installed.time.time())
+        self.record.update(modes=["manual"], single_use=installed.PILOT,
+                           selection_sha256=self.document["template"]["review"]["selection_sha256"],
+                           valid_from=now-1, valid_until=now+86300)
+
+    def test_one_shot_is_not_a_general_grant(self):
+        with self.assertRaises(ValueError):
+            installed.Attempt(self.document, self.pin, "manual", pilot=True)
+        self.pilot_grant()
+        with self.assertRaises(ValueError):
+            self.attempt()
+        attempt = installed.Attempt(self.document, self.pin, "manual", pilot=True)
+        self.assertTrue(attempt.check())
+        with patch.dict(self.record, enabled=False), self.assertRaises(ValueError):
+            attempt.check()
+        for changed in (dict(valid_until=1), dict(single_use="other"),
+                        dict(selection_sha256="0"*64), dict(modes=["manual", "scheduled"]),
+                        dict(erase_enrollment_sha256="0"*64)):
+            with patch.dict(self.record, changed), self.assertRaises(ValueError):
+                installed.Attempt(self.document, self.pin, "manual", pilot=True)
+
+    def test_one_shot_consumed_before_effect_and_no_replay_after_failure(self):
+        self.pilot_grant()
+        def effect(*args, **kw):
+            self.assertTrue((self.directory / "consumed.json").is_file())
+            raise ValueError("synthetic-private-cause")
+        with patch.object(installed, "PILOT_STATE", self.directory), \
+             patch.object(installed, "datetime", wraps=datetime) as clock, \
+             patch.object(installed, "_dispatch", side_effect=effect) as execute:
+            clock.now.return_value = self.now
+            for error in (ValueError, FileExistsError):
+                attempt = installed.Attempt(self.document, self.pin, "manual", pilot=True)
+                with self.assertRaises(error):
+                    installed._run_bound(self.document, self.policy, b"", self.pin,
+                                         "manual", pilot=attempt)
+                self.assertTrue(attempt.closed)
+            execute.assert_called_once()
+            terminal = (self.directory / "terminal.json").read_text()
+            self.assertNotIn("synthetic-private", terminal)
+            self.assertEqual(json.loads(terminal)["request_id"],
+                             json.loads((self.directory / "consumed.json").read_bytes())["request_id"])
+
+    def test_fixed_system_and_archive_scope(self):
+        rows = [{"id": key} for key in sorted(installed.PILOT_RESOURCES - {"kindle-state"})]
+        rows.append({"id": "kindle-state", "kindle_disposition": "archive-only-v1"})
+        bundle = dict(review=dict(box_id="gway-001", disposable_target=True),
+                      custody=dict(prior_format="disposable-target-v1"),
+                      selection=dict(bindings=rows), plan=dict(base_capture={}))
+        def check():
+            installed._pilot_selection(bundle, dict(selection_sha256=installed.digest(bundle["selection"])))
+        check()
+        with patch.dict(rows[-1], kindle_disposition="replay"), self.assertRaises(ValueError):
+            check()
+        rows.pop(0)
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_one_shot_media_binding_and_busy_host(self):
+        import test_recovery_media as hardware
+        view = hardware.MediaTests()
+        view.setUp()
+        root, unlock, disk = view.obs["blockdevices"]
+        root["size"] = 128177930240
+        root["children"][0].update(size=127632670720, partuuid="23ffbfb1f6545740")
+        root["children"].append(hardware.device("/dev/mmcblk0p1", "179:1", kind="part",
+            size=536870912, mountpoints=["/boot/firmware"], partuuid="020f0ebc4343f619"))
+        unlock.update(size=8086618112, serial="644a9a1071878326")
+        disk.update(size=125069950976, serial="ae848fc5b34e3f9b")
+        disk["children"][0].update(size=536870912, partuuid="01f540d8fb73809d", uuid="abc7763ad1cc66b6")
+        disk["children"][1].update(size=124524691456, partuuid="e5dafa9824e96f06", uuid="d0aa4c948e2b029d")
+        matched = dict(device="/dev/sdb", protected_devices={"/mnt/bastion-unlock": {"disk": "/dev/sda"}})
+        with patch.object(installed, "_pilot_hash", side_effect=lambda value: value):
+            installed._pilot_target(matched, view.obs)
+            for item, change in ((disk, dict(size=8086618112)), (matched, dict(device="/dev/sda")),
+                                 (disk["children"][0], dict(uuid="different-card")),
+                                 (root["children"][0], dict(mountpoints=[None]))):
+                with patch.dict(item, change), self.assertRaises(ValueError):
+                    installed._pilot_target(matched, view.obs)
+        with patch.object(installed.subprocess, "check_output", side_effect=[b"[]", b"Runner.Worker\n"]), \
+             self.assertRaises(ValueError):
+            installed._pilot_idle()
+
+    def test_manual_unit_has_no_schedule_or_argument_channel(self):
+        path = Path(__file__).resolve().parents[1] / "packaging/systemd/gway-box-owner-once.service"
+        unit = path.read_text()
+        self.assertIn("ConditionHost=gway-001", unit)
+        self.assertIn("Restart=no", unit)
+        self.assertNotIn("[Install]", unit)
+        self.assertEqual([line for line in unit.splitlines() if line.startswith("Exec")],
+                         ["ExecStart=/usr/bin/python3 -IB /opt/gway-box/scripts/recovery-installed.py --owner-once"])
+
     def test_archive_migration_changes_only_reviewed_destination(self):
         prefix=b"class Owner:\n    def prepare_archive_installation(self,root,limit,guard):\n        "
         suffix=b"\n        return guard()\n"
