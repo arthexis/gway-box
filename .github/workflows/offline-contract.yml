@@ -16,32 +16,6 @@ jobs:
         env:
           BOX_CODEX_FIXTURE_OUTPUT: ${{ runner.temp }}/box-codex-fixture-evidence
         run: python3 -B tests/integration/ci_timing.py suite --label unit --output "$RUNNER_TEMP/box-unit-timing.json"
-      - name: Check out the pinned inactive Box inputs for offline package verification
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 1242f787b00f6fbc4886d788c60d927ca5112244
-          path: acquisition/box-inactive
-          persist-credentials: false
-      - name: Verify inactive candidate and parse the isolated operator rule without installing it
-        run: |
-          set -eu
-          python3 -IB - <<'PY'
-          import hashlib, io, json, pathlib, runpy, subprocess, tarfile
-          build = runpy.run_path("packaging/build-box-deploy.py")["build"]
-          data = io.BytesIO()
-          build(pathlib.Path("acquisition/box-inactive"), data)
-          print("review package sha256", hashlib.sha256(data.getvalue()).hexdigest())
-          data.seek(0)
-          with tarfile.open(fileobj=data) as tar:
-              assert len(tar.getmembers()) == 43
-              manifest = json.load(tar.extractfile("review/box.json"))
-              runner = manifest["deployment"]["runner"]
-              digest = hashlib.sha256(tar.extractfile(runner.lstrip("/")).read()).hexdigest()
-              print("runner sha256", digest)
-              rule = tar.extractfile("review/gway-box-deploy").read()
-              assert rule.endswith(f'sha256:{digest} {runner} ""\n'.encode())
-              subprocess.run(["/usr/sbin/visudo", "-c", "-f", "-"], input=rule, check=True)
-          PY
       - name: Retain unit timing evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -431,3 +405,39 @@ jobs:
             ${{ runner.temp }}/box-codex-cache.json
           if-no-files-found: warn
           retention-days: 30
+
+  box-operator-policy:
+    if: github.event_name == 'pull_request'
+    # The reference sudo implementation supports command digests. The
+    # ubuntu-26.04 sudo-rs parser explicitly rejects them. Never strip pins.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out the pinned inactive Box inputs for offline package verification
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1242f787b00f6fbc4886d788c60d927ca5112244
+          path: acquisition/box-inactive
+          persist-credentials: false
+      - name: Verify inactive candidate and parse the isolated operator rule without installing it
+        run: |
+          set -eu
+          python3 -IB - <<'PY'
+          import hashlib, io, json, pathlib, runpy, subprocess, tarfile
+          build = runpy.run_path("packaging/build-box-deploy.py")["build"]
+          data = io.BytesIO()
+          build(pathlib.Path("acquisition/box-inactive"), data)
+          print("review package sha256", hashlib.sha256(data.getvalue()).hexdigest())
+          data.seek(0)
+          with tarfile.open(fileobj=data) as tar:
+              assert len(tar.getmembers()) == 43
+              manifest = json.load(tar.extractfile("review/box.json"))
+              runner = manifest["deployment"]["runner"]
+              digest = hashlib.sha256(tar.extractfile(runner.lstrip("/")).read()).hexdigest()
+              print("runner sha256", digest)
+              rule = tar.extractfile("review/gway-box-deploy").read()
+              assert rule.endswith(f'sha256:{digest} {runner} ""\n'.encode())
+              subprocess.run(["/usr/sbin/visudo", "-c", "-f", "-"], input=rule, check=True)
+          PY
