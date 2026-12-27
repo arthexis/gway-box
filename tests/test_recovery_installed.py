@@ -645,18 +645,19 @@ class AdmissionReceipts(unittest.TestCase):
         c = installed.coordinator
         budget = Mock()
         cold = c.system.SwapReadDeferred("swap reads exceed reviewed bound")
-        options = dict(clock=lambda: 1, sleep=Mock(), binding=(1, 2))
+        now=[1.0]
+        options = dict(clock=lambda: now[0], sleep=lambda n:now.__setitem__(0,now[0]+n), binding=(1, 2))
         budget.observe.side_effect = [cold, {"resource_pressure_clear": True}]
-        self.assertTrue(c._admission_sample(budget, ".", 20, **options)["resource_pressure_clear"])
+        self.assertTrue(c._paced_sample(budget, ".", 9, lambda:None, **options)["resource_pressure_clear"])
         self.assertEqual(budget.observe.call_count, 2)
         budget.observe.reset_mock()
         budget.observe.side_effect = cold
         with self.assertRaises(c.system.SwapReadDeferred):
-            c._admission_sample(budget, ".", 20, **options)
+            c._paced_sample(budget, ".", 9, lambda:None, **options)
         self.assertEqual(budget.observe.call_count, 3)
         budget.observe.reset_mock()
         with self.assertRaises(c.system.SwapReadDeferred):
-            c._admission_sample(budget, ".", 2, **options)
+            c._paced_sample(budget, ".", 6, lambda:None, **options)
         budget.observe.assert_called_once_with(".", binding=(1, 2))
 
 

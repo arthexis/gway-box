@@ -139,40 +139,23 @@ def restoration_binding(review, dispatch_sha256):
             "review_sha256":digest(review),"owner_runtime_sha256":review["owner_runtime_sha256"]}
 
 
-def _admission_sample(budget, workspace, deadline, *, clock=time.monotonic,
-                      sleep=time.sleep, **options):
-    """A read from swap may warm a cold process. Require a fresh clean window.
-
-    Never repeat a capture or an effect. Preserve the previous sample so the
-    guard still checks continuity across the gap before measuring again.
-    """
-    for attempt in range(3):
-        try:
-            result = budget.observe(workspace, **options)
-        except system.SwapReadDeferred:
-            if attempt == 2 or clock() + 2.5 >= deadline:
-                raise
-            sleep(0.25)
-            continue
-        if clock() >= deadline:
-            raise Deferred("reviewed run window ended")
-        return result
-
-
 def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, progress=None, clock=time.monotonic,
                   sleep=time.sleep, **options):
     """Back off at a safe checkpoint. Never re-enter an effect or renew the deadline."""
     delay = 1.0
+    waited = False
     while True:
         try:
             measured = budget.observe(directory, **options)
-        except system.LoadPressure:
+        except system.LoadPressure as exc:
             if pause is not None:
                 pause()
             if clock() + delay + 2.1 >= deadline:
                 raise
+            waited = True
             if progress is not None:
                 progress.pacing_waits = min(999999, getattr(progress, "pacing_waits", 0) + 1)
+                progress.waiting(system.pressure_sample(exc), delay)
             sleep(delay)
             revalidate()
             if clock() >= deadline:
@@ -181,36 +164,24 @@ def _paced_sample(budget, directory, deadline, revalidate, *, pause=None, progre
         else:
             if clock() >= deadline:
                 raise Deferred("reviewed run window ended")
+            if waited and progress is not None:
+                progress.resumed()
             return measured
 
 
-def _initial_budget(budget, workspace, *, deadline, window_open,
+def _initial_budget(budget, workspace, *, deadline, window_open, progress=None,
                     clock=time.monotonic, sleep=time.sleep):
-    """Wait for transient aggregate CPU or isolated swap reads, before any owner/media effects.
-
-    Keep the original reviewed deadline and all other budget checks; no
-    alternative pressure policy, threshold changes, or retry of a run.
-    """
-    cutoff = min(deadline, clock() + 30)
-    waited = False
-    while True:
+    """Wait only on measured pressure. No work or authority is replayed."""
+    def validate():
         if not window_open() or clock() >= deadline:
             raise Deferred("reviewed run window ended")
-        try:
-            result = _admission_sample(budget, workspace, cutoff, clock=clock, sleep=sleep, initial=True)
-        except system.AggregateCPUDeferred:
-            # Two seconds plus the full measured sample (including both
-            # bounded snapshot reads) must fit in the remaining interval.
-            if clock() + 4.1 >= cutoff:
-                raise
-            waited = True
-            sleep(2)
-            continue
-        if not window_open() or clock() >= deadline:
-            raise Deferred("reviewed run window ended")
-        if waited and clock() >= cutoff:
-            raise system.AggregateCPUDeferred("aggregate CPU wait expired")
-        return result
+    validate()
+    info = Path(workspace).lstat()
+    binding = (info.st_dev, info.st_ino)
+    result = _paced_sample(budget,workspace,deadline,validate,progress=progress,binding=binding,
+                           clock=clock,sleep=sleep,initial=True)
+    validate()
+    return result
 
 
 def _execute(**kwargs):
@@ -357,7 +328,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     ledger.require_available(request)  # Read-only: never announce a replay.
     episode.start(review, initial_phase="admission")
     budget=budget_factory(**review["budget"])
-    initial=_initial_budget(budget,workspace,deadline=deadline,
+    initial=_initial_budget(budget,workspace,deadline=deadline,progress=episode,
                             window_open=lambda: opening<=datetime.now(timezone.utc)<closing)
     if any(initial.get(k) is not True for k in ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")):
         raise Deferred("initial staging capacity not verified")
@@ -367,7 +338,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                "enrollment_sha256":exact["enrollment_sha256"],"prior_generation_sha256":review["prior_generation_sha256"]}
     with package_scope() as packages, root_scope(MappingProxyType(root_pins)) as root, ExitStack() as direct_scope:
         pause_copy = None
-        started = False
+        device_pins = None
         in_group = False
         def authority():
             supervisor.remaining(deadline)
@@ -377,14 +348,13 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             return _proof(root,root_pins,root_flags)
 
         def measure(path, on_resume=None, **options):
-            if not started:
-                return _admission_sample(budget,path,deadline,**options)
             # A provider scope may have stopped services. Do not hold it
             # through a long wait: unwind through its restoration guard.
             limit = min(deadline,time.monotonic()+6) if in_group else deadline
             def revalidate():
                 fresh = authority()
-                stable_evidence(fresh)
+                if device_pins is not None:
+                    stable_evidence(fresh)
                 if on_resume is not None:
                     on_resume(fresh)
             return _paced_sample(budget,path,limit,revalidate,pause=pause_copy,progress=episode,**options)
@@ -393,6 +363,10 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             value=authority()
             def update(fresh):
                 nonlocal value
+                if any(value.get(k)!=fresh.get(k) for k in (
+                        "target_device_number","partition_device_numbers",
+                        "protected_device_numbers","prior_device_number")):
+                    raise Deferred("prior generation binding changed")
                 value=fresh
             measured=measure(workspace,update,binding=workspace_binding)
             if any(measured.get(k) is not True for k in ("resource_pressure_clear","private_staging_storage_verified")):
@@ -436,7 +410,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         if autonomous:
             direct_scope.enter_context(_private_base_writer(base_root.parent))
             ledger.require_available(request)
-            started = True
             episode.phase("base")
             generation_review,_,_,_=assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
             spec=plan["base_capture"]
@@ -467,6 +440,24 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                     return base_guard()
                 finally:
                     pause_copy = None
+            missing_count = 0
+            def record_missing(relative):
+                nonlocal missing_count
+                if missing_count>=16:
+                    return
+                # Bounded private evidence only. Never send paths to notices.
+                info=workspace.lstat()
+                if (info.st_dev,info.st_ino)!=workspace_binding:
+                    raise Deferred("private staging binding changed")
+                supervisor.private_directory(workspace)
+                missing_count+=1
+                raw=os.fsencode("/"+relative.as_posix())
+                entry={"request_id":request,"phase":"base","errno":2,
+                       "path_sha256":hashlib.sha256(raw).hexdigest()}
+                if len(raw)<=4096:
+                    entry["path"]=os.fsdecode(raw)
+                supervisor.write_receipt(workspace,f"missing-{request}-{missing_count}.json",entry)
+            base_guard.record_missing = record_missing
             base_guard.copy_guard = copy_guard
             selected_sqlite=assembly.base_capture.selected_databases(bindings)
             ledger.require_available(request)
@@ -523,7 +514,6 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
             raise Deferred("staging generation projection unavailable")
         unmounted()
         ledger.require_available(request)
-        started = True
         token=ledger.reserve(request,"maintenance")
         attempt=workspace/("attempt-"+request)
         attempt.mkdir(mode=0o700)
