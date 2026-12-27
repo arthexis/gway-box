@@ -70,3 +70,9 @@ The Box owner must publish review/box.json atomically as root-owned
 conditions hold. Check discovery and preview for the exact revision before
 any invocation. Keep the declaration absent if configuration is incomplete.
 No use of a shared shell, no timer changes and no media operations.
+
+Compatibility requirement: the target policy parser and executor must support
+command digests and CWD. Ubuntu 26.04's sudo-rs parser rejected the digest
+in testing. Keep those hosts ineligible. CI exercises the actual packaged
+rule with reference sudo on Ubuntu 24.04. Verify the active host parser
+independently before provisioning. Never remove the digest for compatibility.
