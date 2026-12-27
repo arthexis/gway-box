@@ -768,6 +768,29 @@ class GroupTests(unittest.TestCase):
             self.assertEqual(src.read_bytes(), b"unfinished upload bytes, not a receipt")
             self.verify_assembly(self.archive_masks)
 
+    def test_disposable_archive_only_accepts_owner_verified_assembly(self):
+        self.archive_fixture()
+        self.bundle["review"].update(disposable_target=True,single_reader=True,prior_generation_sha256=None)
+        self.bundle["plan"]={"base_capture":{}}
+        target=self.base/"assembly/root"
+        target.mkdir(parents=True)
+        self.build()
+        name="kindle-replay"
+        pins=principal._owner_pins(self.bundle,name,runtime)
+        self.archive_prepare=True
+        with self.guards[name][0](pins,self.deadline) as owner:
+            def guard():return True
+            for path in (self.source,target):
+                with self.assertRaises(ValueError):
+                    owner.prepare_archive_base(path,self.deadline,guard)
+            guard.archive_mount=lambda path:False
+            with self.assertRaises(ValueError):
+                owner.prepare_archive_base(target,self.deadline,guard)
+            guard.archive_mount=lambda path:path==target
+            self.assertTrue(owner.prepare_archive_base(target,self.deadline,guard))
+            with self.assertRaises(ValueError):
+                owner.prepare_archive_base(self.source,self.deadline,guard)
+
     def test_autonomous_archive_preparation_uses_held_owner_and_exact_path(self):
         self.archive_fixture()
         target=self.workspace/"private-root"

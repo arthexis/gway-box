@@ -16,7 +16,7 @@ encode = c.runtime.supervisor.canonical_json
 A, B = fixtures.A, fixtures.B
 
 
-def site_source():
+def site_source(*, archive_install=False):
     ordinary = """
     def validate_identity():
         for name, x in cfg['executables'].items():
@@ -48,6 +48,8 @@ def site_source():
     def archive_boundary_recheck(self):
         need(self.active and config['valid_from'] <= time.time() < config['valid_until'])
 """
+    if archive_install:
+        archive += "    def prepare_archive_installation(self,root,limit,guard):\n        "+migration.ARCHIVE_BASE+"\n"
     return "".join(f"def _box_group_{i}(bundle, *, group):"+(ordinary if i < 8 else archive)
                    for i in range(9)).encode()
 
@@ -61,7 +63,7 @@ class RecurringTests(unittest.TestCase):
         self.now = fixture.now.replace(hour=18)
         data = fixture.data
         self.policy = data["policy"]
-        self.site = site_source()
+        self.site = site_source(archive_install=True)
         fixture.review["site_sha256"] = c.raw_hash(self.site)
         approval = json.loads(data["approval"])
         members = {r["id"]: r["members"] for r in c.source_inputs()[0]["groups"]}
@@ -89,6 +91,7 @@ class RecurringTests(unittest.TestCase):
         result = migration.migrate(self.directory, self.old, self.modes, True)
         self.pin = result["dispatch_sha256"]
         pair = json.loads((self.directory/"recurring.draft.json").read_bytes())
+        self.draft_site = pair["site.py"].encode()
         self.raw = pair["recovery-dispatch.json"].encode()
         self.document = json.loads(self.raw)
         self.record = dict(schema_version=1, dispatch_sha256=self.pin, enabled=True,
@@ -117,8 +120,32 @@ class RecurringTests(unittest.TestCase):
     def attempt(self):
         return installed.Attempt(self.document, self.pin, "manual")
 
+    def test_archive_migration_changes_only_reviewed_destination(self):
+        prefix=b"class Owner:\n    def prepare_archive_installation(self,root,limit,guard):\n        "
+        suffix=b"\n        return guard()\n"
+        raw=prefix+migration.ARCHIVE_BASE.encode()+suffix
+        result=migration.migrate_archive_mount(raw)
+        self.assertTrue(result.startswith(prefix) and result.endswith(suffix))
+        self.assertIn(migration.ARCHIVE_BASE.encode(),result)
+        def need(value):
+            if not value:raise ValueError("fixture refused")
+        env=dict(bundle={"review":{"disposable_target":True}},need=need)
+        exec(result,env)
+        owner=env["Owner"]()
+        def guard():return True
+        guard.archive_mount=lambda root:root=="authorized"
+        self.assertTrue(owner.prepare_archive_installation("authorized",1,guard))
+        with self.assertRaises(ValueError):
+            owner.prepare_archive_installation("source",1,guard)
+        for invalid in (result,raw+raw,raw.replace(b"not root.is_mount()",b"True")):
+            with self.assertRaises(ValueError):
+                migration.migrate_archive_mount(invalid)
+
     def test_preserve_private_history_and_reject_drift(self):
         self.assertEqual(self.pin, migration.migrate(self.directory, self.old, self.modes)["dispatch_sha256"])
+        self.assertIn(b"guard.archive_mount(root)", self.draft_site)
+        self.assertEqual(self.document["template"]["provider_components"]["site"], c.raw_hash(self.draft_site))
+        self.assertEqual(migration.migrate_archive_mount(self.draft_site, refresh=True), self.draft_site)
         self.assertEqual(self.document["template"]["approval"], self.bundle["approval"])
         self.assertEqual((self.directory/"site.py").read_bytes(), self.site)
         self.assertEqual(migration.migrate_site(self.site).count(b"receipt['valid_until']"), 8)
@@ -201,7 +228,7 @@ class RecurringTests(unittest.TestCase):
         draft = json.loads((self.directory/"recurring.draft.json").read_bytes())
         updated = json.loads(draft["recovery-dispatch.json"])
         self.assertEqual(updated, dict(self.document, legacy_dispatch_sha256=pin))
-        self.assertEqual(draft["site.py"].encode(), migration.migrate_site(self.site))
+        self.assertEqual(draft["site.py"].encode(), migration.migrate_archive_mount(migration.migrate_site(self.site)))
         self.assertEqual((self.directory/"dispatch.json").read_bytes(), encode(doc))
         self.assertEqual((self.directory/"site.py").read_bytes(), old)
         self.save("site.py", old+b"# tampered")
@@ -322,14 +349,14 @@ def exports():
                 disposition(reviewed)
 
     def test_upgrade_measured_client_proof_uses_anchored_reader(self):
-        old = self.site
+        old = site_source()
         for _, before, after in migration.RULES:
             if before.startswith("need("):
                 old = old.replace(before.encode(), after.encode())
         for _, before, after in migration.RESOURCE_RULES:
             old = old.replace(before.encode(), after.encode())
         upgraded = migration.migrate_site(old, recurring=True)
-        self.assertEqual(upgraded, migration.migrate_site(self.site))
+        self.assertEqual(upgraded, migration.migrate_site(site_source()))
         self.assertNotIn(b".resolve(", upgraded)
         self.assertNotIn(b"sha(restored", upgraded)
 
