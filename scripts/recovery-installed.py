@@ -1041,7 +1041,7 @@ class Attempt:
             require(gate["eligible"], "outside-window")
             request = hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]
         else:
-            request = secrets.token_hex(16)
+            request = self.claimed_request if self.pilot else secrets.token_hex(16)
         review["request_id"] = request
         _gate(self.bundle, policy_raw, self.mode, now)
         plan = self.bundle["plan"]
@@ -1411,9 +1411,9 @@ def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from=None,*,pilot=
     if bundle["schema_version"]==3:
         attempt=pilot if pilot is not None else Attempt(bundle,pin,mode)
         try:
-            current=attempt.derive(policy_raw,datetime.now(timezone.utc))
             if pilot is not None:
-                _pilot_claim(attempt, current["review"]["request_id"])
+                _pilot_claim(attempt, secrets.token_hex(16))
+            current=attempt.derive(policy_raw,datetime.now(timezone.utc))
 
             def execute(**options):
                 attempt.check()
@@ -1423,9 +1423,12 @@ def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from=None,*,pilot=
                     options["owner_target_check"] = _pilot_recheck
                 return coordinator.execute_recovery(**options, **({"resume_from":resume_from} if resume_from is not None else {}))
 
-            return _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
+            result = _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
                              slot_directory=OPPORTUNITIES,loader=partial(_provider,attempt=attempt),
                              execute=execute,legacy_check=lambda: attempt.check() and systemd.verify_legacy_inactive())
+            if pilot is not None:
+                require(result.get("request_id") == attempt.claimed_request, "run-authority-changed")
+            return result
         except Exception as exc:
             if pilot is not None and hasattr(attempt, "claimed_request"):
                 selected.supervisor.write_receipt(PILOT_STATE, "terminal.json",
