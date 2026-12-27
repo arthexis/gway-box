@@ -184,6 +184,14 @@ def _initial_budget(budget, workspace, *, deadline, window_open, progress=None,
     return result
 
 
+def transfer_contract(dispatch_sha256,review,plan,generation):
+    return digest(dict(pid_namespace=os.readlink("/proc/self/ns/pid"),boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            dispatch=dispatch_sha256,source=generation["source_identity"],
+            target=generation["candidate_identity"],spec=plan["base_capture"],mappings=plan["mappings"],
+            pins={k:review[k] for k in ("policy_sha256","owner_runtime_sha256","selection_sha256",
+                                        "enrollment_sha256","approval_sha256","inventory_sha256","dependencies_sha256")}))
+
+
 class Transfer:
     """One replaceable restart cursor under the private state-directory lock."""
 
@@ -269,11 +277,12 @@ class Transfer:
                 raise Deferred("transfer clock changed")
         row = dict(request=self.request, contract=self.contract, disk=self.disk,
                    pid=self.pid, start=self.start, end=self.end, phase=phase, reservation=self.reservation)
+        self.binding = digest(row)
         pending = self.path.with_suffix(".next")
         pending.unlink(missing_ok=True)
         fd = os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,"wb") as stream:
-            stream.write(supervisor.canonical_json(dict(cursor=row,seal=digest(row))))
+            stream.write(supervisor.canonical_json(dict(cursor=row,seal=self.binding)))
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(pending,self.path)
@@ -283,11 +292,17 @@ class Transfer:
 def _execute(**kwargs):
     if not kwargs.get("review",{}).get("disposable_target"):
         return _locked_execute(**kwargs)
-    state = supervisor.private_directory(kwargs["state"])
+    with transfer_lock(kwargs["state"]):
+        return _locked_execute(**kwargs)
+
+
+@contextmanager
+def transfer_lock(state):
+    state = supervisor.private_directory(state)
     fd = os.open(state, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return _locked_execute(**kwargs)
+        yield
     finally:
         os.close(fd)
 
@@ -443,12 +458,12 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     cursor = None
     if stream:
         generation, *_ = assembly.validate_plan(plan,enrollment=enrollment,request_id=request)
-        contract = digest(dict(pid_namespace=os.readlink("/proc/self/ns/pid"),boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            dispatch=dispatch_sha256,source=generation["source_identity"],
-            target=generation["candidate_identity"],spec=plan["base_capture"],mappings=plan["mappings"],
-            pins={k:review[k] for k in ("policy_sha256","owner_runtime_sha256","selection_sha256",
-                                        "enrollment_sha256","approval_sha256","inventory_sha256","dependencies_sha256")}))
+        contract = transfer_contract(dispatch_sha256,review,plan,generation)
         cursor = Transfer(state,resume_from,request,contract)
+        if resume_from:
+            prior_attempt = supervisor.private_directory(workspace/("attempt-"+resume_from))
+            if any(p.name.startswith("closed-") and p.suffix == ".json" for p in prior_attempt.iterdir()):
+                raise Deferred("finish closed copy publication first")
     def available():
         if cursor is None:
             ledger.require_available(request)
@@ -936,6 +951,9 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     if stream:
         # One private inode. Publish only after the ledger commit. A crash
         # between commit and publication can be resumed without media access.
+        # Bind the final status to this exact flush and lease, after all
+        # owners exited. A flush checkpoint alone cannot authorize completion.
+        outcome["closure_sha256"] = cursor.binding
         seal = digest(outcome)
         prepared = attempt/("closed-"+seal+".json")
         supervisor.write_receipt(attempt,prepared.name,outcome)

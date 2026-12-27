@@ -178,3 +178,69 @@ class ResumeTests(unittest.TestCase):
             self.assertFalse(checkpoint.exists())
             self.assertEqual(events,t.f.events)
             t.doCleanups()
+
+    def test_crash_after_durable_closure_before_journal_commit(self):
+        c = fixtures.c
+        runtime = installed.installed
+        cli = c.load("gway-box")
+        for mode in ("manual","scheduled"):
+            t = self.fixture()
+            state = t.f.w.state
+            payload = t.f.workspace/"fixture-input"
+            def crash(*_):
+                payload.write_text(json.dumps([t.bundle,t.pin]))
+                os._exit(74)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    with patch.object(c.journal.Journal,"finish",crash):
+                        t.run_live_cli(mode)
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]),74)
+            bundle,pin = json.loads(payload.read_text())
+            request = bundle["review"]["request_id"]
+            ledger = c.journal.Journal(state)
+            ledger.require_active_maintenance(request)
+            checkpoint, = t.f.workspace.glob("attempt-*/closed-*.json")
+            raw = checkpoint.read_bytes()
+            final = checkpoint.parent/"copy-status.json"
+            cursor = state/"transfer.json"
+            saved = cursor.read_bytes()
+            def invoke(code):
+                output = io.StringIO()
+                with patch.object(cli,"load_script",return_value=runtime), \
+                     patch.object(runtime,"_installed_inputs",return_value=(bundle,None,None)), \
+                     patch.object(runtime,"coordinator",c), \
+                     patch.object(c,"execute_recovery",side_effect=AssertionError("replayed")), \
+                     patch.object(c.card,"_syncfs",side_effect=AssertionError("media accessed")), \
+                     contextlib.redirect_stdout(output):
+                    actual = cli.main(["backup","resume-closed","--dispatch-sha256",pin,
+                                       "--request-id",request])
+                self.assertEqual(actual,code,output.getvalue())
+                return json.loads(output.getvalue())
+            with c.transfer_lock(state):
+                invoke(3)
+            record = json.loads(saved)
+            record["cursor"]["phase"] = "boot"
+            record["seal"] = c.digest(record["cursor"])
+            cursor.write_bytes(c.supervisor.canonical_json(record))
+            invoke(3)
+            cursor.write_bytes(saved)
+            invalid = dict(json.loads(raw),closure_sha256="0"*64)
+            wrong = checkpoint.with_name("closed-"+c.digest(invalid)+".json")
+            checkpoint.rename(wrong)
+            wrong.write_bytes(c.supervisor.canonical_json(invalid))
+            invoke(3)
+            ledger.require_active_maintenance(request)
+            self.assertFalse(final.exists())
+            wrong.rename(checkpoint)
+            checkpoint.write_bytes(raw)
+            first = invoke(0)
+            self.assertEqual(first,invoke(0))
+            self.assertEqual(first["status"],"copy-completed-pending-boot")
+            self.assertFalse(first["exhaustive_verified"])
+            self.assertEqual(ledger.history()[0]["state"],"completed")
+            self.assertEqual(final.read_bytes(),raw)
+            self.assertFalse(cursor.exists())
+            t.doCleanups()
