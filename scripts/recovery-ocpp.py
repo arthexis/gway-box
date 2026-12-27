@@ -14,16 +14,28 @@ def private(path):
     return path
 
 
+def isolated(capture, replay):
+    stage, target = private(capture), private(replay)
+    if (stage.is_relative_to(target) or target.is_relative_to(stage)
+            or os.path.samefile(stage,target)):
+        raise ValueError("separate staging and replay directories required")
+    return stage,target
+
+
 class Evidence:
     """One database snapshot via the installed CSMS owner. Never open the live DB."""
     def __init__(self, owner, restore_sqlite, storage, capture, replay, timeout):
         self.owner = owner
         self.restore_sqlite = restore_sqlite
         self.storage = storage
-        self.source = private(capture)/"csms.sqlite3"
-        self.target = private(replay)/"csms.sqlite3"
+        stage, target = isolated(capture,replay)
+        self.source = stage/"csms.sqlite3"
+        self.target = target/"csms.sqlite3"
+        if os.path.lexists(self.target):
+            raise FileExistsError("existing replay")
         self.timeout = timeout
         self.expected = None
+        self.restored = False
 
     def capture(self):
         proof = self.owner.snapshot_active_evidence(self.storage,self.source,timeout=self.timeout)
@@ -38,9 +50,10 @@ class Evidence:
             raise ValueError("wrong CSMS snapshot")
         self.owner.reconcile_snapshot(self.source,expected_sha256=pin,timeout=self.timeout)
         self.restore_sqlite(self.source,self.target,pin,timeout=self.timeout)
+        self.restored = True
 
     def verify(self):
-        if self.expected is None:
+        if not self.restored or self.expected is None:
             return False
         self.owner.reconcile_snapshot(self.target,expected_sha256=self.expected,timeout=self.timeout)
         return True
@@ -51,9 +64,11 @@ class Discovery:
     def __init__(self, owner, state, capture, replay):
         self.owner = owner
         self.state = Path(state)
-        self.stage = private(capture)
-        self.target = private(replay)
+        self.stage, self.target = isolated(capture,replay)
+        if os.path.lexists(owner.discovered_path(self.target)):
+            raise FileExistsError("existing replay")
         self.expected = None
+        self.restored = False
 
     def _read(self, directory):
         path = self.owner.discovered_path(directory)
@@ -82,6 +97,7 @@ class Discovery:
                 hashlib.sha256(self.owner.discovered_path(self.stage).read_bytes()).hexdigest()!=pin):
             raise ValueError("Discover capture changed")
         self.owner.persist_discovered(self.target,receipt)
+        self.restored = True
 
     def verify(self):
-        return self.expected is not None and self._read(self.target)==self.expected
+        return self.restored and self.expected is not None and self._read(self.target)==self.expected

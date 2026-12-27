@@ -31,6 +31,10 @@ class Laboratory(unittest.TestCase):
             stage, replay = root/"stage",root/"replay"
             stage.mkdir(mode=0o700)
             replay.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                adapter.Discovery(handoff,root,stage,stage)
+            with self.assertRaises(ValueError):
+                adapter.Evidence(backup,None,root,root,stage,30)
             storage = root/"storage"
             active = storage/"schemas"/str(backup.CURRENT_SCHEMA_VERSION)
             store = EventStore(active)
@@ -47,6 +51,7 @@ class Laboratory(unittest.TestCase):
                 transaction_id=transaction,meter_stop=100,timestamp="2026-12-16T00:01:00Z"))
             with self.assertRaises(ValueError):
                 db.restore("0"*64)
+            self.assertFalse(db.verify())
             db.restore(pin)
             self.assertTrue(db.verify())
             self.assertEqual(backup.reconcile_snapshot(db.target,expected_sha256=pin)
@@ -61,6 +66,7 @@ class Laboratory(unittest.TestCase):
             digest = discovery.capture()
             with self.assertRaises(ValueError):
                 discovery.restore("0"*64)
+            self.assertFalse(discovery.verify())
             discovery.restore(digest)
             self.assertTrue(discovery.verify())
             self.assertEqual(handoff.load_discovered(state),receipt)
