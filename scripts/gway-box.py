@@ -61,6 +61,8 @@ def main(argv=None):
                 signal.signal(sig, handler)
         print(json.dumps(result, sort_keys=True))
         return 0 if result["exhaustive_verified"] else 3
+    if args[:2] == ["backup", "profile"]:
+        return load_script("recovery-fleet.py").main(args[2:])
     if args[:2] == ["bundle", "build"]:
         return load_script("build-offline-bundle.py").main(args[2:])
     if args[:2] == ["bundle", "verify"]:
@@ -272,7 +274,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup resume-closed | backup verify-copy | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup audit | backup provenance | backup prepare-generation | backup verify-contract | backup status | backup history")
+        print("gway-box bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup profile | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup resume-closed | backup verify-copy | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup audit | backup provenance | backup prepare-generation | backup verify-contract | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2

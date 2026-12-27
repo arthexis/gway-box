@@ -1,0 +1,131 @@
+"""Offline compilation of a private, independently pinned node release."""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+discovery = load("recovery_discovery")
+media = load("recovery-media")
+contract = discovery.contract
+require = contract.require
+
+
+def decode(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=contract.unique)
+
+
+def read(root, name):
+    return discovery.read_file(root, name, discovery.MIB)
+
+
+def profile_plan(root, system, pin, mode, observation):
+    """Both descriptors are trusted directory roots. No live authorization."""
+    meta = os.fstat(root)
+    require(meta.st_uid == os.geteuid() and not meta.st_mode & 0o077, "private release required")
+    raw = read(root, "profile.json")
+    require(contract.digest(raw) == pin, "profile pin")
+    profile = decode(raw)
+    contract.fields(profile, "version box_id purpose modes machine_sha256 root_partuuid "
+                             "protected_mounts inventory_sha256 enrollment exclusions")
+    require(type(profile["version"]) is int and profile["version"] == 1, "profile version")
+    require(profile["purpose"] in ("operational-recovery", "full-archive", "clean-rebuild"),
+            "unknown purpose")
+    modes = contract.ids(profile["modes"])
+    require(mode in modes <= {"manual", "scheduled"}, "disabled mode")
+    node = profile["box_id"]
+    with discovery.directory(system, ["etc"]) as etc:
+        hostname = read(etc, "hostname").decode("ascii").strip().split(".")[0]
+        machine = read(etc, "machine-id").strip()
+        require(hostname == node and re.fullmatch(b"[0-9a-f]{32}", machine)
+                and machine != b"0"*32 and contract.digest(machine) == profile["machine_sha256"],
+                "foreign machine")
+    mounts = profile["protected_mounts"]
+    require(type(mounts) is list and "/" in mounts and len(mounts) == len(set(mounts))
+            and all(m == "/" or m.startswith("/") and discovery.parts(m[1:]) for m in mounts),
+            "invalid protected mounts")
+    source = profile["root_partuuid"]
+    require(type(source) is str and media.ID.fullmatch(source), "source identity")
+    rows = [r for r, _, _ in media.flatten(observation)
+            if (r["partuuid"] or "").lower() == source]
+    require(len(rows) == 1 and "/" in rows[0]["mountpoints"] and rows[0]["type"] == "part",
+            "foreign or ambiguous root")
+    evidence = media.match_profile(profile["enrollment"], observation, node, mounts)
+    plan = discovery.discover(root, profile["inventory_sha256"], system)
+    inventory = read(root, "inventory.json")
+    require(contract.digest(inventory) == plan["inventory_sha256"], "inventory changed")
+    selection = decode(inventory)["profile"]
+    exclusions = profile["exclusions"]
+    require(type(exclusions) is dict and len(exclusions) <= 1000, "invalid exclusions")
+    scoped = set(selection["resources"])
+    for names in selection["resources"].values():
+        scoped.update(names)
+    for key, reason in exclusions.items():
+        require(contract.identifier(key) not in scoped and reason in ("excluded", "regenerable"),
+                "conflicting disposition")
+    require(read(root, "profile.json") == raw, "profile changed")
+    return dict(plan, box_id=node, purpose=profile["purpose"], profile_sha256=pin,
+                media=media.redacted(evidence), required=selection["required"],
+                optional=selection["optional"], exclusions=exclusions, restore_verified=False)
+
+
+def legacy_selection(inventory, graph):
+    """Extract existing decisions without importing site code or minting approval."""
+    order = load("verify-recovery-contract").order_groups(inventory, graph)
+    members = {row["id"]: row["members"] for row in inventory["groups"]}
+    require(contract.BASE in order, "missing baseline")
+    return dict(required=order, optional=[], resources=members)
+
+
+def rehearse(plan, providers):
+    """Disposable fixtures only. Objects come from the caller, never package bytes."""
+    require(plan["admitted"] is False and not plan["media"]["write_authorized"]
+            and plan["purpose"] == "operational-recovery", "invalid exercise")
+    order = plan["order"]
+    require(set(order) == set(providers), "wrong provider set")
+    for name in order:
+        owner = providers[name]
+        claims = {key: row["method"] for key, row in plan["claims"].items() if row["owner"] == name}
+        require(owner.pins == plan["pins"][name] and owner.methods == claims, "wrong adapter")
+    snapshots = {name: providers[name].capture() for name in order}
+    for name in order:
+        providers[name].restore(snapshots[name])
+        require(providers[name].verify() is True, "restore failed")
+    return dict(exercised=order, admitted=False, restore_verified=False)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release")
+    parser.add_argument("--system-root", required=True)
+    parser.add_argument("--profile-sha256", required=True)
+    parser.add_argument("--mode", choices=("manual", "scheduled"), required=True)
+    parser.add_argument("--observation", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        with args.observation.open("rb") as stream:
+            raw = stream.read(discovery.MIB + 1)
+        require(len(raw) <= discovery.MIB, "oversize observation")
+        root = os.open(args.release, discovery.DIRECTORY)
+        try:
+            system = os.open(args.system_root, discovery.DIRECTORY)
+            try:
+                result = profile_plan(root, system, args.profile_sha256, args.mode, decode(raw))
+            finally:
+                os.close(system)
+        finally:
+            os.close(root)
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        print(json.dumps(dict(status="unverified", admitted=False, restore_verified=False)))
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0

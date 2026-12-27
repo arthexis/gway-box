@@ -21,6 +21,7 @@ FILES = ("opt/gway-box/scripts/gway-box.py", "opt/gway-box/scripts/recovery-time
 # Independently requested inactive recovery runtime; the existing timer-only
 # installer and its six-file receipt remain unchanged.
 RECOVERY_RUNTIME_FILES = (
+    "scripts/recovery-fleet.py", "scripts/recovery_discovery.py", "scripts/recovery_providers.py",
     "scripts/gway-box.py", "scripts/recovery-timer.py", "scripts/recovery-opportunity.py",
     "scripts/recovery-schedule.py", "scripts/recovery-policy.py",
     "scripts/recovery-owner-reservation.py", "scripts/shared-maintenance-lock.py",

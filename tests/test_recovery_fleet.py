@@ -1,0 +1,149 @@
+"""Disposable releases and native SQLite. No host probes or device opens."""
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import unittest
+from unittest.mock import Mock
+
+import test_recovery_discovery as discovery
+import test_recovery_media as media
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "scripts/gway-box.py"
+spec = media.importlib.util.spec_from_file_location("fleet", CLI.with_name("recovery-fleet.py"))
+fleet = media.importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fleet)
+sha = discovery.sha
+
+
+class Fleet(unittest.TestCase):
+    def setUp(self):
+        self.fx = discovery.Discovery()
+        self.fx.setUp()
+        self.addCleanup(self.fx.doCleanups)
+        self.root = self.fx.root
+        self.system = self.fx.system
+        self.dev = media.MediaTests()
+        self.dev.setUp()
+        self.dev.obs["blockdevices"].pop(1)
+        self.source = self.dev.obs["blockdevices"][0]["children"][0]
+        self.source["partuuid"] = "fabcde12-02"
+        self.dev.policy["box_id"] = "gway-004"
+        etc = self.system / "etc"
+        etc.mkdir()
+        (etc/"hostname").write_text("gway-004\n")
+        (etc/"machine-id").write_bytes(b"1"*32+b"\n")
+        self.profile = dict(version=1, box_id="gway-004", purpose="operational-recovery",
+                            modes=["manual", "scheduled"], machine_sha256=sha(b"1"*32),
+                            root_partuuid=self.source["partuuid"], protected_mounts=["/"],
+                            exclusions={"cache":"regenerable", "private-home":"excluded"},
+                            enrollment=self.dev.policy)
+        self.release()
+
+    def release(self):
+        raw = json.dumps(self.fx.config).encode()
+        (self.root/"inventory.json").write_bytes(raw)
+        self.profile["inventory_sha256"] = sha(raw)
+        raw = json.dumps(self.profile).encode()
+        (self.root/"profile.json").write_bytes(raw)
+        self.pin = sha(raw)
+
+    def run_plan(self, mode="manual", valid=True):
+        obs = self.root/"devices.json"
+        obs.write_text(json.dumps(self.dev.obs))
+        p = subprocess.run([sys.executable, "-IB", CLI, "backup", "profile", self.root,
+                            "--system-root", self.system, "--mode", mode,
+                            "--profile-sha256", self.pin, "--observation", obs],
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0 if valid else 2, p.stderr+p.stdout)
+        self.assertNotIn("synthetic-reader", p.stdout)
+        data = json.loads(p.stdout)
+        self.assertFalse(data["admitted"])
+        if not valid:
+            self.assertEqual(data["status"], "unverified")
+        return data
+
+    def test_minimal_and_isolation(self):
+        plan = self.run_plan()
+        self.assertEqual(plan, self.run_plan("scheduled"))
+        self.assertEqual(plan["order"], [discovery.BASE])
+        self.assertIn("mail", plan["omitted"])
+        self.assertEqual(plan["exclusions"], self.profile["exclusions"])
+        self.assertFalse(plan["media"]["write_authorized"])
+        (self.system/"etc/hostname").write_text("gway-001")
+        self.run_plan(valid=False)
+        (self.system/"etc/hostname").write_text("gway-004")
+        (self.system/"etc/machine-id").write_bytes(b"2"*32)
+        self.run_plan(valid=False)
+
+    def test_media_and_scope_rejections(self):
+        self.dev.card["children"][1]["mountpoints"] = ["/data"]
+        self.run_plan(valid=False)
+        self.dev.card["children"][1]["mountpoints"] = [None]
+        self.source["partuuid"] = "87654321-02"
+        self.run_plan(valid=False)
+        self.source["partuuid"] = self.profile["root_partuuid"]
+        self.profile["exclusions"]["boot"] = "excluded"
+        self.release()
+        self.run_plan(valid=False)
+        self.pin = "0"*64
+        self.run_plan(valid=False)
+
+    def test_other_role_native_restore(self):
+        cfg = self.fx.config
+        app = "meter"
+        cfg["profile"]["required"].append(app)
+        cfg["profile"]["resources"][app] = ["events"]
+        cfg["probes"][app] = dict(installation=["meter"], state=["events"])
+        (self.system/app).touch()
+        folder = self.root/"providers"/app
+        folder.mkdir()
+        package = b"offline test owner"
+        row = json.loads((self.fx.provider/"manifest.json").read_bytes())
+        row.update(id=app, requires=[discovery.BASE], resources={"events":"sqlite"},
+                   package_sha256=sha(package))
+        raw = json.dumps(row).encode()
+        cfg["catalog"][app] = dict(package_sha256=sha(package), manifest_sha256=sha(raw))
+        (folder/"manifest.json").write_bytes(raw)
+        (folder/"package").write_bytes(package)
+        self.release()
+        plan = self.run_plan()
+        self.assertEqual(plan["order"], [discovery.BASE, app])
+        owners = {k:Mock(pins=v) for k,v in plan["pins"].items()}
+        base = owners[discovery.BASE]
+        base.methods = {"boot":"stable-tree"}
+        base.verify.return_value = True
+        owner = owners[app]
+        owner.methods = {"events":"sqlite"}
+        live, snapshot, restored = [sqlite3.connect(self.root/k) for k in ("live","snapshot","restored")]
+        for db in (live, snapshot, restored):
+            self.addCleanup(db.close)
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("create table events as select 41 as id")
+        live.commit()
+        def capture():
+            live.backup(snapshot)
+            live.execute("delete from events")
+            live.commit()
+            return snapshot
+        owner.capture.side_effect = capture
+        owner.restore.side_effect = lambda db: db.backup(restored)
+        owner.verify.side_effect = lambda: restored.execute("select id from events").fetchall() == [(41,)]
+        self.assertFalse(fleet.rehearse(plan,owners)["restore_verified"])
+        owner.methods = {"events":"stable-tree"}
+        with self.assertRaises(ValueError):
+            fleet.rehearse(plan,owners)
+        base.capture.assert_called_once()
+        (folder/"package").write_bytes(b"changed")
+        self.run_plan(valid=False)
+
+    def test_rich_existing_selection(self):
+        def read(kind):
+            return json.loads((ROOT/"docs/recovery"/("gway-001."+kind+".json")).read_bytes())
+        inv = read("resources")
+        plan = fleet.legacy_selection(inv, read("dependencies"))
+        self.assertEqual(len(plan["required"]), 9)
+        self.assertEqual({k for row in plan["resources"].values() for k in row},
+                         {r["id"] for r in inv["resources"]})
