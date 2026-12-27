@@ -90,10 +90,7 @@ class InactiveBox(unittest.TestCase):
             self.assertEqual(archive.extractfile("review/gway-box-deploy").read().decode(),
                              f'gway-box-deploy gway-001 = (root:root) CWD=/{root} NOPASSWD: NOSETENV: sha256:{digest} /{root}/box-deploy ""\n')
 
-            visudo = Path("/usr/sbin/visudo")
-            if visudo.is_file():
-                subprocess.run([str(visudo), "-c", "-f", "-"], check=True,
-                               input=archive.extractfile("review/gway-box-deploy").read())
+            # The dedicated policy job parses the real package with digest-capable sudo.
 
     def test_sudo_descriptor_only_for_same_installed_inode(self):
         with patch.dict(globals_, __file__="/dev/fd/9", trusted=Mock(), install=Mock()), \
