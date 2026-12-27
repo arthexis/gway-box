@@ -195,6 +195,19 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         require(time.monotonic()<limit and proof.recheck())
         adapter.restore(pin)
         require(time.monotonic()<limit and proof.recheck())
+        if db:
+            adapter.timeout = min(30,limit-time.monotonic())
+        require(adapter.verify())
+        # The owner verifies the isolated replay under private staging rules.
+        # Assembly copies the staged file's service ownership and access mode.
+        replay = adapter.target if db else owner.discovered_path(adapter.target)
+        meta = source.lstat()
+        require(stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o7002
+                and "system.posix_acl_access" not in os.listxattr(source))
+        with replay.open("rb") as handle:
+            os.fchown(handle.fileno(),meta.st_uid,meta.st_gid)
+            os.fchmod(handle.fileno(),stat.S_IMODE(meta.st_mode))
+            os.fsync(handle.fileno())
         snapshot = (adapter,pin,restored)
 
     def verify(restored,prior):
@@ -202,11 +215,26 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         check()
         adapter,_,path = snapshot
         require(dict(restored)=={name:path} and set(prior)==set(dependencies))
-        if db:
-            adapter.timeout = min(30,deadline-time.monotonic())
-        require(adapter.verify())
+        replay = adapter.target if db else owner.discovered_path(adapter.target)
+        verify_bytes(replay,snapshot[1],deadline)
+        require(adapter.restored)
         checked = True
         return True
+
+    def verify_bytes(path,pin,limit):
+        meta, original = path.lstat(),source.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink==1
+                and (meta.st_uid,meta.st_gid,meta.st_mode)==
+                    (original.st_uid,original.st_gid,original.st_mode))
+        if db:
+            require(not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal")))
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            require(os.path.samestat(os.fstat(stream.fileno()),meta))
+            while block := stream.read(1024*1024):
+                require(time.monotonic()<limit)
+                digest.update(block)
+        require(path.lstat().st_ctime_ns==meta.st_ctime_ns and digest.hexdigest()==pin)
 
     def assembled(directory,result,limit):
         require(checked and result["request_id"]==review["request_id"]
@@ -221,9 +249,8 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         adapter,pin,_ = snapshot
         left = min(30,min(deadline,limit)-time.monotonic())
         require(left>0)
-        if db:
-            owner.reconcile_snapshot(destination,expected_sha256=pin,timeout=left)
-        else:
+        verify_bytes(destination,pin,min(deadline,limit))
+        if not db:
             require(adapter._read(destination.parent)==adapter.expected)
         return time.monotonic()<min(deadline,limit)
 
