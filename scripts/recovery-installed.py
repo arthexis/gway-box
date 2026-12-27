@@ -1351,6 +1351,144 @@ def plan(pin):
     bundle,policy_raw,_=_installed_inputs(pin,"scheduled")
     return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
 
+# Explicit public vocabulary. Runtime exception messages and paths are private.
+_BASE_FAILURES = frozenset({
+    "CPU activity counter reset",
+    "base SQLite inventory changed during copy",
+    "base SQLite inventory did not stabilize",
+    "base allocation below reviewed bound",
+    "base capture custody unavailable",
+    "base capture deadline exceeded",
+    "base checkpoint binding unavailable",
+    "base checkpoint changed",
+    "base checkpoint does not belong to approved plan",
+    "base checkpoint exists without its pair",
+    "base checkpoint is not private",
+    "base copy failed",
+    "base pair identity changed",
+    "base source did not stabilize within reviewed retry bound",
+    "base source identity changed",
+    "base verification failed",
+    "partial base custody unavailable",
+    "unverified base result",
+    "base verification output bound exceeded",
+    "block activity counter reset",
+    "candidate package file-list differs",
+    "candidate package file-list inventory differs",
+    "candidate package status differs",
+    "canonical source filesystem required",
+    "exact base capture policy required",
+    "generated base exceeds reviewed capacity",
+    "generation evidence unavailable",
+    "invalid autonomous base capacity or retry bound",
+    "invalid base capture path",
+    "invalid base capture resource list",
+    "invalid base mountpoint",
+    "invalid package ownership record",
+    "kernel activity clock did not advance",
+    "kernel activity counter outside bound",
+    "kernel activity sample interval unavailable",
+    "kernel activity sample too short",
+    "kernel activity snapshot too slow",
+    "memory activity counter reset",
+    "mutable base set changed",
+    "native SQLite restored integrity failed",
+    "native SQLite restored sidecar remains",
+    "native SQLite shadow exceeds RAM bound",
+    "native SQLite source changed during capture",
+    "native SQLite source integrity failed",
+    "native SQLite source set changed",
+    "native base SQLite count exceeds reviewed bound",
+    "overlapping typed base capture resources",
+    "package ownership closure deadline exceeded",
+    "package ownership closure unavailable",
+    "package ownership manifest changed",
+    "package ownership manifest unavailable",
+    "partial base exceeds capacity",
+    "private base accounting entry bound exceeded",
+    "private base accounting unavailable",
+    "private base checkpoint parent required",
+    "private base contains unsupported object",
+    "private base pair required",
+    "private partial base exceeds reviewed capacity",
+    "private staging binding changed",
+    "private staging filesystem unavailable",
+    "private typed destination changed",
+    "retained symlink depends on an excluded disposition",
+    "reviewed base content differs",
+    "reviewed disposition intersects package ownership",
+    "reviewed run window ended",
+    "reviewed swap file differs",
+    "runtime IPC became durable file",
+    "runtime IPC parent changed",
+    "selected SQLite database is not omitted by reviewed base mapping",
+    "selected staging budget not held",
+    "source firmware root reference differs",
+    "source fstab identity differs",
+    "source fstab mount references missing",
+    "staging budget not held",
+    "staging generation projection unavailable",
+    "typed base copy verification failed",
+    "typed base destination unavailable",
+    "typed base file is not independent and regular",
+    "typed base resource overlaps reviewed exclusion/overlay",
+    "typed base source changed",
+    "typed base source changed during capture",
+    "unclassified special object in base capture",
+    "unsafe base overlay",
+    "unsafe boot reference file",
+    "unsafe existing base pair",
+    "unsafe private typed destination",
+    "unsupported base capture strategy",
+})
+
+
+def _failure_kind(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        code = exc.returncode
+        return "process-exit-"+str(code) if type(code) is int and -127 <= code <= 255 else "process-error"
+    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, OSError):
+        code = exc.errno
+        return "os-errno-"+str(code) if type(code) is int and 0 < code <= 4095 else "os-error"
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", None)
+        return "sqlite-code-"+str(code) if type(code) is int and 0 <= code <= 65535 else "sqlite-error"
+    if isinstance(exc, MemoryError):
+        return "memory-exhausted"
+    return {ValueError:"invalid-value", TypeError:"type-error", KeyError:"missing-key",
+            AssertionError:"assertion", RuntimeError:"runtime-error", NameError:"name-error",
+            AttributeError:"attribute-error", IndexError:"index-error",
+            NotImplementedError:"not-implemented"}.get(type(exc), "unexpected-exception")
+
+
+def _failure_operation(exc):
+    base = coordinator.assembly.base_capture
+    operation = "dispatch"
+    line = None
+    trace = exc.__traceback__
+    while trace:
+        frame = trace.tb_frame
+        name = frame.f_code.co_name
+        if frame.f_globals is vars(base) and name in {
+                "path", "validate", "exact_pattern", "verify_ipc", "_check", "_rsync",
+                "pause", "_stamp", "_copy_file", "_sqlite", "_independent_databases", "family", "_rewrite_boot",
+                "verify_source_closure", "verify_package_closure", "_package_closure",
+                "read", "_checkpoint", "partial_allocation", "_make_pair", "_remove_partial_file",
+                "selected_databases", "capture_filters", "build", "sqlite_header", "verify_link",
+                "scan_specials", "copy"}:
+            operation = name.lstrip("_").replace("_", "-")
+            line = trace.tb_lineno
+        elif frame.f_globals is vars(coordinator) and name in {
+                "_transaction", "_proof", "_offline", "_paced_sample", "measure", "authority",
+                "check", "stable_evidence", "verify_source_and_media", "base_guard", "copy_guard"}:
+            operation = name.lstrip("_").replace("_", "-")
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    return operation if line is None else operation + "-line-" + str(line)
+
+
 def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
     reason = _reason(exc)
@@ -1360,7 +1498,9 @@ def public_reason(exc):
         if frame.f_code is coordinator._execute.__code__:
             phase = frame.f_locals.get("failure_phase")
             if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline"):
-                return reason + "-phase-" + phase
+                waits = getattr(frame.f_locals.get("episode"), "pacing_waits", 0)
+                suffix = "-waits-"+str(waits) if type(waits) is int and 0 <= waits <= 999999 else ""
+                return reason + "-phase-" + phase + suffix
         trace = trace.tb_next
     return reason
 
@@ -1440,14 +1580,26 @@ def _reason(exc):
             return "installed-recovery-"+codes[exc.args[0]]
     # Classify failures from the pinned legacy and migrated site without
     # exposing exception text, paths, source lines or local variables.
-    reason='unclassified-failure'
+    base = coordinator.assembly.base_capture
+    if type(exc) is base.TransferFailure:
+        code = exc.status
+        action = "verify" if exc.verifying is True else "copy"
+        status = str(code) if type(code) is int and -127 <= code <= 255 else "unknown"
+        return "installed-recovery-rsync-"+action+"-exit-"+status
+    if (isinstance(exc, ValueError) and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in _BASE_FAILURES):
+        return "installed-recovery-"+exc.args[0].lower().replace("/", "-").replace(" ", "-")
+    reason = _failure_operation(exc)+"-"+_failure_kind(exc)
+    component = False
     trace=exc.__traceback__
     while trace:
         code=trace.tb_frame.f_code
         if code.co_filename==str(COMPONENTS/"root.py"):
+            component = True
             reason = {"_power":"board-health", "_identity":"runtime-identity",
                       "_client_only":"postgres-client"}.get(code.co_name, "root-evidence-unavailable")
         if code.co_filename==str(COMPONENTS/"media.py"):
+            component = True
             reason = {"_namespaces":"media-namespace", "_probe":"partition-probe",
                       "_check_capacity":"target-capacity"}.get(code.co_name, "media-custody-unavailable")
         if code.co_filename==str(COMPONENTS/"site.py"):
@@ -1456,4 +1608,6 @@ def _reason(exc):
             if code.co_name in ("cfg","authority","recheck","archive_boundary_recheck"):
                 reason="owner-contract-or-evidence-invalid"
         trace=trace.tb_next
+    if component:
+        reason += "-"+_failure_kind(exc)
     return "installed-recovery-"+reason

@@ -336,6 +336,31 @@ class IntegrationTests(unittest.TestCase):
             return original(*args,**kwargs)
         return parent,builder
 
+    def test_partial_base_private_inventory_cannot_reach_restore_or_media(self):
+        import json
+        parent,builder=self.enable_autonomous_base()
+        def partial(*a,**kw):
+            result=builder(*a,**kw)
+            return dict(result,status="partial",databases=[
+                {"resource":"hidden/db","status":"omitted","reason":"snapshot-exception"},
+                {"resource":"hidden/other","status":"verified"}])
+        with patch.object(c.assembly.base_capture,"build",side_effect=partial):
+            result=self.run_fixture()
+        self.assertEqual(result["status"],"partial")
+        self.assertTrue(result["review_required"])
+        self.assertFalse(result["restore_verified"])
+        self.assertNotIn("hidden",str(result))
+        self.assertNotIn("media-enter",self.events)
+        self.assertNotIn("write",self.events)
+        report=self.workspace/("exceptions-"+self.review["request_id"]+".json")
+        self.assertEqual(report.stat().st_mode&0o777,0o600)
+        self.assertEqual(hashlib.sha256(report.read_bytes()).hexdigest(),result["manifest_sha256"])
+        data=json.loads(report.read_bytes())
+        self.assertEqual(data["omitted_databases"],1)
+        self.assertEqual(data["verified_databases"],1)
+        self.assertIn("restore",data["blocked"])
+        self.assertFalse(list(self.workspace.rglob("completion.json")))
+
     def test_transient_pressure_resumes_the_same_base(self):
         parent,builder=self.enable_autonomous_base()
         events=self.events

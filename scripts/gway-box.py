@@ -82,7 +82,7 @@ def main(argv=None):
                               "admitted":False},sort_keys=True))
             return 3
         print(json.dumps(result,sort_keys=True))
-        return 0
+        return 4 if result.get("status")=="partial" else 0
     if args[:2] in (["backup", "preview"], ["backup", "schedule"], ["backup", "run"],
                     ["backup", "timer-plan"]):
         parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
