@@ -251,7 +251,7 @@ class InstalledTests(unittest.TestCase):
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT/name,target)
         manifest = {k:local.sha((runtime/k).read_bytes()) for k in files}
-        generation.update(runtime_manifest=manifest, runtime_manifest_sha256=installed.digest(manifest))
+        generation.update(runtime_manifest=manifest, runtime_manifest_sha256=fixture.c.assembly.generation.audit.digest(manifest))
         b["custody"]["runtime_manifest_sha256"] = generation["runtime_manifest_sha256"]
         b["review"]["assembly_plan_sha256"] = installed.digest(b["plan"])
         sources = {key:key.encode() for key in b["provider_components"]}
