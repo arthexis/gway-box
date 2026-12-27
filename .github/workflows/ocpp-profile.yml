@@ -13,7 +13,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: arthexis/ocpp-csms
-          ref: faf50593118ce395b34b606ee295e0ecc303abbd
+          ref: b01f5b0624550f0966221c55aca373fec1970fb7
           path: upstream
           persist-credentials: false
-      - run: PYTHONPATH=upstream/src:tests python3 -B tests/integration/ocpp_profile.py -v
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/ocpp-reports
+          ref: c49033d47c5160b2826b7aad4ca06d1317883edf
+          path: reports-owner
+          persist-credentials: false
+      - run: PYTHONPATH=upstream/src:reports-owner/src:tests python3 -B tests/integration/ocpp_profile.py -v

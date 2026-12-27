@@ -103,7 +103,7 @@ class Discovery:
         return self.restored and self.expected is not None and self._read(self.target)==self.expected
 
 
-def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
+def installed_group(bundle, group, *, owner, admission, restore_sqlite=None, forwarder_id=None, before_first_ack=False):
     """Compose inside a reviewed owner component, never from profile-supplied code.
 
     admission is the site's own held application witness (including service
@@ -117,8 +117,9 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
             raise ValueError("OCPP owner binding or replay differs")
 
     db = group == "ocpp-csms"
-    require(db or group=="ocpp-discover")
-    name = "csms" if db else "discover"
+    reports = group=="ocpp-reports"
+    require(db or reports or group=="ocpp-discover")
+    name = group.removeprefix("ocpp-")
     require(callable(admission) and (not db or callable(restore_sqlite)))
     members = {row["id"]:row["members"] for row in bundle["inventory"]["groups"]}
     require(members[group]==[name] and group not in bundle["system_reviews"])
@@ -127,36 +128,46 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
     binding, = [row for row in bundle["selection"]["bindings"] if row["id"]==name]
     require(binding["owner"]==group and binding["method"]=="owner-contract"
             and binding["basis"]["kind"]=="owner-source")
-    selector, = binding["selectors"]
-    source = Path(selector["path"])
-    require(source.is_absolute() and source.resolve(strict=True)==source
-            and source.is_file() and source.stat().st_nlink==1)
-    if db:
-        require(selector["kind"]=="sqlite" and selector["id"]=="active-store"
-                and source.name==owner.DATABASE_FILENAME and source.parent.parent.name=="schemas")
-        storage = source.parents[2]
+    sources = {row["id"]:Path(row["path"]) for row in binding["selectors"]}
+    require(len(sources)==len(binding["selectors"]))
+    for path in sources.values():
+        require(path.is_absolute() and path.resolve(strict=True)==path
+                and path.is_file() and path.stat().st_nlink==1)
+    if reports:
+        require(set(sources)=={"warehouse","forwarder"} and isinstance(forwarder_id,str)
+                and forwarder_id.strip() and len(set(sources.values()))==2
+                and all(item["kind"]=="sqlite" for item in binding["selectors"]))
     else:
-        require(selector["kind"]=="file" and owner.discovered_path(source.parent)==source)
-    mapping, = [m for m in bundle["plan"]["mappings"] if m["resource"]==name]
-    relative = source.relative_to("/")
-    require(mapping==dict(group=group,resource=name,source="active-store" if db else source.name,
-                          destination=str(relative),volume="root"))
+        selector, = binding["selectors"]
+        source = sources[selector["id"]]
+        if db:
+            require(selector["kind"]=="sqlite" and selector["id"]=="active-store"
+                    and source.name==owner.DATABASE_FILENAME and source.parent.parent.name=="schemas")
+            storage = source.parents[2]
+        else:
+            require(selector["kind"]=="file" and owner.discovered_path(source.parent)==source)
+            sources = {source.name:source}
+    mappings = [m for m in bundle["plan"]["mappings"] if m["resource"]==name]
+    require(len(mappings)==len(sources))
+    for label,path in sources.items():
+        require(dict(group=group,resource=name,source=label,destination=str(path.relative_to("/")),
+                     volume="root") in mappings)
     review = bundle["review"]
     snapshot = None
     checked = False
     active = None
     deadline = 0
 
-    def identity():
+    def identity(source):
         info = source.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and not info.st_mode & 0o7002
                 and "system.posix_acl_access" not in os.listxattr(source,follow_symlinks=False))
         return info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode
 
-    original = identity()
+    original = {key:identity(path) for key,path in sources.items()}
 
     def check():
-        require(identity()==original)
+        require(all(identity(path)==original[key] for key,path in sources.items()))
         require(active is not None and time.monotonic()<deadline)
         proof = active.recheck()
         require(isinstance(proof,dict) and proof.get("group")==group
@@ -189,51 +200,62 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         require(row==binding and snapshot is None and proof.recheck())
         check()
         limit = min(deadline,time.monotonic()+min(30,remaining))
-        captured.mkdir(mode=0o700)
-        restored.mkdir(mode=0o700)
-        if db:
-            require(owner.active_storage(storage_root=storage,deadline=limit)==source.parent)
-            adapter = Evidence(owner,restore_sqlite,storage,captured,restored,limit-time.monotonic(),
-                               installed=True)
+        if reports:
+            pin = owner.capture_pair(sources["warehouse"],sources["forwarder"],captured,
+                                     node_id=forwarder_id,deadline=limit,before_first_ack=before_first_ack)
+            require(proof.recheck())
+            owner.restore_pair(captured,restored,node_id=forwarder_id,expected=pin,deadline=limit)
+            for label in sources:
+                (restored/(label+".sqlite")).rename(restored/label)
+            adapter = None
         else:
-            adapter = Discovery(owner,source.parent,captured,restored)
-        pin = adapter.capture()
-        if db:
-            require(owner.active_storage(storage_root=storage,deadline=limit)==source.parent)
-            adapter.timeout = limit-time.monotonic()
-        require(time.monotonic()<limit and proof.recheck())
-        adapter.restore(pin)
-        require(time.monotonic()<limit and proof.recheck())
-        if db:
-            adapter.timeout = min(30,limit-time.monotonic())
-        require(adapter.verify())
-        # The owner verifies the isolated replay under private staging rules.
-        # Assembly copies the staged file's service ownership and access mode.
-        replay = adapter.target if db else owner.discovered_path(adapter.target)
-        require(identity()==original)
-        with replay.open("rb") as handle:
-            os.fchown(handle.fileno(),original[2],original[3])
-            os.fchmod(handle.fileno(),stat.S_IMODE(original[4]))
-            os.fsync(handle.fileno())
+            captured.mkdir(mode=0o700)
+            restored.mkdir(mode=0o700)
+            if db:
+                require(owner.active_storage(storage_root=storage,deadline=limit)==source.parent)
+                adapter = Evidence(owner,restore_sqlite,storage,captured,restored,limit-time.monotonic(),
+                                   installed=True)
+            else:
+                adapter = Discovery(owner,source.parent,captured,restored)
+            pin = adapter.capture()
+            if db:
+                require(owner.active_storage(storage_root=storage,deadline=limit)==source.parent)
+                adapter.timeout = limit-time.monotonic()
+            require(time.monotonic()<limit and proof.recheck())
+            adapter.restore(pin)
+            require(time.monotonic()<limit and proof.recheck())
+            if db:
+                adapter.timeout = min(30,limit-time.monotonic())
+            require(adapter.verify())
+        check()
+        for label,path in sources.items():
+            meta = original[label]
+            with (restored/label).open("rb") as handle:
+                os.fchown(handle.fileno(),meta[2],meta[3])
+                os.fchmod(handle.fileno(),stat.S_IMODE(meta[4]))
+                os.fsync(handle.fileno())
         snapshot = (adapter,pin,restored)
 
     def verify(restored,prior):
         nonlocal checked
         check()
-        adapter,_,path = snapshot
+        adapter,pin,path = snapshot
         require(dict(restored)=={name:path} and set(prior)==set(dependencies))
-        replay = adapter.target if db else owner.discovered_path(adapter.target)
-        verify_bytes(replay,snapshot[1],deadline)
-        require(adapter.restored)
+        verify_files({key:path/key for key in sources},pin,deadline)
+        require(reports or adapter.restored)
         checked = True
         return True
 
-    def verify_bytes(path,pin,limit):
-        meta = path.lstat()
-        require(identity()==original)
-        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink==1
-                and (meta.st_uid,meta.st_gid,meta.st_mode)==
-                    original[2:])
+    def verify_files(files,pin,limit):
+        for key,path in files.items():
+            meta = path.lstat()
+            require(identity(sources[key])==original[key] and stat.S_ISREG(meta.st_mode)
+                    and meta.st_nlink==1 and (meta.st_uid,meta.st_gid,meta.st_mode)==original[key][2:])
+        if reports:
+            owner.verify_pair(files["warehouse"],files["forwarder"],node_id=forwarder_id,
+                              expected=pin,deadline=limit)
+            return
+        path, = files.values()
         if db:
             require(not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal")))
         digest = hashlib.sha256()
@@ -251,15 +273,15 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         if direct:
             require(Path(result["direct_root"])==Path(directory))
         root = Path(directory) if direct else Path(directory)/"root"
-        destination = root/relative
-        require(destination.resolve(strict=True)==destination and destination.is_file()
-                and destination.stat().st_nlink==1 and not os.path.samefile(source,destination))
+        files = {key:root/path.relative_to("/") for key,path in sources.items()}
+        for key,destination in files.items():
+            require(destination.resolve(strict=True)==destination and destination.is_file()
+                    and not os.path.samefile(sources[key],destination))
         adapter,pin,_ = snapshot
-        left = min(30,min(deadline,limit)-time.monotonic())
-        require(left>0)
-        verify_bytes(destination,pin,min(deadline,limit))
-        if not db:
-            require(adapter._read(destination.parent)==adapter.expected)
+        require(time.monotonic()<min(deadline,limit))
+        verify_files(files,pin,min(deadline,limit))
+        if group=="ocpp-discover":
+            require(adapter._read(files[source.name].parent)==adapter.expected)
         return time.monotonic()<min(deadline,limit)
 
     return dict(hold_admission=hold,scope=scope,captures={name:capture},sqlite_sets=[],
@@ -267,13 +289,29 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
 
 
 def build_authorities(bundle):
-    """Installed component entry point for either authenticated OCPP package.
+    """Installed component entry point for an authenticated OCPP package.
 
     A separately reviewed site fragment supplies owner_services in these
     same pinned bytes. Never resolve code from a profile or a selector.
     """
     group = Path(__file__).stem.removeprefix("group-")
     services = globals().get("owner_services")
-    if group not in ("ocpp-csms","ocpp-discover") or not callable(services):
+    if group not in ("ocpp-csms","ocpp-discover","ocpp-reports") or not callable(services):
         raise ValueError("reviewed OCPP owner services required")
     return installed_group(bundle,group,**services(bundle,group))
+
+
+def unconfigured_discover_verifier(owner, *, persistent_dir, runtime_dir, receipt_expected, live_table):
+    """Optional site guard for an explicitly reviewed receipt-free installation."""
+    def check():
+        decision = owner.inspect_recovery(persistent_dir=persistent_dir,runtime_dir=runtime_dir,
+                                          receipt_expected=receipt_expected,live_table=live_table)
+        if decision!="unconfigured":
+            raise ValueError("Discover absence is not authorized")
+    check()
+
+    def verify(root):
+        check()
+        return owner.verify_unconfigured_copy(root)
+
+    return verify
