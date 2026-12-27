@@ -147,7 +147,16 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
     active = None
     deadline = 0
 
+    def identity():
+        info = source.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and not info.st_mode & 0o7002
+                and "system.posix_acl_access" not in os.listxattr(source,follow_symlinks=False))
+        return info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode
+
+    original = identity()
+
     def check():
+        require(identity()==original)
         require(active is not None and time.monotonic()<deadline)
         proof = active.recheck()
         require(isinstance(proof,dict) and proof.get("group")==group
@@ -201,12 +210,10 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         # The owner verifies the isolated replay under private staging rules.
         # Assembly copies the staged file's service ownership and access mode.
         replay = adapter.target if db else owner.discovered_path(adapter.target)
-        meta = source.lstat()
-        require(stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o7002
-                and "system.posix_acl_access" not in os.listxattr(source))
+        require(identity()==original)
         with replay.open("rb") as handle:
-            os.fchown(handle.fileno(),meta.st_uid,meta.st_gid)
-            os.fchmod(handle.fileno(),stat.S_IMODE(meta.st_mode))
+            os.fchown(handle.fileno(),original[2],original[3])
+            os.fchmod(handle.fileno(),stat.S_IMODE(original[4]))
             os.fsync(handle.fileno())
         snapshot = (adapter,pin,restored)
 
@@ -222,10 +229,11 @@ def installed_group(bundle, group, *, owner, admission, restore_sqlite=None):
         return True
 
     def verify_bytes(path,pin,limit):
-        meta, original = path.lstat(),source.lstat()
+        meta = path.lstat()
+        require(identity()==original)
         require(stat.S_ISREG(meta.st_mode) and meta.st_nlink==1
                 and (meta.st_uid,meta.st_gid,meta.st_mode)==
-                    (original.st_uid,original.st_gid,original.st_mode))
+                    original[2:])
         if db:
             require(not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal")))
         digest = hashlib.sha256()

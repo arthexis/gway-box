@@ -210,7 +210,11 @@ class InstalledOwner:
         native = {r["id"]:r for r in fx.selection["bindings"]}
         coverage = installed_case.installed._sqlite_generation_coverage
         self_path = str(self.paths["csms"].relative_to("/"))
-        case.assertEqual(coverage(f.plan,native,baseline),{("ocpp-csms",self_path)})
+        case.assertEqual(coverage(f.plan,native,baseline),set())
+        with case.assertRaisesRegex(installed_case.installed.Deferred,"pending offline"):
+            coverage(f.plan,native,dict(resources=[dict(item,expected={"integrity":"ok"})]))
+        with case.assertRaisesRegex(installed_case.installed.Deferred,"pending offline"):
+            coverage(f.plan,native,dict(resources=baseline["resources"]+[dict(item,expected={},stage="live")]))
         with case.assertRaises(installed_case.installed.Deferred):
             coverage(dict(mappings=mappings[:1]+mappings[2:]),native,baseline)
         with case.assertRaises(installed_case.installed.Deferred):
@@ -340,6 +344,25 @@ class Installed(unittest.TestCase):
                     self.assertEqual(set(app.checked),{"ocpp-csms","ocpp-discover"})
                 finally:
                     case.doCleanups()
+
+    def test_permission_drift_during_snapshot(self):
+        case = installed_case.InstalledTests()
+        case.fixture_node,case.recurring = "gway-004",True
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        app = case.application = InstalledOwner()
+        app.prepare(case)
+        original = backup.snapshot_active_evidence
+        def changed(*args,**kwargs):
+            proof = original(*args,**kwargs)
+            db = app.paths["csms"]
+            db.chmod((db.stat().st_mode & 0o777)^0o040)
+            return proof
+        with patch.object(backup,"snapshot_active_evidence",side_effect=changed) as snapshot:
+            with self.assertRaisesRegex(ValueError,"OCPP owner binding"):
+                case.run_live_cli("manual")
+        snapshot.assert_called_once()
+        self.assertFalse(app.checked)
 
     def test_resume(self):
         runner = restart_case.Restart()

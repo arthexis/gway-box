@@ -212,7 +212,16 @@ def _sqlite_generation_coverage(plan, bindings, baseline):
             actual={row["source"]:row["destination"] for row in maps}
         if len(maps)!=len({row["source"] for row in maps}) or any(row["volume"]!="root" for row in maps) or actual!=rows:
             raise Deferred("SQLite generation restore paths differ")
-        covered.update((binding["owner"], path) for path in rows.values())
+        if owner_db:
+            # Coverage of an overlay never authorizes opening the live owner DB.
+            # Its only SQLite checks here are deferred to isolated offline replay.
+            if any(item["stage"]!="offline" or item["owner"]!=binding["owner"]
+                   or "expected" not in item or item["expected"] is not None
+                   for item in baseline["resources"] if item["kind"]=="sqlite"
+                   and item["selector"]["path"] in rows.values()):
+                raise Deferred("owner SQLite requires pending offline verification")
+        else:
+            covered.update((binding["owner"], path) for path in rows.values())
     if not selected_paths<=audited:
         raise Deferred("SQLite generation baseline missing reviewed database")
     for path in audited:
