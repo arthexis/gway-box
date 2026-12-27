@@ -278,6 +278,7 @@ class InstalledTests(unittest.TestCase):
             composer = local.fleet.load("compose-recovery-dispatch")
             template = {k:v for k,v in b.items() if k!="fleet"}
             with ExitStack() as files:
+                files.enter_context(patch.object(composer.installed,"_sqlite_generation_coverage",return_value=set()))
                 def directory(path):
                     fd = os.open(path,local.fleet.discovery.DIRECTORY)
                     files.callback(os.close,fd)
