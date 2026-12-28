@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import copy
 import hashlib
 import secrets
+import re
 import fnmatch
 import importlib.util
 import json
@@ -2150,14 +2151,14 @@ def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
 
 def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadline, enrollment,
                            source_identity, source_root, source_firmware, exclusions, settings,
-                           progress=None):
-    """Payload only, after sole-use intent and native disposable preparation.
+                           progress=None, prepare=None):
+    """Payload only, after sole-use intent and native disposable admission.
 
     Does not acquire or erase a target, activate a service, or certify closure.
     """
     _archive_check(approved_digest == digest(proposal) and guard() is True)
     owner = mounted.custodian
-    _archive_check(owner.live and owner.streaming and owner.disposable and mounted.live and mounted.started)
+    _archive_check(owner.live and owner.streaming and owner.disposable and mounted.live and mounted.started is (prepare is None))
     media = coordinator.card.media
     enrolled = media.normalize_enrollment(enrollment)
     _archive_check(owner.enrollment == enrolled and owner.binding["enrollment_sha256"] == media.digest(enrolled))
@@ -2177,15 +2178,18 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
     _archive_check(all(proof[k] is True for k in ("owner_media_scope_held", "isolated_mount_namespace_held",
                 "all_namespace_mounts_holders_swap_clear", "disposable_target_authorized",
                 "target_health_verified", "board_power_health_clear")))
-    mounted.require_capacity()
+    if prepare is None:
+        mounted.require_capacity()
     def active():
         return guard() is True and mounted.copy_boundary() is True
+    if hasattr(guard, "copy_guard"):
+        active.copy_guard = lambda pause: mounted.copy_boundary() is True and guard.copy_guard(pause) is True
     _archive_check(active())
     outcome = coordinator.assembly.base_capture.build(spec, root=dest, firmware=firmware,
         source_root=source, source_firmware=source_firmware, exclusions=exclusions,
         mappings=[], selected_sqlite=(), enrollment=enrolled, source_identity=source_identity,
         guard=active, deadline=deadline, capture_pin=approved_digest, on_target=True,
-        archive_only=True, progress=progress)
+        archive_only=True, progress=progress, prepare_archive=prepare)
     _archive_check(active())
     result = dict(outcome, restore_verified=False, application_replay=False,
                   forwarding_enabled=False, initialize_cursor=False,
@@ -2249,6 +2253,360 @@ def _pilot_idle():
         "resource-unavailable")
 
 
+def unit_observation(unit, fields):
+    """Fixed local systemd metadata. No unit invocation or shell evaluation."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/systemctl", "show", unit if unit.endswith(".timer") else unit + ".service", "--no-pager",
+             "--property=" + ",".join(fields)], timeout=5, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except subprocess.SubprocessError:
+        raise ValueError("service observation unavailable") from None
+    _archive_check(len(out) <= 65536)
+    values = dict(line.split("=", 1) for line in out.decode().splitlines() if "=" in line)
+    _archive_check(set(values) == set(fields))
+    return values
+
+
+
+def reports_state():
+    command = unit_observation("ocpp-reports-forwarder", ("ExecStart",))["ExecStart"]
+    paths = re.findall(r"--state(?:=| +)(/var/lib/ocpp-reports/[A-Za-z0-9_.-]+\.(?:sqlite3?|db))(?= |;|$)", command)
+    _archive_check(len(paths) == command.count("--state") == 1)
+    return paths[0]
+
+
+def optional_sqlite_absent(directory, path, *, idle):
+    """An empty slot on an observed filesystem, never evidence of a first run."""
+    if not idle():
+        return False
+    def observe():
+        names = directory(str(Path(path).parent).lstrip("/"))
+        stem = Path(path).stem
+        # Include WAL/SHM/journal, alternate suffixes and renamed copies.
+        return not any(name.startswith(stem) for name in names)
+    return observe() and idle() and observe()
+
+
+def forwarder_idle(path):
+    service = unit_observation("ocpp-reports-forwarder",
+                               ("LoadState", "ActiveState", "UnitFileState", "MainPID"))
+    timer = unit_observation("ocpp-reports-forwarder.timer", ("LoadState", "ActiveState"))
+    return (service == dict(LoadState="loaded", ActiveState="inactive",
+                            UnitFileState="disabled", MainPID="0")
+            and timer == dict(LoadState="not-found", ActiveState="inactive")
+            and reports_state() == path)
+
+
+
+def _archive_absences():
+    root = Path("/")
+    def directory_names(name):
+        directory = root/name
+        _archive_check(directory.resolve(strict=True) == directory)
+        return sorted(os.listdir(directory))
+    def absent(name):
+        try:
+            (root/name).lstat()
+        except FileNotFoundError:
+            return True
+        return False
+    def probe(name, kind):
+        p = Path(name)
+        _archive_check(kind == "file" and p.resolve(strict=True) == p and p.is_file())
+    def residual_config():
+        if absent("etc/postgresql"):
+            return True
+        for version in directory_names("etc/postgresql"):
+            if not version.isdigit():
+                return False
+            parent = "etc/postgresql/" + version
+            for name in directory_names(parent):
+                cluster = parent + "/" + name
+                if directory_names(cluster) != ["conf.d"]:
+                    return False
+                for filename in directory_names(cluster + "/conf.d"):
+                    if not filename.endswith(".conf"):
+                        return False
+                    probe("/" + cluster + "/conf.d/" + filename, "file")
+        return True
+
+    def client_only():
+        # Limited to the Debian system cluster layout. Preserve residual config in root.
+        if root == Path("/"):
+            import subprocess
+            try:
+                names = subprocess.check_output(["/usr/bin/ps", "-eo", "comm="], timeout=5,
+                                                stderr=subprocess.DEVNULL).splitlines()
+            except subprocess.SubprocessError:
+                return False
+            if any(n.strip() in (b"postgres", b"postmaster") for n in names):
+                return False
+        if not absent("var/lib/postgresql") or not absent("usr/bin/pg_lsclusters"):
+            return False
+        versions = directory_names("usr/lib/postgresql")
+        if not versions or not all(v.isdigit() for v in versions):
+            return False
+        for version in versions:
+            probe("/usr/lib/postgresql/"+version+"/bin/psql", "file")
+            if not absent("usr/lib/postgresql/"+version+"/bin/postgres"):
+                return False
+        if any(not absent(path) for path in ("usr/local/pgsql", "opt/postgresql",
+               "srv/postgresql", "var/lib/pgsql", "run/postgresql", "var/lib/docker/volumes")):
+            return False
+        if root == Path("/"):
+            with open("/proc/self/mountinfo", "rb") as mounts:
+                if any(b"postgres" in line or b"pgsql" in line for line in mounts):
+                    return False
+            try:
+                units = subprocess.check_output(["/usr/bin/systemctl", "list-unit-files",
+                    "--no-legend", "--no-pager"], stderr=subprocess.DEVNULL, timeout=5)
+            except subprocess.SubprocessError:
+                return False
+            if any(line.startswith((b"postgres", b"patroni")) for line in units.splitlines()):
+                return False
+        return residual_config()
+
+
+    _archive_check(client_only())
+    path = reports_state()
+    _archive_check(optional_sqlite_absent(directory_names, path, idle=lambda: forwarder_idle(path)))
+
+
+def _archive_selection(proposal):
+    archive_sources(proposal)
+    for resource in proposal["template"]["selection"]["bindings"]:
+        for item in resource["selectors"]:
+            path = Path(item["path"])
+            _archive_check(path.parent.resolve(strict=True) == path.parent)
+            info = path.lstat()
+            _archive_check((info.st_dev, info.st_ino) == (item["device"], item["inode"]))
+            kind = item["kind"]
+            if kind == "preserve-link":
+                _archive_check(stat.S_ISLNK(info.st_mode) and path.resolve(strict=True).stat().st_dev == info.st_dev)
+            elif kind == "directory":
+                _archive_check(stat.S_ISDIR(info.st_mode))
+            else:
+                _archive_check(kind in ("file", "sqlite") and stat.S_ISREG(info.st_mode))
+    _archive_absences()
+
+
+def _archive_policy():
+    raw = _read(POLICY, uid=0, private=True)
+    policy = selected.schedule.policy_module.parse(raw)
+    selected.schedule.policy_module.validate(policy)
+    require(policy["enabled"] is True and policy["profile"] == "operational-recovery"
+            and policy["box_id"] == "gway-001"
+            and policy["storage"]["generation_strategy"] == "single-reader"
+            and policy["storage"]["preserve_last_good"] is False, "owner-policy-revoked")
+    return raw, policy
+
+
+def _archive_inputs():
+    require(os.getresuid() == (0,0,0) and sys.flags.isolated and sys.dont_write_bytecode
+            and socket.gethostname().split(".")[0] == "gway-001", "run-authority-invalid")
+    require(not any(os.path.lexists(p) for p in
+            (DISPATCH, DISPATCH.with_name("recurring.draft.json"), Path("/opt/gway-box-owner/disabled"))),
+            "owner-policy-revoked")
+    raw, policy = _archive_policy()
+    proposal = _parse(_read(OWNER_PROPOSAL, uid=0, private=True))
+    _archive_selection(proposal)
+    original = _parse(_read(POLICY.with_name("owner-proposal.json"), uid=0, private=True))
+    previous = _read(POLICY.with_name("owner-dispatch-proposal-v3.json"), uid=0, private=True)
+    require(original["policy_sha256"] == hashlib.sha256(raw).hexdigest()
+            and original["requested_scope"] == proposal["template"]["selection"]["scope"]
+            and proposal["previous_proposal_sha256"] == hashlib.sha256(previous).hexdigest(),
+            "owner-contract-invalid")
+    enrollment, source = archive_device_inputs(coordinator._observe(time.monotonic()+10))
+    return proposal, raw, policy, enrollment, source
+
+
+def archive_order():
+    proposal, raw, _, enrollment, source = _archive_inputs()
+    return _archive_pins(proposal, raw, enrollment, source)
+
+
+def _archive_pins(proposal, raw, enrollment, source):
+    policy = hashlib.sha256(raw).hexdigest()
+    return dict(dispatch_sha256=digest([PILOT, proposal, policy, enrollment, source]),
+                selection_sha256=digest(proposal["template"]["selection"]),
+                erase_enrollment_sha256=coordinator.card.media.digest(enrollment),
+                operational_policy_sha256=policy)
+
+
+def _archive_components():
+    components = {}
+    for name, pin in (("media", "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1"),
+                      ("root", "c6e710e1340c6a31f1bfc84bfac98327bec0f8fc66b2098474a32d7be947853c")):
+        path = COMPONENTS/(name+".py")
+        raw = _read(path, uid=0, private=False)
+        require(hashlib.sha256(raw).hexdigest() == pin, "owner-contract-invalid")
+        components[name] = _compile_builder(raw, path)
+    return components["media"], components["root"].__globals__["_power"]
+
+
+def _archive_window(raw, policy, instant, request):
+    local, _, end, _, _ = selected.schedule.window(policy, instant)
+    review = dict(mode="manual", selected_user="arthe", scheduled_date=local.date().isoformat(),
+                  estimated_seconds=4*3600, request_id=request, box_id="gway-001")
+    _gate({"review":review},raw,"manual",instant)
+    return review, int(end.timestamp())
+
+
+def archive_grant(request):
+    """Bind the authenticated, one-shot owner operation directly to the current plan."""
+    require(selected.REQUEST.fullmatch(request) and not os.path.lexists(AUTHORIZATION)
+            and not os.path.lexists(PILOT_STATE), "run-evidence-replayed")
+    _pilot_idle()
+    require(systemd.verify_legacy_inactive() is True, "resource-unavailable")
+    proposal, raw, policy, enrollment, source = _archive_inputs()
+    _archive_components()
+    now = datetime.now(timezone.utc)
+    _, until = _archive_window(raw, policy, now, request)
+    return dict(schema_version=1, modes=["manual"], single_use=PILOT, enabled=True,
+                request_id=request, valid_from=int(now.timestamp()), valid_until=until,
+                **_archive_pins(proposal, raw, enrollment, source))
+
+
+def _archive_projection():
+    projection = {}
+    for name, path in (("root", "/"), ("firmware", "/boot/firmware")):
+        fs = os.statvfs(path)
+        used = (fs.f_blocks - fs.f_bfree)*fs.f_frsize
+        count = fs.f_files - fs.f_ffree
+        _archive_check(used > 0 and count >= 0)
+        projection[name] = dict(bytes=used, entries=count)
+    return projection
+
+
+def _archive_layout(proposal, policy, enrollment, review):
+    projection = _archive_projection()
+    usage = projection["root"]
+    exclusions = sorted(str(p) for p in selected.reviewed_exclusions(policy))
+    settings = dict(mutable_files=[], runtime_ipc=[], swap=[], retries=3,
+                    max_bytes=usage["bytes"] + max(2**30, usage["bytes"]//8),
+                    max_inodes=usage["entries"] + max(65536, usage["entries"]//8))
+    spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
+    workspace = PILOT_STATE
+    attempt = workspace/("attempt-"+review["request_id"])
+    bundle = dict(state=str(workspace), workspace=str(workspace), review=review,
+                  base_root=str(attempt/"assembly/root"), base_firmware=str(attempt/"assembly/firmware"),
+                  enrollment=enrollment, plan={"base_capture":spec},
+                  custody=dict(prior_format="disposable-target-v1", target_projection=projection))
+    return bundle, exclusions, settings
+
+
+def _archive_budget():
+    return coordinator.system.ResourceBudget(
+        min_memory_bytes=768*1024**2, required_bytes=64*1024**2, reserve_bytes=2**30,
+        required_inodes=128, reserve_inodes=8192, pressure_mode="activity",
+        activity_limits=dict(cpu_busy_pct=90, cpu_iowait_pct=50, disk_busy_pct=95, disk_queue=8,
+            runnable_per_cpu=3, blocked_tasks=6, major_faults_per_second=100,
+            swap_pages_per_second=64, direct_reclaim_pages_per_second=64))
+
+
+def _archive_transfer(bundle, proposal, source, exclusions, settings, authority, check,
+                      deadline, progress, budget, binding):
+    review = bundle["review"]
+    request = review["request_id"]
+    enrollment = bundle["enrollment"]
+    attempt = PILOT_STATE/("attempt-"+request)
+    attempt.mkdir(mode=0o700)
+    media = authority(bundle, runtime=coordinator)
+    pin = review["enrollment_sha256"]
+    result = None
+    with media["hold_custody"](deadline, check) as custody:
+        _pilot_recheck(custody.device, coordinator._observe(deadline))
+        pins = dict(custody.recheck(), disposable_target=True, **{k:review[k] for k in
+            ("request_id","policy_sha256","selection_sha256","enrollment_sha256","prior_generation_sha256")})
+        check()
+        selected.supervisor.write_receipt(PILOT_STATE, "consumed.json",
+            dict(operation=PILOT, request_id=request, started=int(time.time()),
+                 restore_exceptions=proposal["template"]["plan"]["restore_exceptions"]))
+        with media["media_scope"](pins, deadline, guard=check) as mounted:
+            next_sample = 0
+            def health(pause=None):
+                nonlocal next_sample
+                if time.monotonic() >= next_sample:
+                    coordinator._paced_sample(budget, PILOT_STATE, deadline, check,
+                                              pause=pause, progress=progress, binding=binding)
+                    next_sample = time.monotonic()+15
+                return check() and (not mounted.started or mounted.copy_health())
+            health.copy_guard = health
+            def prepare():
+                _archive_selection(proposal)
+                _pilot_idle()
+                _archive_check(check(True) and health() and mounted.recheck()["enrollment_sha256"] == pin)
+                mounted.prepare_disposable(pin, check, deadline)
+                mounted.require_capacity()
+            result = write_admitted_archive(proposal, approved_digest=digest(proposal),
+                mounted=mounted, guard=health, deadline=deadline, enrollment=enrollment,
+                source_identity=source, source_root=Path("/"), source_firmware=Path("/boot/firmware"),
+                exclusions=exclusions, settings=settings, progress=progress, prepare=prepare)
+            for path in (mounted.target_root, mounted.target_firmware):
+                coordinator.card._syncfs(path)
+            _archive_check(check() and mounted.recheck()["enrollment_sha256"] == pin)
+        custody.recheck()
+    _archive_check(check())
+    complete = result["status"] == "base-generated" and result.get("boot_reference_verified") is True
+    return dict(result, request_id=request, copy_complete=complete, flushed=True, unmounted=True,
+                status="copy-completed-pending-boot" if complete else "partial")
+
+
+def _archive_execute(record):
+    request = record["request_id"]
+    require(type(request) is str and selected.REQUEST.fullmatch(request)
+            and record["modes"] == ["manual"] and record["enabled"] is True
+            and record["single_use"] == PILOT and record["schema_version"] == 1
+            and type(record["valid_from"]) is int and type(record["valid_until"]) is int
+            and record["valid_from"] <= time.time() < record["valid_until"] <= record["valid_from"] + 86400,
+            "run-authority-invalid")
+    proposal, raw, policy, enrollment, source = _archive_inputs()
+    pins = _archive_pins(proposal, raw, enrollment, source)
+    require(all(record[key] == pin for key, pin in pins.items()), "run-authority-changed")
+    review, close = _archive_window(raw, policy, datetime.now(timezone.utc), request)
+    require(record["valid_until"] == close, "run-authority-invalid")
+    deadline = time.monotonic() + close - time.time()
+    review.update(policy_sha256=pins["operational_policy_sha256"], selection_sha256=pins["selection_sha256"],
+                  enrollment_sha256=pins["erase_enrollment_sha256"], single_reader=True,
+                  disposable_target=True, prior_generation_sha256=None, target_reserve_bytes=32*1024**2,
+                  target_reserve_inodes=8192)
+    authority, power = _archive_components()
+    last = 0
+    def check(force=False):
+        nonlocal last
+        coordinator.supervisor.remaining(deadline)
+        require(time.time() < close and not os.path.lexists("/opt/gway-box-owner/disabled"),
+                "owner-policy-revoked")
+        if force or time.monotonic() >= last:
+            require(_parse(_read(AUTHORIZATION, uid=0, private=True)) == record
+                    and _read(POLICY, uid=0, private=True) == raw
+                    and _parse(_read(OWNER_PROPOSAL, uid=0, private=True)) == proposal,
+                    "run-authority-changed")
+            power(80000, coordinator.supervisor.remaining(deadline))
+            last = time.monotonic()+5
+        return True
+    _pilot_idle()
+    require(systemd.verify_legacy_inactive() is True and check(), "resource-unavailable")
+    episode = coordinator.notices.Episode()
+    episode.start(review, initial_phase="admission")
+    try:
+        budget = _archive_budget()
+        initial = coordinator._initial_budget(budget, PILOT_STATE, deadline=deadline,
+                                              window_open=check, progress=episode)
+        _archive_check(all(initial.get(k) is True for k in
+            ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")))
+        bundle, exclusions, settings = _archive_layout(proposal, policy, enrollment, review)
+        result = _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
+                                   check, deadline, episode, budget, initial["staging_binding"])
+    except BaseException:
+        episode.finish("failed")
+        raise
+    episode.finish("pending" if result["copy_complete"] else "failed")
+    return result
+
+
 def _pilot_execute():
     require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and sys.dont_write_bytecode
             and socket.gethostname().split(".")[0] == "gway-001", "run-authority-invalid")
@@ -2256,6 +2614,9 @@ def _pilot_execute():
     for name in ("consumed.json", "consumed.json.pending", "terminal.json", "terminal.json.pending"):
         require(not os.path.lexists(PILOT_STATE / name), "run-evidence-replayed")
     record = _parse(_read(AUTHORIZATION, uid=0, private=True))
+    if "request_id" in record:
+        with coordinator.transfer_lock(PILOT_STATE):
+            return _archive_execute(record)
     pin = record["dispatch_sha256"]
     envelope, policy, provider = _installed_inputs(pin, "manual")
     require(envelope["schema_version"] == 3, "run-authority-invalid")

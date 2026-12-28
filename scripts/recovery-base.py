@@ -649,7 +649,7 @@ def retain_static(root, source, excludes, previous, guard, deadline):
 
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
           enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None,
-          checkpoint=None, sync_root=None, capacity=None, archive_only=False):
+          checkpoint=None, sync_root=None, capacity=None, archive_only=False, prepare_archive=None):
     """Copy into private mounts or a reviewed legacy base, then verify.
 
     A fresh direct mount is empty. Explicit restarts admit only unchanged
@@ -669,8 +669,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     used_bytes,used_inodes=(0,0) if on_target else partial_allocation(root,firmware,capture_pin)
     if on_target:
         _check(guard,deadline)
-        require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
-                and not any(firmware.iterdir()),"nonempty direct mount")
+        if prepare_archive is None:
+            require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
+                    and not any(firmware.iterdir()),"nonempty direct mount")
+        else:
+            require(archive_only and callable(prepare_archive), "archive requires a fresh direct target")
     require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
     for src in (source_root,source_firmware):
         require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
@@ -679,7 +682,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         spec, source_root, parent, exclusions, mappings, selected_sqlite)
     if archive_only:
         root_excluded.update({"etc/gway-box/recovery-run-authority.json",
-                              "etc/gway-box/owner-delegation-candidate.json"})
+                              "etc/gway-box/owner-delegation-candidate.json",
+                              "var/lib/gway-box-owner-once", "var/lib/gway-box-opportunities/owner-001-start.json"})
     sidecars=("-wal","-shm","-journal")
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
@@ -847,6 +851,28 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         root_excluded.update(str(rel)+suffix for suffix in sidecars)
     total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
     _check(guard, deadline)
+    if prepare_archive is not None:
+        require(archive_only and on_target and total <= spec["max_bytes"],
+                "base allocation below reviewed bound")
+        for rel in native:
+            src = source_root/rel
+            info = src.lstat()
+            require(stat.S_ISREG(info.st_mode) and sqlite_header(src, info),
+                    "base SQLite inventory changed during copy")
+            size = info.st_size
+            for suffix in sidecars:
+                try:
+                    member = Path(str(src)+suffix).lstat()
+                except FileNotFoundError:
+                    continue
+                require(stat.S_ISREG(member.st_mode), "base SQLite inventory changed during copy")
+                size += member.st_size
+            require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
+                    "native SQLite shadow exceeds RAM bound")
+        _check(guard,deadline)
+        prepare_archive()
+        _check(guard,deadline)
+        require(not any(root.iterdir()) and not any(firmware.iterdir()), "nonempty direct mount")
     restarting = on_target and checkpoint is not None and checkpoint.previous is not None
     if restarting:
         used_bytes,used_inodes = retain_static(root,source_root,root_excluded,checkpoint.previous,guard,deadline)

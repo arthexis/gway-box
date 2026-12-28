@@ -715,11 +715,11 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     "target_health_verified","board_power_health_clear"),True)
             mounted.recheck.return_value = flags
             mounted.copy_boundary.return_value = True
-            def copy_archive(target=enrollment):
+            def copy_archive(target=enrollment, prepare=None):
                 return composer.write_admitted_archive(proposal, approved_digest=composer.digest(proposal),
                     mounted=mounted, source_root=source, source_firmware=boot, exclusions=[], settings={k:v for k,v in settings.items() if k != "exclusions"},
                     enrollment=target, source_identity=dict(root_uuid="old-r", boot_uuid="old-b",
-                    root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60)
+                    root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60, prepare=prepare)
             with self.assertRaises(ValueError):
                 copy_archive(dict(enrollment, reader_serial="other"))
             with patch.dict(flags, all_namespace_mounts_holders_swap_clear=False), self.assertRaises(ValueError):
@@ -730,7 +730,17 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mounted.require_capacity.side_effect = None
             self.assertFalse(list((dest/"root").iterdir()))
             self.assertFalse(list((dest/"firmware").iterdir()))
-            result = copy_archive()
+            mounted.started = False
+            calls = []
+            def prepare():
+                calls.append(True)
+                mounted.started = True
+            with patch.object(composer.runtime.assembly.base_capture.shutil, "disk_usage",
+                              return_value=SimpleNamespace(free=0)), self.assertRaises(ValueError):
+                copy_archive(prepare=prepare)
+            self.assertEqual(calls, [])
+            result = copy_archive(prepare=prepare)
+            self.assertEqual(calls, [True])
             self.assertEqual(result["status"], "base-generated")
             self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
             self.assertIn("continuity-unknown-review-before-forwarding",
