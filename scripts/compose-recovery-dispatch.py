@@ -1017,12 +1017,15 @@ RUNTIME_189 = {
 }
 
 
-def prior_review(draft, *, special_upgrade=False, temporary_upgrade=False, dedicated_upgrade=False, isolated_upgrade=False, archive_upgrade=False, proposal_release=False, system_release=False, on_demand_upgrade=False):
+def prior_review(draft, *, activity_upgrade=False, special_upgrade=False, temporary_upgrade=False, dedicated_upgrade=False, isolated_upgrade=False, archive_upgrade=False, proposal_release=False, system_release=False, on_demand_upgrade=False):
     inventory, _, _, pins = source_inputs()
     order = [row["id"] for row in inventory["groups"]]
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
     require(not (proposal_release and system_release))
+    if activity_upgrade:
+        manifest["scripts/recovery-installed.py"] = "b50787463bd5195222c747aefb39a241510fe80595644454e91a197a86eabe26"
+        return dict(draft, source_sha256=digest(dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))))
     if special_upgrade:
         manifest.update({"scripts/recovery-installed.py": "05d6f55adc528d6220f15324e176f650ec3a4e0ee521cf495b7da147b97c150c",
                          "scripts/recovery-base.py": "8aa1e49602a94ace7e397e391e874dc4797a19f72b8101179f158498fac496ae"})
@@ -1201,6 +1204,8 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
             old = dict(proposal, inputs_sha256=digest(prior_review(draft, temporary_upgrade=True)))
         if stored != private.encode_private(old):
             old = dict(proposal, inputs_sha256=digest(prior_review(draft, special_upgrade=True)))
+        if stored != private.encode_private(old):
+            old = dict(proposal, inputs_sha256=digest(prior_review(draft, activity_upgrade=True)))
         require(stored == private.encode_private(old))
         archive_sources(old)
     else:
@@ -1378,7 +1383,8 @@ def stage_owner_review(root):
                           private.encode_private(prior_review(draft, isolated_upgrade=True)),
                           private.encode_private(prior_review(draft, dedicated_upgrade=True)),
                           private.encode_private(prior_review(draft, temporary_upgrade=True)),
-                          private.encode_private(prior_review(draft, special_upgrade=True))):
+                          private.encode_private(prior_review(draft, special_upgrade=True)),
+                          private.encode_private(prior_review(draft, activity_upgrade=True))):
             return status("owner-review-drift")
         require(not existing())
         return receipt("unchanged", draft, before)

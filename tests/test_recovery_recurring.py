@@ -170,7 +170,7 @@ class RecurringTests(unittest.TestCase):
         self.pilot_grant()
         def candidate(**options):
             self.assertNotIn("resume_from", options)
-            self.assertIs(options["owner_target_check"], installed._pilot_recheck)
+            self.assertIs(options["owner_target_check"], installed._pilot_target)
             options["owner_target_check"]({}, {})
             request = options["review"]["request_id"]
             self.assertEqual(json.loads((self.directory/"consumed.json").read_bytes())["request_id"], request)
@@ -188,7 +188,6 @@ class RecurringTests(unittest.TestCase):
             replace(installed, "_component_bytes")
             replace(installed, "_remember")
             replace(installed, "_pilot_selection")
-            replace(installed, "_pilot_idle")
             target = replace(installed, "_pilot_target")
             replace(c.runtime, "_observe", return_value={})
             replace(c.runtime.card.media, "match", return_value={})
@@ -244,9 +243,6 @@ class RecurringTests(unittest.TestCase):
                                  (root["children"][0], dict(mountpoints=[None]))):
                 with patch.dict(item, change), self.assertRaises(ValueError):
                     installed._pilot_target(matched, view.obs)
-        with patch.object(installed.subprocess, "check_output", side_effect=[b"[]", b"Runner.Worker\n"]), \
-             self.assertRaises(ValueError):
-            installed._pilot_idle()
 
     def test_manual_unit_has_no_schedule_or_argument_channel(self):
         path = Path(__file__).resolve().parents[1] / "packaging/systemd/gway-box-owner-once.service"
