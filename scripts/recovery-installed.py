@@ -1957,7 +1957,7 @@ def _pilot_target(device, observation):
             "target-not-authorized")
 
 
-OWNER_PROPOSAL = Path("/etc/gway-box/owner-dispatch-proposal-v3.json")
+OWNER_PROPOSAL = Path("/etc/gway-box/owner-dispatch-proposal-v3-system.json")
 PILOT_ABSENCES = {"postgres": "debian-local-cluster-not-applicable",
                   "reports-cursors": "disabled-forwarder-no-local-state"}
 
