@@ -79,6 +79,31 @@ class OwnerPreview(unittest.TestCase):
             media, power = r._archive_components()
             self.assertTrue(callable(power))
             self.assertTrue(callable(media.__globals__["_require_clean"]))
+            # Reproduce the systemd 252 final propagation setting at the
+            # real custody boundary. Never call mount(2) or open a device.
+            from unittest.mock import Mock
+            scope = media.__globals__
+            directory = self.root / "private-fixture"
+            directory.mkdir()
+            owner = Mock(opened={"8:17":(123,)})
+            for propagation in ("shared:7 master:3", "master:3"):
+                mountinfo = "29 22 179:2 / / rw " + propagation + " - ext4 /dev/root rw"
+                mount = Mock(side_effect=OSError(13, "sensitive-fixture"))
+                with patch.dict(scope, _text=lambda path:mountinfo, _mount=mount):
+                    try:
+                        with scope["Custody"]._partition(owner, "8:17", "vfat", "ro", directory):
+                            self.fail("fixture must not mount")
+                    except (ValueError, OSError) as error:
+                        reason = r.public_reason(error)
+                        self.assertNotIn("private-fixture", reason)
+                        self.assertNotIn("sensitive-fixture", reason)
+                        if propagation.startswith("shared"):
+                            self.assertRegex(reason, r"media-mount-propagation-line-\d+-invalid-value")
+                            mount.assert_not_called()
+                        else:
+                            self.assertRegex(reason, r"media-partition-line-\d+-os-errno-13")
+                            mount.assert_called_once()
+
             for path, raw in files.items():
                 with patch.dict(files, {path:raw + b"# drift"}), self.assertRaises(ValueError):
                     r._archive_components()
@@ -715,8 +740,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         play = (ROOT/"packaging/ansible/install-owner-review-001.yml").read_text()
         self.assertIn(hashlib.sha256(unit).hexdigest(), play)
         self.assertIn(b"PrivateMounts=yes\n", unit)
-        self.assertIn(hashlib.sha256(unit.replace(b"PrivateMounts=yes\n", b"")).hexdigest(), play)
-        self.assertIn("box_unit.results[1].stat.checksum == previous_sha", play)
+        self.assertIn(b"MountFlags=slave\n", unit)
+        old = unit.replace(b"MountFlags=slave\n", b"")
+        self.assertIn(hashlib.sha256(old).hexdigest(), play)
+        self.assertIn(hashlib.sha256(old.replace(b"PrivateMounts=yes\n", b"")).hexdigest(), play)
+        self.assertIn("'MountFlags=slave'", play)
+        self.assertIn("box_unit.results[1].stat.checksum in [previous_sha, isolated_sha]", play)
         self.assertIn("'PrivateMounts=yes'", play)
         self.assertIn("BOX_OWNER_UNIT static-inactive", play)
         self.assertIn("force: false", play)

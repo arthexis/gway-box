@@ -1848,9 +1848,30 @@ def _reason(exc):
         return "installed-recovery-"+exc.args[0].lower().replace("/", "-").replace(" ", "-")
     reason = _failure_operation(exc)+"-"+_failure_kind(exc)
     component = False
+    location = None
     trace=exc.__traceback__
     while trace:
         code=trace.tb_frame.f_code
+        if trace.tb_frame.f_globals is globals() and code.co_name in {
+                "_archive_inputs", "_archive_execute", "_archive_layout", "_archive_budget",
+                "_archive_selection", "_archive_absences", "_archive_projection", "_archive_swap",
+                "_archive_pins", "_pilot_recheck", "_pilot_target", "_pilot_idle",
+                "_archive_transfer", "archive_sources", "archive_base_spec", "write_admitted_archive"}:
+            label = code.co_name.strip("_").replace("_", "-")
+            stage = trace.tb_frame.f_locals.get("failure_stage")
+            if code.co_name == "_archive_execute" and stage in ("budget", "layout", "packages", "transfer"):
+                label = "archive-" + stage
+            location = (label, trace.tb_lineno)
+        if code.co_filename == str(_archive_path("media")) and code.co_name in {
+                "_private", "_partition", "_preflight", "hold", "_check_capacity", "_namespace_scan",
+                "_namespaces", "_mountinfo", "_inspect", "_check_mounts", "_normalized_observation",
+                "_probe", "_block", "_mount", "_unmount", "_holders_swap", "writable",
+                "_require_clean", "require_capacity", "_volume", "_pair", "_staging_evidence"}:
+            label = {"_private": "mount-propagation", "_partition": "partition",
+                     "_check_capacity": "capacity"}.get(code.co_name, code.co_name.strip("_").replace("_", "-"))
+            location = ("media-" + label, trace.tb_lineno)
+        if code.co_filename == str(_archive_path("root")) and code.co_name == "_power":
+            location = ("board-health", trace.tb_lineno)
         if code.co_filename==str(COMPONENTS/"root.py"):
             component = True
             reason = {"_power":"board-health", "_identity":"runtime-identity",
@@ -1865,6 +1886,8 @@ def _reason(exc):
             if code.co_name in ("cfg","authority","recheck","archive_boundary_recheck"):
                 reason="owner-contract-or-evidence-invalid"
         trace=trace.tb_next
+    if location and not component:
+        reason = f"{location[0]}-line-{location[1]}-" + _failure_kind(exc)
     if component:
         reason += "-"+_failure_kind(exc)
     return "installed-recovery-"+reason
@@ -2408,11 +2431,18 @@ def _archive_pins(proposal, raw, enrollment, source):
                 operational_policy_sha256=policy)
 
 
+ARCHIVE_MODULES = {"media": "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1",
+                   "root": "c6e710e1340c6a31f1bfc84bfac98327bec0f8fc66b2098474a32d7be947853c"}
+
+
+def _archive_path(name):
+    return Path(__file__).parent / ("archive-" + name + "-" + ARCHIVE_MODULES[name] + ".py")
+
+
 def _archive_components():
     components = {}
-    for name, pin in (("media", "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1"),
-                      ("root", "c6e710e1340c6a31f1bfc84bfac98327bec0f8fc66b2098474a32d7be947853c")):
-        path = Path(__file__).parent / ("archive-" + name + "-" + pin + ".py")
+    for name, pin in ARCHIVE_MODULES.items():
+        path = _archive_path(name)
         raw = _read(path, uid=0, private=False)
         require(hashlib.sha256(raw).hexdigest() == pin, "owner-contract-invalid")
         components[name] = _compile_builder(raw, path)
@@ -2583,18 +2613,22 @@ def _archive_execute(record):
     episode = coordinator.notices.Episode()
     episode.start(review, initial_phase="admission")
     try:
+        failure_stage = "budget"
         budget = _archive_budget()
         initial = coordinator._initial_budget(budget, PILOT_STATE, deadline=deadline,
                                               window_open=check, progress=episode)
         _archive_check(all(initial.get(k) is True for k in
             ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")))
+        failure_stage = "layout"
         bundle, exclusions, settings = _archive_layout(proposal, policy, enrollment, review)
+        failure_stage = "packages"
         with coordinator.system.hold_debian_packages() as packages:
             def protected(force=False):
                 if force:
                     coordinator._proof(packages, {}, ("root_package_lock_held",))
                 return check(force)
             protected(True)
+            failure_stage = "transfer"
             result = _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
                                        protected, deadline, episode, budget, initial["staging_binding"])
             protected(True)
