@@ -479,6 +479,27 @@ def owner_material(root):
                 admitted=False, dispatch_created=False, media_authorized=False)
 
 
+def proposal_coverage(draft):
+    """Project only known public keys and enums from the final sanitized selection."""
+    report = draft["comparison"]
+    rows = {r["id"]: r for r in draft["selection_candidate"]["bindings"]}
+    require(set(rows) == set(installed.PILOT_RESOURCES))
+    states = {}
+    for key in sorted(installed.PILOT_RESOURCES):
+        state = report["resources"][key]["local"]
+        require(state in ("include", "exclude", "regenerable", "pending",
+                          "absent", "ownership-drift", "undeclared"))
+        states.setdefault(state, []).append(key)
+    candidates = sorted(k for k, row in rows.items()
+                        if row["basis"]["kind"] == "owner-source" and row["selectors"])
+    return dict(local=states, candidate_selectors=candidates,
+                unresolved=sorted(set(rows) - set(candidates)),
+                additional_count=report["additional_local_resources"],
+                kindle_pair_candidate=bool(report["paired_archive_selectors"]
+                                           and {"kindle-state", "worktrees"} <= set(candidates)),
+                authenticated=False, admitted=False)
+
+
 def stage_owner_review(root):
     folder = root / "etc/gway-box"
     def existing():
@@ -498,13 +519,17 @@ def stage_owner_review(root):
     target = folder / "owner-proposal.json"
     if os.path.lexists(target):
         before = installed._read(target, uid=os.geteuid(), private=True)
-        return status("unchanged" if before == private.encode_private(draft)
-                      else "owner-review-drift")
+        if before != private.encode_private(draft):
+            return status("owner-review-drift")
+        require(not existing())
+        return dict(status("unchanged"), coverage=proposal_coverage(draft))
     with private.private_parent(target) as (fd, _):
         parent = private.stamp(os.fstat(fd))
     require(owner_material(root) == draft and not existing())
     private.write_private(target, draft, expected_parent=parent)
-    return status("private-proposal-created")
+    require(not existing() and installed._read(target, uid=os.geteuid(), private=True)
+            == private.encode_private(draft))
+    return dict(status("private-proposal-created"), coverage=proposal_coverage(draft))
 
 
 def main(argv=None):
