@@ -205,6 +205,23 @@ class OwnerPreview(unittest.TestCase):
         self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
         self.assertEqual(self.snapshot()[target], after[target])
 
+    def test_normal_install_preserves_prior_review_and_disabled_state(self):
+        target = self.owner_inputs()
+        for relative in ("opt/gway-box-owner/disabled",
+                         "var/lib/gway-box-owner-review/owner-proposal.json",
+                         "etc/gway-box/owner-once-review.json"):
+            with self.subTest(relative=relative):
+                marker = self.root / relative
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_bytes(b"private")
+                before = self.snapshot()
+                with patch.object(composer, "owner_material", side_effect=AssertionError):
+                    result = composer.stage_owner_review(self.root)
+                self.assertEqual(result["status"], "existing-configuration-preserved")
+                self.assertFalse(target.exists())
+                self.assertEqual(self.snapshot(), before)
+                marker.unlink()
+
     def test_existing_or_unsafe_inputs_never_replaced(self):
         self.assertEqual(composer.stage_owner_review(self.root)["status"], "existing-configuration-preserved")
         target = self.owner_inputs()

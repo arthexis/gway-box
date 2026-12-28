@@ -481,7 +481,11 @@ def owner_material(root):
 def stage_owner_review(root):
     folder = root / "etc/gway-box"
     def existing():
-        return any(os.path.lexists(folder / name) for name in
+        return any(os.path.lexists(path) for path in (
+            root / "opt/gway-box-owner/disabled",
+            root / "var/lib/gway-box-owner-review/owner-proposal.json",
+            folder / "owner-once-review.json",
+        )) or any(os.path.lexists(folder / name) for name in
                    ("recovery-dispatch.json", "recovery-run-authority.json",
                     "owner-delegation.json", "owner-delegation-candidate.json"))
     def status(value):
