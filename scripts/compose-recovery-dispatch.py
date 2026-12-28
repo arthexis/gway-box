@@ -243,7 +243,7 @@ def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, s
     import copy
     fleet = load("recovery-fleet")
     require(template["schema_version"] == 2 and "fleet" not in template)
-    require(type(modes) is list and modes and template["review"]["mode"] in modes)
+    require(type(modes) is list and modes == ["manual"] and template["review"]["mode"] == "manual")
     profile = installed._parse(profile_bytes)
     binding = fleet.dispatch_binding(profile_bytes, profile_pin, profile["direct"]["paths"])
     source = selected.supervisor.canonical_json(template)

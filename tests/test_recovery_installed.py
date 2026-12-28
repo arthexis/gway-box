@@ -298,7 +298,7 @@ class InstalledTests(unittest.TestCase):
                     return fd
                 options = dict(profile_bytes=(release/"profile.json").read_bytes(),profile_pin=fx.pin,
                     release_fd=directory(release),system_fd=directory(system),components=sources,
-                    provider=self.provider,policy=self.f.kw["policy_raw"],modes=["manual","scheduled"],services={})
+                    provider=self.provider,policy=self.f.kw["policy_raw"],modes=["manual"],services={})
                 with self.assertRaisesRegex(ValueError,"node-profile-changed"):
                     composer.compose_node(template,choices=raw_choices+b" ",**options)
                 with self.assertRaises(ValueError):
@@ -318,7 +318,7 @@ class InstalledTests(unittest.TestCase):
         def read(path, **kwargs):
             if path==installed.AUTHORIZATION:
                 return json.dumps(dict(schema_version=1,dispatch_sha256=self.pin,enabled=True,
-                    erase_enrollment_sha256=b["review"]["enrollment_sha256"],modes=["manual","scheduled"],
+                    erase_enrollment_sha256=b["review"]["enrollment_sha256"],modes=["manual"],
                     valid_from=0,valid_until=authority_end)).encode()
             if path==installed.DISPATCH:
                 return installed.selected.supervisor.canonical_json(document)
@@ -533,7 +533,7 @@ class InstalledTests(unittest.TestCase):
         self.loader=loader
         with self.assertRaises(ValueError): self.dispatch()
         self.assertNotIn("execute",self.calls)
-        self.assertEqual(len(list(self.slot.iterdir())),1)
+        self.assertFalse(list(self.slot.iterdir()))
 
     def test_actual_system_scope_is_composed_with_owner_and_journal(self):
         sf=self.manager()

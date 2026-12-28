@@ -111,7 +111,7 @@ class Laboratory(unittest.TestCase):
             (folder/"package").write_bytes(package)
         fixture.release()
         plan = fixture.run_plan()
-        with self.assertRaises(ValueError): fixture.run_plan("scheduled")
+        fixture.run_plan("scheduled", valid=False)
         base = profiles.discovery.BASE
         owners[base] = Mock(pins=plan["pins"][base],methods={"boot":"stable-tree"})
         owners[base].verify.return_value = True

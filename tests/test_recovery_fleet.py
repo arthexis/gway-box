@@ -61,6 +61,9 @@ class Fleet(unittest.TestCase):
                            capture_output=True, text=True, timeout=15)
         self.assertEqual(p.returncode, 0 if valid else 2, p.stderr+p.stdout)
         self.assertNotIn("synthetic-reader", p.stdout)
+        if not valid and mode == "scheduled":
+            self.assertIn("invalid choice", p.stderr)
+            return
         data = json.loads(p.stdout)
         self.assertFalse(data["admitted"])
         if not valid:
@@ -74,7 +77,7 @@ class Fleet(unittest.TestCase):
         plan = self.run_plan(publish=candidate)
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         self.assertEqual(plan, self.run_plan(publish=candidate))
-        with self.assertRaises(ValueError): self.run_plan("scheduled")
+        self.run_plan("scheduled", valid=False)
         original = target.read_bytes()
         self.profile["exclusions"]["other"] = "excluded"
         candidate.write_bytes(json.dumps(self.profile).encode())
@@ -97,7 +100,7 @@ class Fleet(unittest.TestCase):
 
     def test_minimal_and_isolation(self):
         plan = self.run_plan()
-        with self.assertRaises(ValueError): self.run_plan("scheduled")
+        self.run_plan("scheduled", valid=False)
         self.assertEqual(plan["order"], [discovery.BASE])
         self.assertIn("mail", plan["omitted"])
         self.assertEqual(plan["exclusions"], self.profile["exclusions"])
@@ -289,7 +292,7 @@ class Fleet(unittest.TestCase):
 
     def check_rich(self, inv, graph, methods, read):
         compiled = self.run_plan()
-        with self.assertRaises(ValueError): self.run_plan("scheduled")
+        self.run_plan("scheduled", valid=False)
         fleet.bind_selection(compiled, inv, read("dependencies"))
         import copy
         changed = copy.deepcopy(compiled)

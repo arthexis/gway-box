@@ -43,6 +43,24 @@ class OwnerPreview(unittest.TestCase):
             with self.assertRaises(ValueError):
                 receiver._archive_policy()
 
+    def test_requested_either_side_of_former_close(self):
+        import datetime as dt
+        r = composer.installed
+        data = json.loads((ROOT/"docs/recovery/gway-001.example.json").read_bytes())
+        self.assertNotIn("schedule", data)
+        for hour, minute in ((11,59), (12,1), (23,59)):
+            instant = dt.datetime(2026,12,27,hour,minute,tzinfo=dt.timezone.utc)
+            with patch.object(r,"datetime", wraps=dt.datetime) as clock, \
+                 patch.object(r,"_archive_inputs",return_value=({},b"{}",data,{},{})), \
+                 patch.object(r,"_archive_components"), patch.object(r,"_archive_pins",return_value={}), \
+                 patch.object(r,"_pilot_idle"), patch.object(r.systemd,"verify_legacy_inactive",return_value=True), \
+                 patch.object(r.os.path,"lexists",return_value=False):
+                clock.now.return_value = instant
+                token = r.archive_grant("a"*32)
+                self.assertEqual(token["valid_until"], int(instant.timestamp())+14400)
+                with patch.object(r.time,"time",return_value=token["valid_until"]), self.assertRaises(ValueError):
+                    r._archive_execute(token)
+
     def test_admission_systemd_252(self):
         receiver = composer.installed
         own = b"  123 gway-box-owner-once.service start running\n"
@@ -709,6 +727,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         (boot/"config.txt").write_text("arm_64bit=1\n")
         (boot/"kernel8.img").write_bytes(b"fixture")
         (source/"etc/systemd/system").mkdir(parents=True)
+        for name in ("gway-box-backup.timer", "gway-001-recovery-backup.timer", "external.timer"):
+            (source/"etc/systemd/system"/name).write_bytes(b"fixture")
         init = source/"usr/lib/systemd/systemd"
         init.parent.mkdir(parents=True)
         init.write_bytes(bytes.fromhex("7f454c460201"+"00"*12+"b700"))
@@ -783,6 +803,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertTrue(result["boot_reference_verified"])
             self.assertFalse(result["restore_verified"] or result["boot_tested"] or result["application_replay"])
             self.assertEqual(card.read_limits(result), card.recovery_limits(proposal["template"]["selection"]))
+            for name in ("gway-box-backup.timer","gway-001-recovery-backup.timer"):
+                self.assertEqual((dest/"root/etc/systemd/system"/name).readlink(),Path("/dev/null"))
+                self.assertEqual((source/"etc/systemd/system"/name).read_bytes(),b"fixture")
+            self.assertEqual((dest/"root/etc/systemd/system/external.timer").read_bytes(),b"fixture")
             self.assertIn("systemd.unit=gway-box-archive.target", (dest/"firmware/cmdline.txt").read_text())
             self.assertNotIn("systemd.unit=", (boot/"cmdline.txt").read_text())
             self.assertNotIn("abcdef00-02", (source/"etc/fstab").read_text())

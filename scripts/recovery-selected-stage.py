@@ -915,9 +915,6 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     with admission(MappingProxyType(pins), staging_binding) as held:
         def check():
             supervisor.remaining(deadline)
-            now = datetime.now(timezone.utc)
-            if not opening.astimezone(timezone.utc) <= now < closing.astimezone(timezone.utc):
-                raise Deferred("approved capture window changed or ended")
             info = supervisor.private_directory(parent).lstat()
             if (info.st_dev, info.st_ino) != staging_binding:
                 raise Deferred("private staging binding changed")
@@ -1016,8 +1013,6 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
         raise Deferred("private staging binding changed after scope exit")
     _verify_stage_after_exit(destination, staged, stage_identity, deadline, seals)
     supervisor.remaining(deadline)
-    if datetime.now(timezone.utc) >= closing.astimezone(timezone.utc):
-        raise Deferred("approved capture window ended before execution receipt")
     outcome = {**pins, "schema_version": 1, "status": "selected-stage-verified",
                "stage_receipt_sha256": staged["receipt_sha256"],
                "outer_scope_exit_verified": True, "backup_admitted": False,

@@ -1026,6 +1026,16 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require((firmware/"config.txt").read_bytes() == (source_firmware/"config.txt").read_bytes(),
                     "archive command changed")
             _archive_write(unit, ARCHIVE_UNIT)
+            # In the offline image only. Preserve any legacy fragment as data.
+            for name in ("gway-box-backup.timer", "gway-001-recovery-backup.timer"):
+                timer = unit.parent / name
+                if os.path.lexists(timer):
+                    previous = timer.with_name(name + ".saved")
+                    require((timer.is_symlink() or stat.S_ISREG(timer.lstat().st_mode))
+                            and not os.path.lexists(previous), "unsafe archive publication")
+                    timer.rename(previous)
+                timer.symlink_to("/dev/null")
+                require(os.readlink(timer) == "/dev/null", "archive unit changed")
             if sync_root is not None:
                 sync_root(root)
             _check(guard, deadline)
