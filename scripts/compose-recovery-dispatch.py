@@ -388,16 +388,21 @@ def profile_preview(root, handoffs=()):
     inventory, graph, _, _ = source_inputs()
     catalog = fleet.legacy_selection(inventory, graph)
     baseline = installed._parse(source_bytes("docs/recovery/gway-001.selection.json"))
-    selection, receipt = private.compose(inventory, graph, baseline, handoffs)
+    if handoffs:
+        selection, receipt = private.compose(inventory, graph, baseline, handoffs)
+        amended = receipt["amended_resource_count"]
+    else:
+        private.selection.validate(inventory, graph, baseline)
+        selection, amended = baseline, 0
     # Compile the reviewed checkout's own providers only. No site, marker
     # or handoff can choose executable code or a filename.
     names = catalog["profile"]["required"]
     def builder(key):
         path = "owners/components/" + key + ".py"
         return installed._compile_builder(source_bytes(path), ROOT / path)
-    adapters = builder("group-adapters").owner_module
+    adapters = builder("group-adapters").__globals__
     profiles = {key: builder("group-" + key) for key in names}
-    adapters.validate_profiles(dict(inventory=inventory, dependencies=graph,
+    adapters["validate_profiles"](dict(inventory=inventory, dependencies=graph,
                                     selection=selection, review=dict(box_id=BOX)),
                                runtime=runtime, profiles=profiles)
     bindings = {r["id"]: r for r in selection["bindings"]}
@@ -420,7 +425,7 @@ def profile_preview(root, handoffs=()):
                and len(work) == 1 and tuple(private.selection.kindle_delegation(bindings, work[0]))
                == ("state", "devices"))
     return dict(status="owner-review-required", operation=operation, groups=names,
-                resources=disposition, proposed_amendments=receipt["amended_resource_count"],
+                resources=disposition, proposed_amendments=amended,
                 additional_local_resources=len(set(local["resources"]) - set(bindings)),
                 paired_archive_selectors=archive, handoffs_authenticated=False,
                 dispatch_created=False, admitted=False, activation_authorized=False)
