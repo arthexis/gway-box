@@ -376,15 +376,166 @@ def process(directory, pin, now, *, write=False):
             "generation_evidence_bound": bundle["plan"]["schema_version"]==2}
 
 
+def _profile_material(root, handoffs):
+    """Compare local init/update with 001's reviewed source. Never authorize it."""
+    fleet = load("recovery-fleet")
+    directory = root / "etc/gway-box"
+    operation = "update" if os.path.lexists(directory / fleet.NODE_PROFILE) else "init"
+    args = argparse.Namespace(operation=operation, from_dispatch=None,
+                              **{key: [] for key in fleet.CHOICES})
+    local, _, _, proposed = fleet.proposal(root, args)
+    require(local["box_id"] == BOX)
+    inventory, graph, _, _ = source_inputs()
+    catalog = fleet.legacy_selection(inventory, graph)
+    baseline = installed._parse(source_bytes("docs/recovery/gway-001.selection.json"))
+    if handoffs:
+        selection, receipt = private.compose(inventory, graph, baseline, handoffs)
+        amended = receipt["amended_resource_count"]
+    else:
+        private.selection.validate(inventory, graph, baseline)
+        selection, amended = baseline, 0
+    # Compile the reviewed checkout's own providers only. No site, marker
+    # or handoff can choose executable code or a filename.
+    names = catalog["profile"]["required"]
+    def builder(key):
+        path = "owners/components/" + key + ".py"
+        return installed._compile_builder(source_bytes(path), ROOT / path)
+    adapters = builder("group-adapters").__globals__
+    profiles = {key: builder("group-" + key) for key in names}
+    adapters["validate_profiles"](dict(inventory=inventory, dependencies=graph,
+                                    selection=selection, review=dict(box_id=BOX)),
+                               runtime=runtime, profiles=profiles)
+    bindings = {r["id"]: r for r in selection["bindings"]}
+    require(set(bindings) == set(catalog["claims"]) == installed.PILOT_RESOURCES)
+    disposition = {}
+    for key, expected in catalog["claims"].items():
+        observed = local["resources"].get(key)
+        state = "undeclared"
+        if observed is not None:
+            if any(observed[k] != expected[k] for k in ("owner", "method")):
+                state = "ownership-drift"
+            elif not observed["present"]:
+                state = "absent"
+            else:
+                state = observed["choice"]
+        disposition[key] = dict(local=state, basis=bindings[key]["basis"]["kind"])
+    work = [row["path"] for row in bindings["worktrees"]["selectors"]
+            if row["kind"] == "git-worktree" and Path(row["path"]).name == "kindle-postbox"]
+    archive = (bindings["kindle-state"].get("kindle_disposition") == "archive-only-v1"
+               and len(work) == 1 and tuple(private.selection.kindle_delegation(bindings, work[0]))
+               == ("state", "devices"))
+    report = dict(status="owner-review-required", operation=operation, groups=names,
+                resources=disposition, proposed_amendments=amended,
+                additional_local_resources=len(set(local["resources"]) - set(bindings)),
+                paired_archive_selectors=archive, handoffs_authenticated=False,
+                dispatch_created=False, admitted=False, activation_authorized=False)
+    return report, installed._parse(proposed), selection
+
+
+def profile_preview(root, handoffs=()):
+    return _profile_material(root, handoffs)[0]
+
+
+def owner_material(root):
+    """Build an inert review from the approved local inputs, never an admission."""
+    folder = root / "etc/gway-box"
+    fleet = load("recovery-fleet")
+    fleet._trusted(root / "etc", directory=True)
+    fleet._trusted(folder, directory=True, private=True)
+    sources = folder / "owner-handoffs.d"
+    amendments = []
+    if os.path.lexists(sources):
+        fleet._trusted(sources, directory=True, private=True)
+        total = 0
+        for path in sources.iterdir():
+            require(len(amendments) < 100 and path.suffix == ".json")
+            change = private.read_private(path)
+            total += len(json.dumps(change, ensure_ascii=True))
+            require(total <= installed.LIMIT)
+            amendments.append(change)
+    report, profile, selection = _profile_material(root, amendments)
+    def read(path, secret):
+        return installed._read(path, uid=os.geteuid(), private=secret)
+    policy_raw = read(folder / "recovery-policy.json", True)
+    policy = selected.schedule.policy_module.parse(policy_raw)
+    selected.schedule.policy_module.validate(policy)
+    require(policy["box_id"] == BOX)
+    owners = root / "opt/gway-box/owners"
+    provider = read(owners / "recovery-provider.py", False)
+    require(provider == source_bytes("owners/recovery-provider.py"))
+    site = read(owners / "components/site.py", False)
+    # Retain historical provenance only in the comparison. A public path is
+    # never promoted to a selected private resource.
+    for row in selection["bindings"]:
+        if row["basis"]["kind"] != "owner-source":
+            row.update(basis={"kind": "unresolved"}, selectors=[])
+    inventory, graph, _, pins = source_inputs()
+    private.selection.validate(inventory, graph, selection)
+    return dict(version=1, node_profile_candidate=profile, selection_candidate=selection,
+                comparison=report, source_sha256=digest(pins), site_sha256=raw_hash(site),
+                policy_sha256=raw_hash(policy_raw), provider_sha256=raw_hash(provider),
+                requested_scope="full-system-complete-kindle-archive-only",
+                admitted=False, dispatch_created=False, media_authorized=False)
+
+
+def stage_owner_review(root):
+    folder = root / "etc/gway-box"
+    def existing():
+        return any(os.path.lexists(folder / name) for name in
+                   ("recovery-dispatch.json", "recovery-run-authority.json",
+                    "owner-delegation.json", "owner-delegation-candidate.json"))
+    def status(value):
+        return dict(status=value, admitted=False, activation_authorized=False,
+                    dispatch_created=False)
+    if existing():
+        return status("existing-configuration-preserved")
+    draft = owner_material(root)
+    target = folder / "owner-proposal.json"
+    if os.path.lexists(target):
+        before = installed._read(target, uid=os.geteuid(), private=True)
+        return status("unchanged" if before == private.encode_private(draft)
+                      else "owner-review-drift")
+    with private.private_parent(target) as (fd, _):
+        parent = private.stamp(os.fstat(fd))
+    require(owner_material(root) == draft and not existing())
+    private.write_private(target, draft, expected_parent=parent)
+    return status("private-proposal-created")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--stage-owner-review", action="store_true",
+                        help="Owner installation phase on 001, stage only an inactive private proposal")
+    parser.add_argument("--profile-preview", action="store_true",
+                        help="Compare local owner choices with 001 source contracts, without publishing")
+    parser.add_argument("--handoff", action="append", type=Path, default=[],
+                        help="Private owner amendment for --profile-preview only")
     parser.add_argument("--source-pins", action="store_true")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--review-sha256")
     parser.add_argument("--write-draft", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.source_pins:
+        require(not args.handoff or args.profile_preview)
+        if args.stage_owner_review:
+            import socket
+            require(not args.profile_preview and not args.source_pins and args.directory is None
+                    and args.review_sha256 is None and not args.write_draft and not args.handoff
+                    and sys.flags.isolated and sys.dont_write_bytecode
+                    and os.getresuid() == (0, 0, 0) and socket.gethostname().split(".")[0] == BOX)
+            result = stage_owner_review(Path("/"))
+        elif args.profile_preview:
+            require(not args.source_pins and args.directory is None and args.review_sha256 is None
+                    and not args.write_draft and len(args.handoff) <= 100)
+            changes = []
+            total = 0
+            for path in args.handoff:
+                change = private.read_private(path)
+                total += len(json.dumps(change, ensure_ascii=True).encode("ascii"))
+                require(total <= installed.LIMIT)
+                changes.append(change)
+            result = profile_preview(Path("/"), changes)
+        elif args.source_pins:
             require(args.directory is None and args.review_sha256 is None and not args.write_draft)
             pins = source_inputs()[-1]
             result = {"source_sha256": digest(pins), **pins}

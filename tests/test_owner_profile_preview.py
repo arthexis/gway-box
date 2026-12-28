@@ -24,9 +24,12 @@ owner = load("owner_preview", "packaging/preview-owner-profile.py")
 fleet = load("preview_fleet", "scripts/recovery-fleet.py")
 
 
+composer = load("composer", "scripts/compose-recovery-dispatch.py")
+
+
 class OwnerPreview(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.directory = self.root / "etc/gway-box"
@@ -119,3 +122,105 @@ class OwnerPreview(unittest.TestCase):
                 self.assertEqual(json.loads(output.getvalue()),
                                  {"version": 1, "status": "preview-unavailable"})
             entry.assert_called_once_with()
+
+    def test_real_001_graph_without_private_dispatch(self):
+        self.grant.unlink()
+        before = self.snapshot()
+        result = composer.profile_preview(self.root)
+        self.assertEqual(result["operation"], "init")
+        self.assertEqual(len(result["groups"]), 9)
+        self.assertEqual(len(result["resources"]), 23)
+        self.assertEqual(result["resources"]["boot-root"]["local"], "pending")
+        self.assertEqual(result["resources"]["kindle-state"],
+                         {"local":"undeclared", "basis":"unresolved"})
+        self.assertFalse(result["paired_archive_selectors"])
+        self.assertFalse(result["dispatch_created"] or result["admitted"])
+        self.assertEqual(result["additional_local_resources"], 1)
+        self.assertEqual(before, self.snapshot())
+        for secret in ("app-data", "private-marker", self.identity, "sha256", "/home/"):
+            self.assertNotIn(secret, json.dumps(result))
+
+    def test_private_amendment_never_confers_authority(self):
+        base = json.loads((ROOT/"docs/recovery/gway-001.selection.json").read_text())
+        handoff = dict(schema_version=1, box_id="gway-001", owner="kindle-postbox",
+                       repository="example/private", revision="d"*40,
+                       base_selection_sha256=composer.private.selection.canonical_digest(base),
+                       changes=[dict(resource="kindle-state", reason="Private synthetic owner proposal",
+                                     kindle_disposition="archive-only-v1",
+                                     selectors=[dict(id="state", kind="directory", path="/lab/private-state")])])
+        before = self.snapshot()
+        result = composer.profile_preview(self.root, [handoff])
+        self.assertEqual(result["proposed_amendments"], 1)
+        self.assertFalse(result["paired_archive_selectors"] or result["handoffs_authenticated"])
+        self.assertNotIn("private", json.dumps(result))
+        with self.assertRaises(ValueError):
+            composer.profile_preview(self.root, [dict(handoff, owner="other")])
+        self.assertEqual(before, self.snapshot())
+
+    def test_preview_cli_is_read_only_and_respects_existing_decisions(self):
+        result, target, prior, data = fleet.proposal(self.root, SimpleNamespace(
+            operation="init", from_dispatch=None, include=[], exclude=["app-data"],
+            regenerable=[], pending=[]))
+        fleet.apply_proposal(result,target,prior,data)
+        before = self.snapshot()
+        out = io.StringIO()
+        with patch.object(composer, "Path", side_effect=lambda p: self.root if p=="/" else Path(p)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(composer.main(["--profile-preview"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["operation"], "update")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(composer.main(["--profile-preview", "--write-draft"]), 2)
+        self.assertEqual(before, self.snapshot())
+
+    def owner_inputs(self):
+        self.grant.unlink()
+        self.directory.chmod(0o700)
+        policy = self.directory / "recovery-policy.json"
+        policy.write_bytes((ROOT / "docs/recovery/gway-001.example.json").read_bytes())
+        policy.chmod(0o600)
+        owners = self.root / "opt/gway-box/owners"
+        (owners / "components").mkdir(parents=True)
+        (owners / "recovery-provider.py").write_bytes((ROOT / "owners/recovery-provider.py").read_bytes())
+        (owners / "components/site.py").write_text("raise AssertionError('private-site-never-imported')")
+        return self.directory / "owner-proposal.json"
+
+    def test_staged_proposal_never_activates_and_is_idempotent(self):
+        target = self.owner_inputs()
+        before = self.snapshot()
+        result = composer.stage_owner_review(self.root)
+        self.assertEqual(result["status"], "private-proposal-created")
+        self.assertNotIn("sha256", json.dumps(result))
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        data = json.loads(target.read_bytes())
+        self.assertFalse(data["admitted"] or data["media_authorized"])
+        self.assertEqual(len(data["selection_candidate"]["bindings"]), 23)
+        self.assertTrue(all(not row["selectors"] for row in data["selection_candidate"]["bindings"]))
+        self.assertEqual(data["node_profile_candidate"]["resources"]["boot-root"]["choice"], "pending")
+        after = self.snapshot()
+        self.assertEqual(set(after) - set(before), {target})
+        self.assertFalse(self.profile.exists() or self.grant.exists())
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        self.assertEqual(self.snapshot(), after)
+        (self.root / "opt/gway-box/owners/components/site.py").write_text("updated")
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
+        self.assertEqual(self.snapshot()[target], after[target])
+
+    def test_existing_or_unsafe_inputs_never_replaced(self):
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "existing-configuration-preserved")
+        target = self.owner_inputs()
+        policy = self.directory / "recovery-policy.json"
+        target.symlink_to(policy)
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            composer.stage_owner_review(self.root)
+        self.assertEqual(self.snapshot(), before)
+        target.unlink()
+        policy.chmod(0o644)
+        with self.assertRaises(ValueError):
+            composer.stage_owner_review(self.root)
+        self.assertFalse(target.exists())
+
+    def test_no_staging_when_preview_requested(self):
+        with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(composer.main(["--stage-owner-review","--profile-preview"]), 2)

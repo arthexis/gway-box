@@ -1,0 +1,46 @@
+---
+# Owner-manager entrypoint only. Never select from the inactive Actions job.
+- name: Require the enrolled local installation context before any changes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Refuse other nodes or unprivileged installations
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -IB
+          - -c
+          - "import os, socket, sys; sys.exit(0 if os.getresuid() == (0, 0, 0) and socket.gethostname().split('.')[0] == 'gway-001' else 1)"
+      changed_when: false
+      check_mode: false
+    - name: Require system install with profile tools
+      ansible.builtin.assert:
+        that:
+          - box_timer_stage_root is not defined
+          - (box_timer_install | default(true)) is sameas true
+          - (box_profile_tools | default(true)) is sameas true
+
+- name: Install the unchanged inactive recovery runtime
+  import_playbook: install-recovery-runtime.yml
+  vars:
+    box_timer_install: true
+    box_profile_tools: true
+
+- name: Prepare the local private proposal without admission
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Stage a private proposal once
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -IB
+          - "{{ playbook_dir }}/../../scripts/compose-recovery-dispatch.py"
+          - --stage-owner-review
+      register: owner_proposal
+      changed_when: (owner_proposal.stdout | from_json).status == 'private-proposal-created'
+      when: not ansible_check_mode
