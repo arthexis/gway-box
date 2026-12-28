@@ -1210,6 +1210,60 @@ def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
                               retries=retries))
 
 
+def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadline, enrollment,
+                           source_identity, source_root, source_firmware, exclusions, settings,
+                           progress=None):
+    """Payload only, after sole-use intent and native disposable preparation.
+
+    Does not acquire or erase a target, activate a service, or certify closure.
+    """
+    require(approved_digest == digest(proposal) and guard() is True)
+    owner = mounted.custodian
+    require(owner.live and owner.streaming and owner.disposable and mounted.live and mounted.started)
+    media = runtime.card.media
+    enrolled = media.normalize_enrollment(enrollment)
+    require(owner.enrollment == enrolled and owner.binding["enrollment_sha256"] == media.digest(enrolled))
+    source = Path(source_root)
+    dest = Path(mounted.target_root)
+    firmware = Path(mounted.target_firmware)
+    require(source.resolve(strict=True) == source and source != dest and (source == Path("/") or source not in dest.parents)
+            and dest not in source.parents and owner.paths == {"root":dest, "firmware":firmware})
+    if source == Path("/"):
+        require(dest.stat().st_dev != source.stat().st_dev and firmware.stat().st_dev != source.stat().st_dev)
+    spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
+    require(spec == owner.bundle["plan"]["base_capture"])
+    proof = mounted.recheck()
+    require(all(proof[k] is True for k in ("owner_media_scope_held", "isolated_mount_namespace_held",
+                "all_namespace_mounts_holders_swap_clear", "disposable_target_authorized",
+                "target_health_verified", "board_power_health_clear")))
+    mounted.require_capacity()
+    def active():
+        return guard() is True and mounted.copy_boundary() is True
+    require(active())
+    outcome = runtime.assembly.base_capture.build(spec, root=dest, firmware=firmware,
+        source_root=source, source_firmware=source_firmware, exclusions=exclusions,
+        mappings=[], selected_sqlite=(), enrollment=enrolled, source_identity=source_identity,
+        guard=active, deadline=deadline, capture_pin=approved_digest, on_target=True,
+        archive_only=True, progress=progress)
+    require(active())
+    result = dict(outcome, restore_verified=False, application_replay=False,
+                  forwarding_enabled=False, initialize_cursor=False,
+                  restore_exceptions=proposal["template"]["plan"]["restore_exceptions"])
+    if outcome["status"] != "base-generated":
+        return result
+    boot = runtime.card.boot_references(dest, firmware, enrolled)
+    unit = runtime.assembly.base_capture.ARCHIVE_TARGET
+    require(runtime.card._boot_file(dest, "etc/systemd/system/" + unit) ==
+            runtime.assembly.base_capture.ARCHIVE_UNIT)
+    require(runtime.card._boot_file(firmware, "cmdline.txt").decode("ascii").split()[-1] ==
+            "systemd.unit=" + unit)
+    for item in (dest, firmware):
+        require(active())
+        runtime.card._syncfs(item)
+    require(active() and mounted.recheck() == proof)
+    return dict(result, **boot)
+
+
 def initial_distribution(root, proposal, changed, now):
     """First install uses the native private inputs, never a historical dispatch."""
     folder = root / "etc/gway-box"

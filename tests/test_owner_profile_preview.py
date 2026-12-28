@@ -662,6 +662,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\nPARTUUID=b /boot/firmware vfat defaults 0 2\n")
         (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\n")
         (boot/"config.txt").write_text("arm_64bit=1\n")
+        (boot/"kernel8.img").write_bytes(b"fixture")
+        (source/"etc/systemd/system").mkdir(parents=True)
+        init = source/"usr/lib/systemd/systemd"
+        init.parent.mkdir(parents=True)
+        init.write_bytes(bytes.fromhex("7f454c460201"+"00"*12+"b700"))
+        init.chmod(0o755)
         with contextlib.ExitStack() as stack:
             for row in proposal["template"]["selection"]["bindings"]:
                 for item in row["selectors"]:
@@ -682,15 +688,47 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                         (path/"file").write_bytes(b"archive")
                     else:
                         path.write_bytes(b"fixture")
-            result = composer.runtime.assembly.base_capture.build(
-                spec, root=dest/"root", firmware=dest/"firmware", source_root=source,
-                source_firmware=boot, exclusions=[], mappings=[], selected_sqlite=(),
-                enrollment={"partitions":[{"partuuid":"new-b"},{"partuuid":"new-r"}]},
-                source_identity=dict(root_uuid="old-r", boot_uuid="old-b",root_partuuid="r",boot_partuuid="b"),
-                guard=lambda: True, deadline=time.monotonic()+60, capture_pin=composer.digest(spec), on_target=True)
+            from unittest.mock import Mock
+            enrollment = dict(schema_version=1, box_id="gway-001", model="fixture", reader_serial="test",
+                size_bytes=104857600, partitions=[
+                    dict(number=1,size_bytes=10485760,partuuid="abcdef00-01",uuid="abcd-0011",fstype="vfat"),
+                    dict(number=2,size_bytes=83886080,partuuid="abcdef00-02",
+                         uuid="abcdef00-aaaa-bbbb-cccc-000000000001",fstype="ext4")])
+            card = composer.runtime.card
+            owner = SimpleNamespace(live=True, streaming=True, disposable=True, enrollment=enrollment,
+                 binding={"enrollment_sha256": card.media.digest(enrollment)}, bundle={"plan":{"base_capture":spec}},
+                 paths={"root":dest/"root","firmware":dest/"firmware"})
+            mounted = Mock(custodian=owner, live=True, started=True, target_root=dest/"root",
+                           target_firmware=dest/"firmware")
+            flags = dict.fromkeys(("owner_media_scope_held","isolated_mount_namespace_held",
+                    "all_namespace_mounts_holders_swap_clear","disposable_target_authorized",
+                    "target_health_verified","board_power_health_clear"),True)
+            mounted.recheck.return_value = flags
+            mounted.copy_boundary.return_value = True
+            def copy_archive(target=enrollment):
+                return composer.write_admitted_archive(proposal, approved_digest=composer.digest(proposal),
+                    mounted=mounted, source_root=source, source_firmware=boot, exclusions=[], settings=settings,
+                    enrollment=target, source_identity=dict(root_uuid="old-r", boot_uuid="old-b",
+                    root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60)
+            with self.assertRaises(ValueError):
+                copy_archive(dict(enrollment, reader_serial="other"))
+            with patch.dict(flags, all_namespace_mounts_holders_swap_clear=False), self.assertRaises(ValueError):
+                copy_archive()
+            mounted.require_capacity.side_effect = ValueError("full")
+            with self.assertRaises(ValueError):
+                copy_archive()
+            mounted.require_capacity.side_effect = None
+            self.assertFalse(list((dest/"root").iterdir()))
+            self.assertFalse(list((dest/"firmware").iterdir()))
+            result = copy_archive()
             self.assertEqual(result["status"], "base-generated")
-            self.assertNotIn("new-r", (source/"etc/fstab").read_text())
-            self.assertIn("new-r", (dest/"root/etc/fstab").read_text())
+            self.assertTrue(result["boot_reference_verified"])
+            self.assertFalse(result["restore_verified"] or result["boot_tested"] or result["application_replay"])
+            self.assertEqual(card.read_limits(result), card.recovery_limits(proposal["template"]["selection"]))
+            self.assertIn("systemd.unit=gway-box-archive.target", (dest/"firmware/cmdline.txt").read_text())
+            self.assertNotIn("systemd.unit=", (boot/"cmdline.txt").read_text())
+            self.assertNotIn("abcdef00-02", (source/"etc/fstab").read_text())
+            self.assertIn("abcdef00-02", (dest/"root/etc/fstab").read_text())
             self.assertTrue((dest/"root/var/lib/gway-fault-retention").is_symlink())
             for name in ("state", "devices"):
                 self.assertEqual((dest/"root/repos/kindle-postbox"/name/"file").read_bytes(), b"archive")
