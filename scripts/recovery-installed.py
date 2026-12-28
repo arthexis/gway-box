@@ -40,10 +40,8 @@ def load(name):
 
 
 coordinator=load("recovery-coordinator")
-timer=coordinator.timer
 selected=coordinator.selected
 systemd=load("recovery-systemd")
-opportunity=load("recovery-opportunity")
 digest=coordinator.digest
 
 # A source-owned group may only suspend its own documented candidates.
@@ -244,7 +242,7 @@ def _validate(bundle,policy_raw,provider_raw,mode):
     if (type(bundle) is not dict or type(bundle.get("schema_version")) is not int
             or bundle["schema_version"] not in (1,2)
             or set(bundle)!=(BUNDLE_FIELDS|({"fleet"} if "fleet" in bundle else set())|({"provider_components","custody"} if bundle["schema_version"]==2 else set()))
-            or mode not in ("manual","scheduled")):
+            or mode != "manual"):
         raise Deferred("exact private dispatch required")
     review=bundle["review"]
     disposable = bundle["schema_version"] == 2 and bundle["custody"].get("prior_format") == "disposable-target-v1"
@@ -309,8 +307,8 @@ def _validate(bundle,policy_raw,provider_raw,mode):
     selected.schedule.policy_module.validate(policy)
     if single != (policy["storage"]["generation_strategy"] == "single-reader"):
         raise Deferred("policy and custody disagree")
-    if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
-        raise Deferred("private recovery policy not enabled")
+    if policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
+        raise Deferred("incompatible recovery policy")
     selected._policy_paths(policy,bindings)
     if "git_layout" in bindings.get("worktrees", {}):
         selected.git_destinations(bindings, bundle["plan"]["mappings"])
@@ -333,20 +331,9 @@ def _validate(bundle,policy_raw,provider_raw,mode):
 
 def _gate(bundle,policy_raw,mode,now):
     review=bundle["review"]
-    local,opening,closing,_,_=selected.schedule.window(selected.schedule.policy_module.parse(policy_raw),now)
     estimate=review["estimated_seconds"]
-    if (type(estimate) is not int or not 0<estimate<=86400
-            or local.date().isoformat()!=review["scheduled_date"]
-            or not opening.astimezone(timezone.utc)<=now<closing.astimezone(timezone.utc)
-            or (closing.astimezone(timezone.utc)-now).total_seconds()<estimate):
-        raise Deferred("outside exact authorized dispatch window")
-    if mode=="scheduled":
-        gate=timer.launch_guard(policy_raw,now,estimated_seconds=estimate,
-              policy_sha256=review["policy_sha256"],scheduled_date=review["scheduled_date"])
-        if (not gate["eligible"] or review["request_id"]!=
-                hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]):
-            raise Deferred("scheduled opportunity unavailable")
-        return gate
+    if mode != "manual" or type(estimate) is not int or not 0 < estimate <= 86400:
+        raise Deferred("invalid on-demand request")
     if not selected.REQUEST.fullmatch(review["request_id"]):
         raise Deferred("manual request identity invalid")
     return None
@@ -627,14 +614,10 @@ def capture_requirements(bundle, policy_raw, provider_raw, mode):
 def _dispatch(bundle,policy_raw,provider_raw,dispatch_sha256,mode,*,now,slot_directory,
               loader,execute,legacy_check):
     bindings=_validate(bundle,policy_raw,provider_raw,mode)
-    gate=_gate(bundle,policy_raw,mode,now)
+    _gate(bundle,policy_raw,mode,now)
     if legacy_check() is not True:
         raise Deferred("legacy backup exclusion unavailable")
     review=bundle["review"]
-    if gate is not None:
-        opportunity.claim_dispatch(slot_directory,slot=gate["opportunity_id"],
-             policy_sha256=review["policy_sha256"],estimated_seconds=review["estimated_seconds"],
-             dispatch_sha256=dispatch_sha256,request_id=review["request_id"])
     authority=_authorities(bundle,bindings,loader(provider_raw),legacy_check,dispatch_sha256)
     if "fleet" in bundle:
         original = authority["assembled_verifier"]
@@ -698,6 +681,7 @@ class Attempt:
     """A process-local capability. Never deserialize a lease or renew its deadline."""
 
     def __init__(self, envelope, pin, mode, *, pilot=False):
+        require(mode == "manual", "owner-contract-invalid")
         self.pilot = pilot
         self.pin = pin
         template = validate_recurring(envelope)
@@ -1046,15 +1030,8 @@ class Attempt:
         review = self.review
         policy = selected.schedule.policy_module.parse(policy_raw)
         self.content = policy["content"]
-        local = selected.schedule.window(policy, now)[0]
-        review.update(mode=self.mode, scheduled_date=local.date().isoformat())
-        if self.mode == "scheduled":
-            gate = timer.launch_guard(policy_raw, now, estimated_seconds=review["estimated_seconds"],
-                policy_sha256=review["policy_sha256"], scheduled_date=review["scheduled_date"])
-            require(gate["eligible"], "outside-window")
-            request = hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]
-        else:
-            request = self.claimed_request if self.pilot else secrets.token_hex(16)
+        review.update(mode=self.mode, scheduled_date=now.date().isoformat())
+        request = self.claimed_request if self.pilot else secrets.token_hex(16)
         review["request_id"] = request
         _gate(self.bundle, policy_raw, self.mode, now)
         plan = self.bundle["plan"]
@@ -1605,36 +1582,6 @@ def reconcile(pin,name,request=None):
                           loader=_provider,package_scope=coordinator.system.hold_debian_packages)
 
 
-def _timer_plan(bundle,policy_raw,pin,now):
-    daily=bundle["schema_version"]==3
-    review=(bundle["template"] if daily else bundle)["review"]
-    result=timer.plan(policy_raw,now,estimated_seconds=review["estimated_seconds"],
-                      scheduled_date=None if daily else review["scheduled_date"],daily=daily)
-    # This is only a reviewable unit plan, not the old development unit.
-    # Mount isolation is necessary for the media owner. PrivateDevices and
-    # ProtectHome would prevent the reviewed root/non-root capture. No
-    # capabilities, credentials or permissions are granted by this plan.
-    result["units"][timer.UNIT+".service"]=f"""[Unit]
-Description=GWay Box explicitly reviewed recovery transaction
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 -I -B {timer.CLI} backup run-installed --mode scheduled --dispatch-sha256 {pin}
-WorkingDirectory=/
-UMask=0077
-NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateMounts=yes
-"""
-    result.update(mode="installed-daily" if daily else "installed-one-shot",dispatch_sha256=pin,live_runner_available=False,
-                  activation_authorized=False,admitted=False)
-    return result
-
-
-def plan(pin):
-    bundle,policy_raw,_=_installed_inputs(pin,"scheduled")
-    return _timer_plan(bundle,policy_raw,pin,datetime.now(timezone.utc))
-
 # Explicit public vocabulary. Runtime exception messages and paths are private.
 _BASE_FAILURES = frozenset({
     "CPU activity counter reset",
@@ -1839,8 +1786,6 @@ def _reason(exc):
             return code
     if isinstance(exc,coordinator.journal.Busy):
         return "installed-recovery-reservation-busy"
-    if isinstance(exc,FileExistsError) and exc.filename and str(exc.filename).startswith("scheduled-"):
-        return "installed-recovery-run-evidence-replayed"
     if type(exc) is coordinator.system.PagingDeferred:
         names = ("pgmajfault", "pgscan-direct", "pswpin", "pswpout")
         flags = exc.counters
@@ -1875,7 +1820,7 @@ def _reason(exc):
                "private resource review mismatch":"owner-contract-invalid",
                "private group review incomplete":"owner-contract-invalid",
                "private group review mismatch":"owner-contract-invalid",
-               "private recovery policy not enabled":"owner-policy-revoked",
+               "incompatible recovery policy":"owner-policy-revoked",
                "enrolled card or protected binding changed":"wrong-target",
                "enrolled card mounted, in use or read-only":"target-busy",
                "explicit owner-approved dispatch pin differs":"policy-mismatch",
@@ -2420,7 +2365,7 @@ def _archive_policy():
     raw = _read(POLICY, uid=0, private=True)
     policy = selected.schedule.policy_module.parse(raw)
     selected.schedule.policy_module.validate(policy)
-    require(policy["enabled"] is True and policy["profile"] == "operational-recovery"
+    require(policy["profile"] == "operational-recovery"
             and policy["box_id"] == "gway-001"
             and policy["storage"]["generation_strategy"] == "single-reader"
             and policy["storage"]["preserve_last_good"] is False, "owner-policy-revoked")
@@ -2471,11 +2416,10 @@ def _archive_components():
 
 
 def _archive_window(raw, policy, instant, request):
-    local, _, end, _, _ = selected.schedule.window(policy, instant)
-    review = dict(mode="manual", selected_user="arthe", scheduled_date=local.date().isoformat(),
+    review = dict(mode="manual", selected_user="arthe", scheduled_date=instant.date().isoformat(),
                   estimated_seconds=4*3600, request_id=request, box_id="gway-001")
     _gate({"review":review},raw,"manual",instant)
-    return review, int(end.timestamp())
+    return review, int(instant.timestamp()) + review["estimated_seconds"]
 
 
 def archive_grant(request):
@@ -2488,7 +2432,7 @@ def archive_grant(request):
     _archive_components()
     now = datetime.now(timezone.utc)
     _, until = _archive_window(raw, policy, now, request)
-    return dict(schema_version=1, modes=["manual"], single_use=PILOT, enabled=True,
+    return dict(schema_version=2, modes=["manual"], single_use=PILOT,
                 request_id=request, valid_from=int(now.timestamp()), valid_until=until,
                 **_archive_pins(proposal, raw, enrollment, source))
 
@@ -2600,15 +2544,15 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
 def _archive_execute(record):
     request = record["request_id"]
     require(type(request) is str and selected.REQUEST.fullmatch(request)
-            and record["modes"] == ["manual"] and record["enabled"] is True
-            and record["single_use"] == PILOT and record["schema_version"] == 1
+            and record["modes"] == ["manual"] and "enabled" not in record
+            and record["single_use"] == PILOT and record["schema_version"] == 2
             and type(record["valid_from"]) is int and type(record["valid_until"]) is int
             and record["valid_from"] <= time.time() < record["valid_until"] <= record["valid_from"] + 86400,
             "run-authority-invalid")
     proposal, raw, policy, enrollment, source = _archive_inputs()
     pins = _archive_pins(proposal, raw, enrollment, source)
     require(all(record[key] == pin for key, pin in pins.items()), "run-authority-changed")
-    review, close = _archive_window(raw, policy, datetime.now(timezone.utc), request)
+    review, close = _archive_window(raw, policy, datetime.fromtimestamp(record["valid_from"], timezone.utc), request)
     require(record["valid_until"] == close, "run-authority-invalid")
     deadline = time.monotonic() + close - time.time()
     review.update(policy_sha256=pins["operational_policy_sha256"], selection_sha256=pins["selection_sha256"],

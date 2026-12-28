@@ -16,15 +16,18 @@ class PolicyTests(unittest.TestCase):
     def setUp(self):
         self.example = json.loads((root / "docs/recovery/gway-001.example.json").read_text())
 
-    def test_valid_disabled_example(self):
-        zone, start, end = policy.validate(self.example)
-        self.assertEqual(str(zone), "America/Monterrey")
-        self.assertEqual(start.hour, 2)
-        self.assertEqual(end.hour, 6)
+    def test_legacy_is_read_only_and_schedule_free(self):
+        original = deepcopy(self.example)
+        original.update(enabled=False, schedule={"time":"02:00","timezone":"America/Monterrey","window_end":"06:00","retry_minutes":15,"catch_up":False,"stale_after_hours":24})
+        self.assertEqual(policy.validate(original), self.example)
+        self.assertEqual(policy.parse(json.dumps(original)), self.example)
+        self.assertFalse(original["enabled"])
+        with self.assertRaises(ValueError):
+            policy.validate(dict(original, enabled="false"))
 
     def test_default_reader_and_explicit_rotation(self):
         storage = self.example["storage"]
-        self.assertFalse(self.example["enabled"])
+        self.assertNotIn("enabled", self.example)
         self.assertEqual(storage.pop("generation_strategy"), "single-reader")
         self.assertIs(storage["preserve_last_good"], False)
         policy.validate(self.example)
@@ -47,11 +50,6 @@ class PolicyTests(unittest.TestCase):
             ("admission", "unknown_state", "admit"),
             ("content", "preserve_credentials", False),
             ("quiescence", "restore_on_failure", False),
-            ("schedule", "retry_minutes", True),
-            ("schedule", "retry_minutes", 61),
-            ("schedule", "timezone", "Unknown/Zone"),
-            ("schedule", "window_end", "01:00"),
-            ("schedule", "time", "2:00"),
         ]:
             with self.subTest(section=section, field=field, value=value):
                 bad = deepcopy(self.example)

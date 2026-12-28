@@ -1,3 +1,5 @@
+> Historical design. [On-demand recovery](on-demand.md) supersedes the scheduling and approval instructions below.
+
 # Local maintenance coordination — source-only reference
 
 P1 of #3 remains incomplete until the selected incompatible entrypoints
@@ -40,7 +42,7 @@ release or live operations. Tests use temporary directories only.
 
 The schedule module evaluates the configured local window, remaining time,
 duration estimate, retry opportunity and stale last-good timestamp. It never
-starts a job. A separate [systemd timer plan](local-timer.md) renders an
+starts a job. A separate [systemd timer plan](on-demand.md) renders an
 uninstalled one-shot or daily opportunity and uses the same guarded `backup run`
 entrypoint. The CLI offers read-only views:
 ```sh
@@ -116,7 +118,7 @@ No CLI write operation, timer or installed-state migration is introduced.
 ## Scheduled deferral receipts
 
 The development timer now records eligible scheduled deferrals using the
-fixed private state directory described in [local timer](local-timer.md).
+fixed private state directory described in [local timer](on-demand.md).
 This is immutable opportunity history, not a parallel maintenance authority;
 the owner locks remain required before actual capture. Do not clear an
 incomplete or conflicting receipt to retry a slot. Manual calls and rejected

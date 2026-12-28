@@ -9,13 +9,8 @@ import sqlite3
 
 
 def preview(policy, now=None):
-    # Policy validation never grants admission; local reservation is required.
-    now, opening, closing, _, _ = load_script("recovery-schedule.py").window(policy, now)
-    instant = now.astimezone(timezone.utc)
-    in_window = opening.astimezone(timezone.utc) <= instant < closing.astimezone(timezone.utc)
-    reason = ("policy-disabled" if not policy["enabled"] else
-              "outside-window" if not in_window else "local-reservation-unavailable")
-    return {"status": "deferred", "reason": reason, "in_window": in_window,
+    load_script("recovery-policy.py").validate(policy)
+    return {"status": "deferred", "reason": "installed-request-required",
             "admitted": False, "policy_fully_validated": True,
             "live_runner_available": False}
 
@@ -98,14 +93,14 @@ def main(argv=None):
         return load_script("verify-raw-image-layout.py").main(args[2:])
     if args[:2] == ["bundle", "expand-image"]:
         return load_script("expand-authenticated-image.py").main(args[2:])
-    if args[:2] in (["backup", "resume-closed"], ["backup", "run-installed"], ["backup", "installed-timer-plan"], ["backup", "reconcile-installed"]):
+    if args[:2] in (["backup", "resume-closed"], ["backup", "run-installed"], ["backup", "reconcile-installed"]):
         parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
         parser.add_argument("--dispatch-sha256", required=True)
         if args[1] == "resume-closed":
             parser.add_argument("--request-id", required=True)
         elif args[1] == "run-installed":
             parser.add_argument("--resume-from")
-            parser.add_argument("--mode", choices=("manual","scheduled"), required=True)
+            parser.add_argument("--mode", choices=("manual",), default="manual")
         elif args[1] == "reconcile-installed":
             parser.add_argument("--request-id")
             parser.add_argument("--group", choices=("reports-replay","kindle-replay"), required=True)
@@ -115,8 +110,6 @@ def main(argv=None):
             installed = load_script("recovery-installed.py")
             if args[1] == "resume-closed":
                 result = installed.resume_closed(options.dispatch_sha256, options.request_id)
-            elif args[1] == "installed-timer-plan":
-                result = installed.plan(options.dispatch_sha256)
             elif args[1] == "reconcile-installed":
                 result = installed.reconcile(options.dispatch_sha256, options.group, options.request_id)
             else:
@@ -134,19 +127,10 @@ def main(argv=None):
             return 3
         print(json.dumps(result,sort_keys=True))
         return 4 if result.get("status")=="partial" else 0
-    if args[:2] in (["backup", "preview"], ["backup", "schedule"], ["backup", "run"],
-                    ["backup", "timer-plan"]):
+    if args[:2] in (["backup", "preview"], ["backup", "run"]):
         parser = argparse.ArgumentParser(prog="gway-box backup " + args[1])
         parser.add_argument("--policy", required=True, type=Path)
-        parser.add_argument("--estimated-seconds", type=int,
-                            required=args[1] in ("schedule", "timer-plan"))
-        if args[1] in ("run", "timer-plan"):
-            selector = parser.add_mutually_exclusive_group(required=args[1] == "timer-plan")
-            selector.add_argument("--scheduled-date")
-            selector.add_argument("--scheduled-daily", action="store_true")
-        if args[1] == "run":
-            parser.add_argument("--policy-sha256")
-            parser.add_argument("--opportunity-state-directory", type=Path)
+        parser.add_argument("--estimated-seconds", type=int)
         options = parser.parse_args(args[2:])
         try:
             with options.policy.open("rb") as stream:
@@ -154,50 +138,10 @@ def main(argv=None):
             if len(raw) > 1024 * 1024:
                 raise ValueError("policy too large")
             now = datetime.now(timezone.utc)
-            if args[1] == "timer-plan":
-                result = load_script("recovery-timer.py").plan(
-                    raw, now, estimated_seconds=options.estimated_seconds,
-                    scheduled_date=options.scheduled_date, daily=options.scheduled_daily)
-                print(json.dumps(result, sort_keys=True))
-                return 0 if result["status"] == "timer-plan" else 3
-            gate = None
-            if args[1] == "run":
-                scheduled = options.scheduled_date is not None or options.scheduled_daily
-                if options.opportunity_state_directory is not None and not scheduled:
-                    raise ValueError("opportunity state requires a scheduled invocation")
-                if scheduled != (options.policy_sha256 is not None):
-                    raise ValueError("schedule and policy digest must be supplied together")
-                if scheduled:
-                    gate = load_script("recovery-timer.py").launch_guard(
-                        raw, now, estimated_seconds=options.estimated_seconds,
-                        policy_sha256=options.policy_sha256,
-                        scheduled_date=options.scheduled_date, daily=options.scheduled_daily)
-                    if not gate["eligible"]:
-                        print(json.dumps({"status": "deferred", "reason": gate["reason"],
-                                          "admitted": False, "live_runner_available": False}, sort_keys=True))
-                        return 3
             policy = load_script("recovery-policy.py").parse(raw)
             result = preview(policy, now)
-            if options.estimated_seconds is not None:
-                result.update(load_script("recovery-schedule.py").decision(
-                    policy, now, estimated_seconds=options.estimated_seconds))
-            if gate is not None:
-                result["scheduled_slot_id"] = gate["slot_id"]
-                if options.opportunity_state_directory is not None:
-                    try:
-                        receipt = load_script("recovery-opportunity.py").record_deferral(
-                            options.opportunity_state_directory, slot=gate["opportunity_id"],
-                            policy_sha256=options.policy_sha256,
-                            estimated_seconds=options.estimated_seconds, reason=result["reason"])
-                    except (OSError, ValueError, TypeError, RecursionError):
-                        # This is not ordinary invalid policy; an unavailable
-                        # or conflicting record must block the scheduled slot.
-                        result.update(reason="opportunity-state-unavailable",
-                                      opportunity_recorded=False)
-                    else:
-                        result.update(opportunity_recorded=True,
-                                      opportunity_outcome=receipt["outcome"],
-                                      opportunity_id=receipt["opportunity_id"])
+            if options.estimated_seconds is not None and not 0 < options.estimated_seconds <= 86400:
+                raise ValueError("invalid runtime budget")
         except (ValueError, KeyError, TypeError, OSError, RecursionError):
             print(json.dumps({"status": "rejected", "reason": "invalid policy"}))
             return 2
@@ -286,7 +230,7 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     if args in ([], ["--help"], ["-h"]):
-        print("gway-box profile init | profile update | bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup profile | backup preview | backup schedule | backup run (development deferral) | backup run-installed | backup resume-closed | backup verify-copy | backup reconcile-installed | backup installed-timer-plan | backup verify | backup verify-generation | backup staged-history | backup audit | backup provenance | backup prepare-generation | backup verify-contract | backup status | backup history")
+        print("gway-box profile init | profile update | bundle build | bundle verify | bundle preflight | bundle resolve | bundle import | bundle verify-owner-artifacts | bundle build-owner-archive | bundle verify-owner-archive | bundle prepare-owner-statement | bundle verify-owner-provenance | bundle verify-raw-image | bundle expand-image | backup profile | backup preview | backup run (development deferral) | backup run-installed | backup resume-closed | backup verify-copy | backup reconcile-installed | backup verify | backup verify-generation | backup staged-history | backup audit | backup provenance | backup prepare-generation | backup verify-contract | backup status | backup history")
         return 0
     print(json.dumps({"status": "rejected", "reason": "unsupported command; live runner unavailable"}))
     return 2

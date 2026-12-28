@@ -1,3 +1,5 @@
+> Historical design. [On-demand recovery](on-demand.md) supersedes the scheduling and approval instructions below.
+
 # Offline implementation handoff (P1–P4, incomplete)
 
 PRs #4 and #5 have been integrated after their unit and network-isolated CI passed. No production deployment, media authorization, format,
@@ -17,7 +19,7 @@ validator, rejects duplicate keys and unknown schema keywords, and checks the
 local timezone and same-day window. It never grants admission: no authoritative
 shared reservation adapter is implemented. Manual and scheduled backups must ultimately share that adapter
 with existing local dispatchers and remain functional without Internet.
-No live runner or installed timer exists. The [local timer plan](local-timer.md)
+No live runner or installed timer exists. The [local timer plan](on-demand.md)
 renders an inactive systemd unit pair and guards scheduled admission against
 policy drift, late invocation and ambiguous local boundaries.
 

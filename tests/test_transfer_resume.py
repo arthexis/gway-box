@@ -115,7 +115,7 @@ class Restart(unittest.TestCase):
         (old/"stale").symlink_to(src/"probe.bin")
         f.review["request_id"]="d"*32 if f.resume_from!="d"*32 else "e"*32
         start = time.monotonic()
-        t.run_live_cli("scheduled" if phase=="firmware" else "manual")
+        t.run_live_cli("manual")
         elapsed = time.monotonic()-start
         new = f.workspace/("attempt-"+f.review["request_id"])/"assembly/root"
         self.assertEqual(transferred,[False])
@@ -151,7 +151,7 @@ class Restart(unittest.TestCase):
     def test_static_restart(self):
         for phase in ("root","firmware","base","between-groups","providers-restored","assembly","git","boot","flush"):
             with self.subTest(phase=phase):
-                self.run_case(phase,"scheduled" if phase=="base" else "manual")
+                self.run_case(phase,"manual")
 
     def test_bad_identity_partial_provider_and_live_owner_are_fenced(self):
         with tempfile.TemporaryDirectory() as tmp:

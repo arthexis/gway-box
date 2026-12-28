@@ -74,7 +74,7 @@ class Fleet(unittest.TestCase):
         plan = self.run_plan(publish=candidate)
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         self.assertEqual(plan, self.run_plan(publish=candidate))
-        self.assertEqual(plan, self.run_plan("scheduled"))
+        with self.assertRaises(ValueError): self.run_plan("scheduled")
         original = target.read_bytes()
         self.profile["exclusions"]["other"] = "excluded"
         candidate.write_bytes(json.dumps(self.profile).encode())
@@ -97,7 +97,7 @@ class Fleet(unittest.TestCase):
 
     def test_minimal_and_isolation(self):
         plan = self.run_plan()
-        self.assertEqual(plan, self.run_plan("scheduled"))
+        with self.assertRaises(ValueError): self.run_plan("scheduled")
         self.assertEqual(plan["order"], [discovery.BASE])
         self.assertIn("mail", plan["omitted"])
         self.assertEqual(plan["exclusions"], self.profile["exclusions"])
@@ -237,12 +237,12 @@ class Fleet(unittest.TestCase):
         with self.assertRaises(ValueError):
             execute({})
         self.assertFalse(fx.dest.exists())
-        fx.policy["schedule"]["window_end"] = "15:00"
+        fx.policy["enabled"] = False
         fx.policy_pins()
         with self.assertRaises(ValueError):
             execute(plan["pins"])
         self.assertFalse(fx.dest.exists())
-        fx.policy["schedule"]["window_end"] = "16:00"
+        fx.policy.pop("enabled")
         fx.policy_pins()
         result = execute(plan["pins"])
         self.assertEqual(result["status"], "selected-stage-verified")
@@ -289,7 +289,7 @@ class Fleet(unittest.TestCase):
 
     def check_rich(self, inv, graph, methods, read):
         compiled = self.run_plan()
-        self.assertEqual(compiled, self.run_plan("scheduled"))
+        with self.assertRaises(ValueError): self.run_plan("scheduled")
         fleet.bind_selection(compiled, inv, read("dependencies"))
         import copy
         changed = copy.deepcopy(compiled)

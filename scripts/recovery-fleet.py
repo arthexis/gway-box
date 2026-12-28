@@ -61,7 +61,7 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
         require(all(type(v) is str and re.fullmatch("[0-9a-f]{64}", v) for v in stage.values()),
                 "invalid private approval pins")
     modes = contract.ids(profile["modes"])
-    require(mode in modes <= {"manual", "scheduled"}, "disabled mode")
+    require(mode == "manual" and mode in modes <= {"manual", "scheduled"}, "disabled mode")
     node = profile["box_id"]
     with discovery.directory(system, ["etc"]) as etc:
         hostname = read(etc, "hostname").decode("ascii").strip().split(".")[0]
@@ -76,7 +76,7 @@ def profile_plan(root, system, pin, mode, observation, *, candidate=None):
     source = profile["root_partuuid"]
     require(type(source) is str and media.ID.fullmatch(source), "source identity")
     if observation is None:
-        # Planning an installed timer does not require a card. The actual
+        # Validating a local profile does not require a card. The actual
         # writer repeats the same matcher on its live, held observation.
         media.normalize_enrollment(profile["enrollment"], box_id=node)
         evidence = None
@@ -491,7 +491,7 @@ def main(argv=None):
     parser.add_argument("--publish", type=Path, help="save a reviewed profile in a new private release")
     parser.add_argument("--system-root", required=True)
     parser.add_argument("--profile-sha256", required=True)
-    parser.add_argument("--mode", choices=("manual", "scheduled"), required=True)
+    parser.add_argument("--mode", choices=("manual",), default="manual")
     parser.add_argument("--observation", required=True, type=Path)
     args = parser.parse_args(argv)
     try:

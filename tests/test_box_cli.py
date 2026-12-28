@@ -23,30 +23,14 @@ class PreviewTests(unittest.TestCase):
     def at(self, hour):
         return datetime(2026, 12, 16, hour, tzinfo=self.zone)
 
-    def test_disabled(self):
-        result = cli.preview(self.policy, self.at(3))
-        self.assertEqual(result["reason"], "policy-disabled")
-        self.assertFalse(result["admitted"])
+    def test_manual_preview_ignores_legacy_disabled_schedule(self):
+        legacy = dict(self.policy, enabled=False)
+        for hour in (1, 4, 23):
+            result = cli.preview(legacy, self.at(hour))
+            self.assertEqual(result["reason"], "installed-request-required")
+            self.assertFalse(result["admitted"])
+        self.assertFalse(legacy["enabled"])
 
-    def test_enabled_without_reservation(self):
-        self.policy["enabled"] = True
-        self.assertEqual(cli.preview(self.policy, self.at(3))["reason"], "local-reservation-unavailable")
-
-    def test_window_end_exclusive(self):
-        self.policy["enabled"] = True
-        self.assertEqual(cli.preview(self.policy, self.at(6))["reason"], "outside-window")
-
-    def test_preview_rejects_same_ambiguous_boundary_as_scheduler(self):
-        self.policy["enabled"] = True
-        self.policy["schedule"].update(timezone="America/New_York", time="01:00")
-        now = datetime(2026, 11, 1, 3, tzinfo=ZoneInfo("America/New_York"))
-        with self.assertRaisesRegex(ValueError, "ambiguous or nonexistent"):
-            cli.preview(self.policy, now)
-
-    def test_catch_up_rejected(self):
-        self.policy["schedule"]["catch_up"] = True
-        with self.assertRaises(ValueError):
-            cli.preview(self.policy, self.at(3))
 
     def invoke(self, args):
         output = io.StringIO()
@@ -62,13 +46,12 @@ class PreviewTests(unittest.TestCase):
             path.write_bytes(raw)
             results = [self.invoke(["backup", action, "--policy", str(path),
                                     "--estimated-seconds", "60"])
-                       for action in ("preview", "run", "schedule")]
+                       for action in ("preview", "run")]
             for code, result in results:
                 self.assertEqual(code, 3)
                 self.assertEqual(result["status"], "deferred")
                 self.assertFalse(result["admitted"])
                 self.assertFalse(result["live_runner_available"])
-                self.assertTrue(result["stale_last_good"])
             self.assertEqual(path.read_bytes(), raw)
             self.assertEqual(list(Path(tmp).iterdir()), [path])
 

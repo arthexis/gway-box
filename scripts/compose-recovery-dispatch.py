@@ -215,8 +215,8 @@ def check_capacity(bundle, bindings, base, units):
 def check_window(run, raw, now):
     require(now.tzinfo is not None and now.utcoffset() is not None)
     mode = run["mode"]
-    require(mode in ("manual", "scheduled"))
-    fields(run, RUN if mode == "scheduled" else (*RUN, "request_id"))
+    require(mode == "manual")
+    fields(run, (*RUN, "request_id"))
     require(type(run["capture_seconds"]) is int and type(run["estimated_seconds"]) is int
             and 0 < run["capture_seconds"] < run["estimated_seconds"] <= 86400)
     require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", run["selected_user"])
@@ -226,21 +226,10 @@ def check_window(run, raw, now):
     if run["prior_generation_sha256"] is not None:
         sha(run["prior_generation_sha256"])
     policy = selected.schedule.policy_module.parse(raw)
-    zone, start, end, day = installed.timer.validate_inputs(
-        policy, now, run["estimated_seconds"], run["scheduled_date"], False)
-    require(zone.key == "America/Monterrey" and policy["enabled"]
-            and policy["storage"]["generation_strategy"] in ("independent-media", "single-reader"))
-    opening = selected.schedule.boundary(day, start, zone).astimezone(timezone.utc)
-    closing = selected.schedule.boundary(day, end, zone).astimezone(timezone.utc)
-    require((closing-max(now.astimezone(timezone.utc), opening)).total_seconds() >= run["estimated_seconds"])
-    if mode == "manual":
-        require(selected.REQUEST.fullmatch(run["request_id"]))
-        return run["request_id"]
-    require(now.astimezone(timezone.utc) < opening)
-    gate = installed.timer.launch_guard(raw, opening, estimated_seconds=run["estimated_seconds"],
-        policy_sha256=raw_hash(raw), scheduled_date=run["scheduled_date"])
-    require(gate["eligible"])
-    return raw_hash(gate["opportunity_id"].encode("ascii"))[:32]
+    selected.schedule.policy_module.validate(policy)
+    require(policy["storage"]["generation_strategy"] in ("independent-media", "single-reader"))
+    require(selected.REQUEST.fullmatch(run["request_id"]))
+    return run["request_id"]
 
 
 def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, system_fd,

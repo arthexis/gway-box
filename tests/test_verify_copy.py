@@ -100,10 +100,6 @@ class VerifyCopyTests(unittest.TestCase):
     def test_manual(self):
         self.exercise("manual")
 
-    def test_scheduled(self):
-        self.exercise("scheduled")
-
-
 class ResumeTests(unittest.TestCase):
     def fixture(self):
         t = installed.InstalledTests()
@@ -115,7 +111,7 @@ class ResumeTests(unittest.TestCase):
         c = fixtures.c
         original_phase = c.notices.Episode.phase
         original_sample = c._paced_sample
-        for mode in ("manual","scheduled"):
+        for mode in ("manual",):
             t = self.fixture()
             stops = []
             pending = []
@@ -146,7 +142,7 @@ class ResumeTests(unittest.TestCase):
         c = fixtures.c
         runtime = installed.installed
         cli = c.load("gway-box")
-        for mode in ("manual","scheduled"):
+        for mode in ("manual",):
             t = self.fixture()
             with patch.object(c,"publish_closed",side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                 t.run_live_cli(mode)
@@ -183,7 +179,7 @@ class ResumeTests(unittest.TestCase):
         c = fixtures.c
         runtime = installed.installed
         cli = c.load("gway-box")
-        for mode in ("manual","scheduled"):
+        for mode in ("manual",):
             t = self.fixture()
             state = t.f.w.state
             payload = t.f.workspace/"fixture-input"

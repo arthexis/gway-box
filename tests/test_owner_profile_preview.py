@@ -30,6 +30,19 @@ composer = load("composer", "scripts/compose-recovery-dispatch.py")
 
 
 class OwnerPreview(unittest.TestCase):
+    def test_legacy_policy_does_not_enable_or_block_requested_operation(self):
+        receiver = composer.installed
+        policy = json.loads((ROOT/"docs/recovery/gway-001.example.json").read_bytes())
+        for raw in [json.dumps(dict(policy,enabled=v)).encode() for v in (False, True)] + [json.dumps(policy).encode()]:
+            with patch.object(receiver, "_read", return_value=raw):
+                original, parsed = receiver._archive_policy()
+                self.assertEqual(original, raw)
+                self.assertNotIn("enabled", parsed)
+                self.assertEqual(parsed, policy)
+        with patch.object(receiver, "_read", return_value=json.dumps(dict(policy, box_id="gway-004")).encode()):
+            with self.assertRaises(ValueError):
+                receiver._archive_policy()
+
     def test_admission_systemd_252(self):
         receiver = composer.installed
         own = b"  123 gway-box-owner-once.service start running\n"
@@ -839,10 +852,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mock(receiver.coordinator, "_paced_sample")
             identity = dict(root_uuid="old-r",boot_uuid="old-b",root_partuuid="r",boot_partuuid="b")
             mock(receiver, "_archive_inputs", return_value=(proposal,b"policy",{},enrollment,identity))
-            close = int(time.time())+20000
-            mock(receiver, "_archive_window", side_effect=lambda raw, pol, now, request:
-                 (dict(request_id=request,box_id="gway-001"), close))
             token = receiver.archive_grant("b"*32)
+            self.assertNotIn("enabled", token)
+            self.assertEqual(token["valid_until"] - token["valid_from"], 14400)
             state.mkdir(mode=0o700)
             mock(receiver, "sys", new=SimpleNamespace(flags=SimpleNamespace(isolated=True), dont_write_bytecode=True))
             mock(receiver.socket, "gethostname", return_value="gway-001")

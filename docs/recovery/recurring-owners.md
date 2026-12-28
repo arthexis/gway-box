@@ -1,3 +1,5 @@
+> Historical design. [On-demand recovery](on-demand.md) supersedes the scheduling and approval instructions below.
+
 # Recurring installed recovery (#131)
 
 ## Audit and trust boundary
