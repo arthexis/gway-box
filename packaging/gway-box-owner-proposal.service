@@ -1,0 +1,35 @@
+[Unit]
+Description=Prepare an inert Box owner proposal for 001
+ConditionHost=gway-001
+ConditionPathExists=/etc/gway-box/owner-proposal-approval.json
+ConditionPathExists=!/opt/gway-box-owner/disabled
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -IBS /opt/gway-box-owner-review/17ee6ac11ca04ef5b1df1289f936b7814d130471/proposal.py
+StateDirectory=gway-box-owner-review
+StateDirectoryMode=0700
+TimeoutStartSec=90
+Restart=no
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=~@mount @network-io @reboot @swap @module @raw-io
+StandardInput=null
+StandardError=null
+StandardOutput=journal
