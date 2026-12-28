@@ -82,3 +82,25 @@ The remaining twelve historical path hints are also unverified. Never
 promote them automatically. The handoffs, owner approvals, system reviews,
 capacity model, mappings and enrollment are distinct from the private
 proposal. No artifact produced here is a certificate of completeness.
+
+## Single installation path for subsequent revisions
+
+Prefer the existing Box owner play install-owner-review-001.yml for an
+authorized installation that includes private proposal generation. It
+calls the composer once after runtime installation. Never chain it with
+the static unit. Preserve the prior unit's draft, pending local review
+and disabled state. A preserved status does not establish draft validity.
+
+The Remote deployment declaration or reviewed owner job authenticates
+the caller and limits node, operation and revision. The OS installer
+must already have permission for this exact play. The inactive-only
+workflow pinned to #174 does not. Review the fixed play and its complete
+source closure before changing that allowlist. Run only authenticated,
+immutable inputs under the installer identity. Return only composer
+status and activation flags. Do not install another consent marker or
+require a service start for this installation path.
+
+Unprivileged inventory can describe the public catalog. Only the local
+installer can compare private choices, policy, site and amendments and
+publish a private draft. Dispatch approval, live device admission and
+one-use write authority remain separate from proposal generation.
