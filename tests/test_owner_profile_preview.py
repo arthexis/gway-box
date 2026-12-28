@@ -844,7 +844,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60, prepare=prepare)
             with self.assertRaises(ValueError):
                 copy_archive(dict(enrollment, reader_serial="other"))
-            with patch.dict(flags, all_namespace_mounts_holders_swap_clear=False), self.assertRaises(ValueError):
+            flags.update(all_namespace_mounts_holders_swap_clear=False, isolated_mount_namespace_held=False)
+            with patch.dict(flags, target_health_verified=False), self.assertRaises(ValueError):
                 copy_archive()
             mounted.require_capacity.side_effect = ValueError("full")
             with self.assertRaises(ValueError):
