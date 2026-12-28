@@ -513,6 +513,33 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         target.write_bytes(composer.private.encode_private(old))
         self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
 
+    def test_owner_adapter_upgrade_reinstall_and_rollback(self):
+        box = composer.installed
+        adapter = (ROOT/"owners/components/group-adapters.py").read_bytes()
+        sha = hashlib.sha256(adapter).hexdigest()
+        self.assertEqual(sha, box.ADAPTER_SHA256)
+        self.assertIn(sha, (ROOT/"packaging/ansible/install-recovery-runtime.yml").read_text())
+        old = b"previous reviewed fixture"
+        prev = hashlib.sha256(old).hexdigest()
+        folder = self.root/"owners/components"
+        folder.mkdir(parents=True)
+        original = folder/"group-adapters.py"
+        original.write_bytes(old)
+        new = self.root/box.ADAPTER_FILE.name
+        with patch.object(box, "COMPONENTS", folder), patch.object(box, "ADAPTER_FILE", new), \
+             patch.object(box, "_component_pins", side_effect=lambda pin: {"group-adapters": pin}), \
+             patch.object(box, "_read", side_effect=lambda path, **kw: path.read_bytes()):
+            self.assertEqual(box._component_bytes(prev)["group-adapters"], old)
+            with self.assertRaises(FileNotFoundError):
+                box._component_bytes(sha)
+            new.write_bytes(adapter)
+            for pin, expected in ((sha, adapter), (sha, adapter), (prev, old)):
+                self.assertEqual(box._component_bytes(pin)["group-adapters"], expected)
+            new.write_bytes(old)
+            with self.assertRaises(box.Deferred):
+                box._component_bytes(sha)
+            self.assertEqual(original.read_bytes(), old)
+
     def test_system_mounts_match_only_exact_devices(self):
         import os
         mounts = ("22 1 179:2 / / rw - ext4 /dev/mmcblk0p2 rw\n"

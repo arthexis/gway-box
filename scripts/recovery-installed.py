@@ -168,12 +168,20 @@ def _custody_review(bundle):
             media.size(value)
 
 
+# Side-by-side with the private owner tree. A rollback still resolves
+# the previous adapter at its original location without any file repair.
+ADAPTER_SHA256 = "4843ddbfc0af0a69bbed0fa8c71eb32542aa3b4d8e7c391f3711a41890e42d29"
+ADAPTER_FILE = Path("/opt/gway-box/scripts/group-adapters-" + ADAPTER_SHA256 + ".py")
+
+
 def _component_bytes(bundle):
     # Fixed logical IDs map only to fixed root-owned canonical files. No
     # selection path, Python import path, or executable is read from JSON.
     result={}
     for name,pin in sorted(_component_pins(bundle).items()):
         path=COMPONENTS/(name+".py")
+        if name == "group-adapters" and pin == ADAPTER_SHA256:
+            path = ADAPTER_FILE
         raw=_read(path,uid=0,private=False)
         if hashlib.sha256(raw).hexdigest()!=pin:
             raise Deferred("reviewed owner component content differs")
