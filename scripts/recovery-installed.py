@@ -1588,6 +1588,8 @@ def reconcile(pin,name,request=None):
 
 # Explicit public vocabulary. Runtime exception messages and paths are private.
 _BASE_FAILURES = frozenset({
+    "archive temporary directory is not a directory",
+    "archive source plan outside archive",
     "CPU activity counter reset",
     "base SQLite inventory changed during copy",
     "base SQLite inventory did not stabilize",
