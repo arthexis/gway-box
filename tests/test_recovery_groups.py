@@ -323,7 +323,8 @@ class GroupTests(unittest.TestCase):
                     return {"root_scope": self.hold, "assembled_verifier": self.verify_assembly}
                 return receive
             return original(raw, path)
-        with patch.object(installed, "_read", side_effect=lambda path,**kw: self.raw[path.stem]), \
+        with patch.object(installed, "_read", side_effect=lambda path,**kw: self.raw[
+                "group-adapters" if path == installed.ADAPTER_FILE else path.stem]), \
              patch.object(installed, "_compile_builder", side_effect=builder):
             def capture_builder(bundle):
                 self.provider_api = installed._provider(self.provider)(bundle)
