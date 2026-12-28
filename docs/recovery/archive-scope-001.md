@@ -24,8 +24,25 @@ promoted to a verified recovery or used to start services.
 | arthexis-recovery | Historical databases and media | No assurance of matching media references or service readiness |
 | kindle-replay | Both complete archive directories | Keep importer disabled and verify installed archive protection |
 
-The full application recovery route still validates its own proofs. The archive
-planner does not replace them with default values. Until a protected archive
-transaction can enforce disabled forwarding, import and replay on the restored
-system, and write and read back a limited archive receipt, the installer only
-reports source coverage. A real medium must remain untouched.
+## Single-use archive admission
+
+The normal installer preserves the selection and installs an inactive private
+mount unit. The existing administrative receiver binds one request to the
+proposal, policy, both protected source partitions and the independent card
+identities. The resulting one-use record is valid only inside the existing
+policy window. An input check never represents physical admission.
+
+The installed service requires at least four hours remaining, 768 MiB available
+memory and 1 GiB free reserve on the state volume. It uses activity sampling
+with bounded backoff, an 80 C power/thermal ceiling and a 32 MiB reserve per
+target volume. The source allocation estimate includes 12.5 percent headroom
+or 1 GiB, whichever is greater. Active swap files are excluded. Unclassified
+special files, stale source identities, untrusted components and SQLite families
+over the 512 MiB shadow limit stop preparation before erasing target contents.
+
+The software verifies the package closure and publishes the offline systemd
+target before the new firmware command line. Pending boot means the copy was
+flushed and unmounted. Application continuity and physical boot remain untested.
+Do not boot incomplete media or retry after an uncertain start. Inspect the
+private consumed and terminal receipts under the service state directory first.
+The application recovery route retains its own separate integrity requirements.

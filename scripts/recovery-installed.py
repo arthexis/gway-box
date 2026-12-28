@@ -2187,6 +2187,9 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
     _archive_check(active())
     def seal(root):
         _archive_check(root == dest and active())
+        if source == Path("/"):
+            _archive_check(_archive_swap() == settings["swap"])
+            _archive_absences()
         for row in proposal["template"]["selection"]["bindings"]:
             for entry in row["selectors"]:
                 rel = Path(entry["path"]).relative_to("/")
@@ -2497,11 +2500,28 @@ def _archive_projection():
     return projection
 
 
+def _archive_swap():
+    lines = Path("/proc/swaps").read_text(encoding="ascii").splitlines()
+    _archive_check(lines and lines[0].split() == ["Filename","Type","Size","Used","Priority"])
+    files = []
+    for line in lines[1:]:
+        name, kind, size, used, priority = line.split()
+        _archive_check(name.startswith("/") and "\\" not in name and size.isdigit())
+        if kind == "partition":
+            _archive_check(stat.S_ISBLK(Path(name).stat().st_mode))
+            continue
+        path = Path(name)
+        _archive_check(kind == "file" and path.resolve(strict=True) == path
+                       and path.is_file() and path.stat().st_nlink == 1)
+        files.append(name)
+    return sorted(files)
+
+
 def _archive_layout(proposal, policy, enrollment, review):
     projection = _archive_projection()
     usage = projection["root"]
     exclusions = sorted(str(p) for p in selected.reviewed_exclusions(policy))
-    settings = dict(mutable_files=[], runtime_ipc=[], swap=[], retries=3,
+    settings = dict(mutable_files=[], runtime_ipc=[], swap=_archive_swap(), retries=3,
                     max_bytes=usage["bytes"] + max(2**30, usage["bytes"]//8),
                     max_inodes=usage["entries"] + max(65536, usage["entries"]//8))
     spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
@@ -2554,6 +2574,7 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
             health.copy_guard = health
             def prepare():
                 _archive_selection(proposal)
+                _archive_check(_archive_swap() == settings["swap"])
                 _pilot_idle()
                 _archive_check(check(True) and health() and mounted.recheck()["enrollment_sha256"] == pin)
                 mounted.prepare_disposable(pin, check, deadline)
@@ -2643,7 +2664,15 @@ def _pilot_execute():
     if "request_id" in record:
         with coordinator.transfer_lock(PILOT_STATE):
             require(not os.path.lexists(PILOT_STATE / "consumed.json"), "run-evidence-replayed")
-            return _archive_execute(record)
+            try:
+                return _archive_execute(record)
+            except Exception as exc:
+                request = record["request_id"]
+                if isinstance(request, str) and selected.REQUEST.fullmatch(request):
+                    selected.supervisor.write_receipt(PILOT_STATE, "terminal.json",
+                        dict(status="incomplete", request_id=request, reason=public_reason(exc),
+                             restore_verified=False, restore_exceptions=coordinator.card.REPORTS_WARNING))
+                raise
     pin = record["dispatch_sha256"]
     envelope, policy, provider = _installed_inputs(pin, "manual")
     require(envelope["schema_version"] == 3, "run-authority-invalid")

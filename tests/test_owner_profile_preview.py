@@ -804,6 +804,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mock(receiver, "_pilot_idle")
             mock(receiver, "_pilot_recheck")
             mock(receiver, "_archive_selection")
+            mock(receiver, "_archive_swap", return_value=[])
             mock(receiver, "_archive_layout", side_effect=layout)
             mock(receiver, "_archive_components", return_value=(authorities, lambda *a:None))
             mock(receiver, "write_admitted_archive", side_effect=local_writer)
@@ -831,7 +832,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             for bad in ({"enabled":False}, {"valid_until":0}, {"selection_sha256":"a"*64},
                         {"erase_enrollment_sha256":"0"*64}, {"dispatch_sha256":"0"*64}):
                 with patch.dict(token,bad), self.assertRaises(ValueError):
-                    receiver._pilot_execute()
+                    receiver._archive_execute(token)
             mounted.prepare_disposable.assert_not_called()
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(receiver.pilot_main(),0)
