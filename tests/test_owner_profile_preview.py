@@ -678,7 +678,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 result = composer.stage_dispatch_proposal(self.root, draft, local, lambda: False)
                 self.assertEqual(result["status"], expected)
                 self.assertNotIn("/repos", json.dumps(result))
-            target = self.directory/"owner-dispatch-proposal-v3.json"
+            target = self.directory/box.OWNER_PROPOSAL.name
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(target.read_bytes()), proposal)
             self.assertFalse(self.grant.exists())
@@ -686,6 +686,39 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             with self.assertRaises(ValueError):
                 composer.stage_dispatch_proposal(self.root, draft, local, lambda: False)
             self.assertEqual(target.read_bytes(), b"private drift")
+        with patch.object(composer, "owner_material", return_value=draft), patch.object(
+                composer, "reconcile_local", return_value=local):
+            target.unlink()
+            old = copy.deepcopy(proposal)
+            old["inputs_sha256"] = composer.digest(composer.prior_review(draft, proposal_release=True))
+            template = old["template"]
+            for binding in template["selection"]["bindings"]:
+                if binding["id"] == "boot-root":
+                    binding.update(method="system-base", selectors=[dict(path="/", kind="system-root")])
+                if binding["id"] == "node-identity":
+                    binding.update(method="identity-partial")
+            template["plan"]["selection_sha256"] = composer.digest(template["selection"])
+            old["plan_sha256"] = composer.digest(template["plan"])
+            previous = self.directory/"owner-dispatch-proposal-v3.json"
+            raw = composer.private.encode_private(old)
+            previous.write_bytes(raw)
+            previous.chmod(0o600)
+            with self.assertRaises(ValueError):
+                composer.stage_dispatch_proposal(self.root, draft, local, lambda: True, upgrading=True)
+            self.assertFalse(target.exists())
+            for expected in ("created", "unchanged"):
+                result = composer.stage_dispatch_proposal(self.root, draft, local, lambda: False, upgrading=True)
+                self.assertEqual(result["status"], expected)
+                self.assertFalse(result["approved"] or result["dispatch_created"])
+                self.assertEqual(previous.read_bytes(), raw)
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                data = json.loads(target.read_bytes())
+                self.assertEqual(data.pop("previous_proposal_sha256"), composer.raw_hash(raw))
+                self.assertEqual(data, proposal)
+                self.assertFalse(self.grant.exists())
+            for changes in (dict(approved=True), dict(plan_sha256="0"*64), dict(media_authorized=True)):
+                with self.assertRaises(ValueError):
+                    composer.link_previous(proposal, draft, composer.private.encode_private(dict(old, **changes)))
         for invalid in (dict(local, pending={"csms":"missing"}), dict(local, exceptions={}),
                         dict(local, admitted=True), dict(local, native_sqlite=())):
             with self.assertRaises(ValueError):

@@ -1007,12 +1007,15 @@ PRIOR_RUNTIME = {
 }
 
 
-def prior_review(draft):
+def prior_review(draft, *, proposal_release=False):
     inventory, _, _, pins = source_inputs()
     order = [row["id"] for row in inventory["groups"]]
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
-    manifest.update(PRIOR_RUNTIME)
+    if proposal_release:
+        manifest["scripts/recovery-installed.py"] = "7e266a6d6b2ed1ec2e7725138a805818435b2d8f6b1270761d09b40b37693210"
+    else:
+        manifest.update(PRIOR_RUNTIME)
     components = dict(pins["public_components"])
     components["group-adapters"] = "b848a99da32445a3f6ea44d3e1bbf0d20c39b64e0d67ba807bcc42bb1a453b65"
     previous = dict(pins, public_components=components,
@@ -1087,10 +1090,51 @@ def dispatch_proposal(draft, local):
                 approved=False, admitted=False, media_authorized=False, dispatch_created=False)
 
 
-def stage_dispatch_proposal(root, draft, local, existing):
+def link_previous(proposal, draft, raw):
+    """Compare the immutable #185 decision surface, never transfer approval."""
+    old = installed._parse(raw)
+    require(raw == private.encode_private(old) and old["schema_version"] == 3
+            and old["kind"] == proposal["kind"] and old["modes"] == ["manual"]
+            and old["inputs_sha256"] == digest(prior_review(draft, proposal_release=True))
+            and all(old[k] is False for k in ("approved", "admitted", "media_authorized", "dispatch_created")))
+    before, after = old["template"], proposal["template"]
+    previous, current = before["selection"], after["selection"]
+    require(old["plan_sha256"] == digest(before["plan"])
+            and before["plan"]["selection_sha256"] == digest(previous)
+            and before["plan"]["initialize_cursor"] is False
+            and before["plan"]["forwarding_enabled"] is False
+            and before["plan"]["restore_exceptions"] == after["plan"]["restore_exceptions"])
+    require({k:v for k,v in previous.items() if k != "bindings"} ==
+            {k:v for k,v in current.items() if k != "bindings"})
+    def index(selection):
+        result = {b["id"]: b for b in selection["bindings"]}
+        require(len(result) == len(selection["bindings"]))
+        return result
+    left, right = index(previous), index(current)
+    require(left.keys() == right.keys() and left["boot-root"]["method"] == "system-base"
+            and left["node-identity"]["method"] == "identity-partial")
+    for key in left:
+        if key in ("boot-root", "node-identity"):
+            require(right[key]["method"] == "system-snapshot")
+            continue
+        # Allow fresh inode observations only at the same reviewed paths.
+        def scope(row):
+            return row["method"], sorted((s["kind"], s["path"]) for s in row["selectors"])
+        require(scope(left[key]) == scope(right[key]))
+    return dict(proposal, previous_proposal_sha256=raw_hash(raw))
+
+
+def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
     folder = root / "etc/gway-box"
-    target = folder / "owner-dispatch-proposal-v3.json"
+    target = folder / installed.OWNER_PROPOSAL.name
     proposal = dispatch_proposal(draft, local)
+    if upgrading:
+        prior = folder / "owner-dispatch-proposal-v3.json"
+        previous = installed._read(prior, uid=os.geteuid(), private=True)
+        proposal = link_previous(proposal, draft, previous)
+        guard = existing
+        def existing():
+            return guard() or installed._read(prior, uid=os.geteuid(), private=True) != previous
     encoded = private.encode_private(proposal)
     with private.private_parent(target) as (fd, _):
         stamp = private.stamp(os.fstat(fd))
@@ -1163,6 +1207,12 @@ def stage_owner_review(root):
             # layout. Return only the new metadata counts from the live walk.
             require(not changed() and owner_material(root) == draft)
             coverage["system_preview_only"] = True
+            if (not local["pending"] and local["omitted"] == installed.PILOT_ABSENCES
+                    and not draft["comparison"]["additional_local_resources"]
+                    and os.path.lexists(folder / "owner-dispatch-proposal-v3.json")):
+                coverage["dispatch_proposal"] = stage_dispatch_proposal(
+                    root, draft, local, changed, upgrading=True)
+                coverage["system_preview_only"] = False
         elif (not local["pending"] and set(local["omitted"]) <= {"postgres", "reports-cursors"}
                 and not draft["comparison"]["additional_local_resources"]):
             coverage["dispatch_proposal"] = stage_dispatch_proposal(root, draft, local, changed)
