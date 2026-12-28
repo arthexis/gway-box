@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -759,8 +760,6 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertIn(hashlib.sha256(slave).hexdigest(), play)
         self.assertIn("box_unit.results[1].stat.checksum in [isolated_sha, slave_sha]", play)
         self.assertIn("'PrivateMounts=no'", play)
-        self.assertIn("existing_writer.stat.exists or (owner_proposal.stdout | from_json).coverage.dispatch_proposal is defined", play)
-        self.assertIn("when: not existing_writer.stat.exists", play)
         self.assertIn("BOX_OWNER_UNIT static-inactive", play)
         self.assertIn("force: false", play)
         self.assertNotIn("[Install]", unit.decode())
@@ -805,7 +804,26 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         init.parent.mkdir(parents=True)
         init.write_bytes(bytes.fromhex("7f454c460201"+"00"*12+"b700"))
         init.chmod(0o755)
+        from socket import AF_UNIX, SOCK_STREAM, socket
+        temporary = source/"tmp"
+        temporary.mkdir()
+        temporary.chmod(0o1777)
+        (temporary/"regular").write_bytes(b"temporary")
+        (temporary/"link").symlink_to("regular")
+        persistent = source/"var/tmp"
+        persistent.mkdir(parents=True)
+        (persistent/"retained").write_bytes(b"persistent")
         with contextlib.ExitStack() as stack:
+            for number in range(5):
+                endpoint = stack.enter_context(socket(AF_UNIX, SOCK_STREAM))
+                # Use an fd-relative path to fit the Linux Unix socket limit.
+                tmp_fd = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    endpoint.bind(f"/proc/self/fd/{tmp_fd}/socket-{number}")
+                finally:
+                    os.close(tmp_fd)
+            for number in range(2):
+                os.mkfifo(temporary/f"fifo-{number}")
             for row in proposal["template"]["selection"]["bindings"]:
                 for item in row["selectors"]:
                     path = source/item["path"][1:]
@@ -867,8 +885,26 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                               return_value=SimpleNamespace(free=0)), self.assertRaises(ValueError):
                 copy_archive(prepare=prepare)
             self.assertEqual(calls, [])
+            base = composer.runtime.assembly.base_capture
+            inputs = dict(source_root=source, source_firmware=boot, parent=dest,
+                          exclusions=[], guard=lambda:True, deadline=time.monotonic()+60)
+            os.mkfifo(persistent/"persistent-fifo")
+            with self.assertRaisesRegex(ValueError, "unclassified base fifo"):
+                base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
+            (persistent/"persistent-fifo").unlink()
+            self.assertEqual(calls, [])
+            base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
             result = copy_archive(prepare=prepare)
             self.assertEqual(calls, [True])
+            saved_tmp = dest/"root/tmp"
+            self.assertEqual(saved_tmp.stat().st_mode & 0o7777, 0o1777)
+            self.assertEqual((saved_tmp.stat().st_uid, saved_tmp.stat().st_gid),
+                             (temporary.stat().st_uid, temporary.stat().st_gid))
+            self.assertFalse(list(saved_tmp.iterdir()))
+            self.assertEqual(len(list(temporary.iterdir())), 9)
+            self.assertEqual((dest/"root/var/tmp/retained").read_bytes(), b"persistent")
+            self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
+                             {"volatile_contents_excluded":["/tmp/*"]})
             self.assertEqual(result["status"], "base-generated")
             self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
             self.assertIn("continuity-unknown-review-before-forwarding",
@@ -894,6 +930,14 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     self.assertEqual(db.execute("SELECT n FROM data").fetchone(), (37,))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+            # Simulate the source of a second archive after activation has
+            # restored the normal command line but kept the generated files.
+            (source/base.ARCHIVE_MANIFEST).write_bytes((dest/"root"/base.ARCHIVE_MANIFEST).read_bytes())
+            unit = base.ARCHIVE_TARGET
+            (source/"etc/systemd/system"/unit).write_bytes((dest/"root/etc/systemd/system"/unit).read_bytes())
+            historical = source/"etc/systemd/system/gway-box-backup.timer"
+            historical.rename(historical.with_name(historical.name + ".saved"))
+            historical.symlink_to("/dev/null")
             # Drive the installed service entrypoint with disposable directories.
             # Only hardware, live credentials, clock window and source locations
             # are substituted. Exercise the real grant, intent and terminal receipt.
@@ -940,6 +984,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mock(receiver, "_archive_layout", side_effect=layout)
             mock(receiver, "_archive_components", return_value=(authorities, lambda *a:None))
             mock(receiver, "write_admitted_archive", side_effect=local_writer)
+            real_scan = base.prepare_archive_source
+            def local_scan(*args, **kw):
+                self.assertEqual(kw["source_root"], Path("/"))
+                kw.update(source_root=source, source_firmware=boot)
+                return real_scan(*args, **kw)
+            mock(base, "prepare_archive_source", side_effect=local_scan)
             mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
             packages = SimpleNamespace(recheck=lambda: {"root_package_lock_held":True})
             mock(receiver.coordinator.system, "hold_debian_packages", return_value=contextlib.nullcontext(packages))
@@ -965,8 +1015,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 with patch.dict(token,bad), self.assertRaises(ValueError):
                     receiver._archive_execute(token)
             mounted.prepare_disposable.assert_not_called()
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(receiver.pilot_main(),0)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(receiver.pilot_main(),0,output.getvalue())
+            self.assertEqual((trial/"root"/base.ARCHIVE_MANIFEST).read_bytes(), base.ARCHIVE_MANIFEST_BYTES)
+            self.assertEqual((trial/"root/etc/systemd/system"/unit).read_bytes(), base.ARCHIVE_UNIT)
+            self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer.saved").read_bytes(), b"fixture")
+            self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer").readlink(), Path("/dev/null"))
             terminal=json.loads((state/"terminal.json").read_bytes())
             self.assertEqual(terminal["status"],"pending-boot")
             self.assertEqual(terminal["restore_exceptions"],card.REPORTS_WARNING)

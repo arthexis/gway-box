@@ -401,7 +401,7 @@ else:
 
     def test_unknown_special_object_not_silently_dropped(self):
         os.mkfifo(self.source/"state/fifo")
-        with self.assertRaisesRegex(base.Deferred,"special object"):
+        with self.assertRaisesRegex(base.Deferred,"unclassified base fifo"):
             self.run_base()
         self.assertFalse(self.parent.exists())
 
