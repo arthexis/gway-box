@@ -110,9 +110,12 @@ class OwnerPreview(unittest.TestCase):
                 with scope["ArchiveCustody"]._partition(owner, "8:17", "vfat", "ro", directory):
                     self.fail("fixture must never mount")
             foreign = "50 29 8:17 / /already-mounted rw - vfat /dev/sdb1 rw"
-            with self.assertRaises(ValueError) as refusal:
+            try:
                 scope["_check_mounts"](scope["_mountinfo"](foreign), ("8:17",), {}, allow_shared=True)
-            self.assertRegex(r.public_reason(refusal.exception), r"media-check-mounts-line-")
+            except ValueError as refusal:
+                self.assertRegex(r.public_reason(refusal), r"media-check-mounts-line-")
+            else:
+                self.fail("foreign target mount must block the archive")
             for path, raw in files.items():
                 with patch.dict(files, {path:raw + b"# drift"}), self.assertRaises(ValueError):
                     r._archive_components()
