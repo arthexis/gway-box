@@ -121,6 +121,16 @@ jobs:
         run: |
           PYTHON="$(command -v python3)"
           ansible-playbook --version
+          play=packaging/ansible/install-owner-review-001.yml
+          ansible-playbook --syntax-check -i 'localhost,' "$play"
+          test "$(id -u)" != 0
+          if ansible-playbook -i 'localhost,' "$play" > "$RUNNER_TEMP/owner-refusal.log" 2>&1; then
+            echo "Unexpected owner installation outside 001"
+            exit 1
+          fi
+          grep -q 'Refuse other nodes or unprivileged installations' "$RUNNER_TEMP/owner-refusal.log"
+          grep -q 'changed=0' "$RUNNER_TEMP/owner-refusal.log"
+          if grep -q 'Stage a private proposal once' "$RUNNER_TEMP/owner-refusal.log"; then exit 1; fi
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "$PYTHON" -B tests/integration/ansible_staging.py
           sudo -n unshare --net -- runuser -u "$(id -un)" -- env "PATH=$PATH" "$PYTHON" -B tests/integration/ansible_timer.py
   arm64-offline:
