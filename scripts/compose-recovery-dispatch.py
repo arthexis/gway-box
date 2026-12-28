@@ -479,6 +479,56 @@ def owner_material(root):
                 admitted=False, dispatch_created=False, media_authorized=False)
 
 
+def unit_observation(unit, fields):
+    """Fixed local systemd metadata. No unit invocation or shell evaluation."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/systemctl", "show", unit + ".service", "--no-pager",
+             "--property=" + ",".join(fields)], timeout=5, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except subprocess.SubprocessError:
+        raise ValueError("service observation unavailable") from None
+    require(len(out) <= 65536)
+    values = dict(line.split("=", 1) for line in out.decode().splitlines() if "=" in line)
+    require(set(values) == set(fields))
+    return values
+
+
+def active_database(unit, dev):
+    """Only an unambiguous regular database observed by the local service."""
+    fields = ("MainPID", "ActiveState")
+    state = unit_observation(unit, fields)
+    pid = int(state["MainPID"])
+    require(state["ActiveState"] == "active" and pid > 1)
+    process = Path("/proc") / str(pid)
+    stamp = process.stat()
+    found = set()
+    with os.scandir(process / "fd") as entries:
+        for count, entry in enumerate(entries):
+            require(count < 1024)
+            try:
+                path = os.readlink(entry.path)
+                if not path.endswith((".sqlite3", ".db", ".sqlite")):
+                    continue
+                info = os.stat(entry.path)
+            except FileNotFoundError:
+                continue
+            require(path.startswith(("/home/", "/var/lib/", "/opt/")) and
+                    info.st_dev == dev and stat.S_ISREG(info.st_mode))
+            found.add((path, info.st_ino))
+    require(len(found) == 1 and os.path.samestat(stamp, process.stat())
+            and state == unit_observation(unit, fields))
+    return found.pop()
+
+
+def reports_state():
+    command = unit_observation("ocpp-reports-forwarder", ("ExecStart",))["ExecStart"]
+    paths = re.findall(r"--state(?:=| +)(/var/lib/ocpp-reports/[A-Za-z0-9_.-]+\.(?:sqlite3?|db))(?= |;|$)", command)
+    require(len(paths) == command.count("--state") == 1)
+    return paths[0]
+
+
 def reconcile_local(root, draft):
     """Derive an in-memory typed plan. Never promote a historical binding or authorize a write."""
     fleet = load("recovery-fleet")
@@ -536,6 +586,54 @@ def reconcile_local(root, draft):
             return True
         return False
 
+    def private_fault_store(scope):
+        # A single systemd DynamicUser alias. Never traverse the link.
+        alias = "gway-fault-retention"
+        require(scope == "/var/lib/" + alias + "/faults.sqlite3")
+        admin = os.fstat(base).st_uid
+        require(root != Path("/") or admin == 0)
+        fields = ("ActiveState", "DynamicUser", "StateDirectory", "MainPID")
+        state = unit_observation(alias, fields)
+        require(state["ActiveState"] == "active" and state["DynamicUser"] == "yes"
+                and state["StateDirectory"] == alias and int(state["MainPID"]) > 1)
+        with discovery.directory(base, ["var", "lib"]) as parent:
+            link = os.stat(alias, dir_fd=parent, follow_symlinks=False)
+            target = os.readlink(alias, dir_fd=parent)
+            require(link.st_uid == admin and link.st_dev == dev and stat.S_ISLNK(link.st_mode)
+                    and target in ("private/" + alias, "/var/lib/private/" + alias))
+            guard = os.stat("private", dir_fd=parent, follow_symlinks=False)
+            require(stat.S_ISDIR(guard.st_mode) and guard.st_uid == admin
+                    and not guard.st_mode & 0o022 and guard.st_dev == dev)
+            with discovery.directory(parent, ["private", alias]) as folder:
+                owner = os.fstat(folder)
+                db = os.stat("faults.sqlite3", dir_fd=folder, follow_symlinks=False)
+                uid = (root / "proc" / state["MainPID"]).stat().st_uid
+                require(owner.st_uid == db.st_uid and owner.st_uid in (uid, 65534)
+                        and not (owner.st_mode | db.st_mode) & 0o022)
+                source = probe("/var/lib/private/" + alias + "/faults.sqlite3", "sqlite")
+                require(source["inode"] == db.st_ino and source["device"] == db.st_dev)
+            require(os.path.samestat(link, os.stat(alias, dir_fd=parent, follow_symlinks=False))
+                    and unit_observation(alias, fields) == state)
+        return "native-sqlite", [source, dict(kind="preserve-link", path="/var/lib/" + alias,
+                                              device=link.st_dev, inode=link.st_ino)]
+
+    def residual_config():
+        if absent("etc/postgresql"):
+            return True
+        for version in directory_names("etc/postgresql"):
+            if not version.isdigit():
+                return False
+            parent = "etc/postgresql/" + version
+            for name in directory_names(parent):
+                cluster = parent + "/" + name
+                if directory_names(cluster) != ["conf.d"]:
+                    return False
+                for filename in directory_names(cluster + "/conf.d"):
+                    if not filename.endswith(".conf"):
+                        return False
+                    probe("/" + cluster + "/conf.d/" + filename, "file")
+        return True
+
     def client_only():
         # Limited to the Debian system cluster layout. Preserve residual config in root.
         if root == Path("/"):
@@ -556,11 +654,21 @@ def reconcile_local(root, draft):
             probe("/usr/lib/postgresql/"+version+"/bin/psql", "file")
             if not absent("usr/lib/postgresql/"+version+"/bin/postgres"):
                 return False
-        if not absent("etc/postgresql"):
-            for version in directory_names("etc/postgresql"):
-                if not version.isdigit() or directory_names("etc/postgresql/"+version):
+        if any(not absent(path) for path in ("usr/local/pgsql", "opt/postgresql",
+               "srv/postgresql", "var/lib/pgsql", "run/postgresql", "var/lib/docker/volumes")):
+            return False
+        if root == Path("/"):
+            with open("/proc/self/mountinfo", "rb") as mounts:
+                if any(b"postgres" in line or b"pgsql" in line for line in mounts):
                     return False
-        return True
+            try:
+                units = subprocess.check_output(["/usr/bin/systemctl", "list-unit-files",
+                    "--no-legend", "--no-pager"], stderr=subprocess.DEVNULL, timeout=5)
+            except subprocess.SubprocessError:
+                return False
+            if any(line.startswith((b"postgres", b"patroni")) for line in units.splitlines()):
+                return False
+        return residual_config()
 
     def choice(key):
         return rows.get(key, {}).get("choice")
@@ -579,6 +687,36 @@ def reconcile_local(root, draft):
         if key == "postgres" and choice(key) != "include" and client_only():
             omitted[key] = "debian-local-cluster-not-applicable"
             return
+        # Fixed, observed 001 roots. Preserve their complete trees and the
+        # existing base filters. Directory presence never certifies a restore.
+        directories = {
+            "agent-state": ("/home/arthe/.local/share/gway-agent-ops", "/home/arthe/.config/gway-agent-ops",
+                            "/etc/gway-agent-ops"),
+            "remote-receipts": ("/var/lib/gway-mcp-deploy", "/etc/gway-mcp-providers"),
+            "desktop-blobs": ("/var/lib/gway-desktop-artifacts/objects",),
+            "peripheral-config": tuple("/home/arthe/" + folder + "/" + app
+                for app in ("gway-lcd-sound", "gway-rfid")
+                for folder in (".config", ".local/share")) + ("/etc/gway-ap-kiosk",),
+        }
+        if key in directories:
+            return "retain-in-system-base", [probe(path, "directory") for path in directories[key]]
+        if key == "remote-fault-history":
+            if root != Path("/") and absent("var/lib/gway-fault-retention"):
+                return
+            return private_fault_store(scope)
+        if key == "csms" and root == Path("/"):
+            path, inode = active_database("ocpp-csms", dev)
+            source = probe(path, "sqlite")
+            require(source["inode"] == inode)
+            return "native-sqlite", [source]
+        if key == "reports-cursors" and root == Path("/"):
+            path = reports_state()
+            try:
+                cursor = probe(path, "sqlite")
+            except FileNotFoundError:
+                pending[key] = "forwarder-cursor-absent-history-unknown"
+                return
+            return "paired-cursor-review", [cursor]
         if key == "arthexis-state":
             if choice("arthexis-app") in ("exclude", "regenerable"):
                 return
@@ -613,7 +751,7 @@ def reconcile_local(root, draft):
                 if result:
                     method, paths = result
                     candidates[key] = dict(method=method, sources=paths)
-                elif key not in omitted:
+                elif key not in omitted and key not in pending:
                     pending[key] = "no-verified-scope"
             except FileNotFoundError:
                 pending[key] = "missing"
