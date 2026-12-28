@@ -419,7 +419,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--dispatch-sha256", required=True)
-    parser.add_argument("--mode", choices=("manual", "scheduled"), action="append", required=True)
+    parser.add_argument("--mode", choices=("manual",), action="append", required=True)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--refresh-runtime", action="store_true")
     parser.add_argument("--agentops-release")

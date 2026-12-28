@@ -132,7 +132,7 @@ def main():
                 from test_live_capture import LiveCapture
             finally:
                 sys.path.pop(0)
-            for mode in ("manual", "scheduled"):
+            for mode in ("manual",):
                 case = LiveCapture("test_" + mode)
                 try:
                     case.setUp()

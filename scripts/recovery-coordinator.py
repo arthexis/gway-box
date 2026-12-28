@@ -5,7 +5,7 @@ not JSON callbacks. No activation, media preparation, or promotion. A failed
 or uncertain transaction leaves its durable reservation for reconciliation.
 """
 from contextlib import contextmanager, ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import fcntl
 import hashlib
 import json
@@ -32,7 +32,6 @@ assembly = load("recovery-assembly")
 card = assembly.card
 system = load("recovery-system-admission")
 bridge = load("recovery-owner-bridge")
-timer = load("recovery-timer")
 journal = load("recovery-journal")
 supervisor = selected.supervisor
 digest = selected._digest
@@ -378,7 +377,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     estimate,capture=review["estimated_seconds"],review["capture_seconds"]
     if (not isinstance(request,str) or not selected.REQUEST.fullmatch(request)
             or not all(type(v) is int and 0<v<=86400 for v in (estimate,capture)) or capture>=estimate
-            or review["mode"] not in ("scheduled","manual") or not isinstance(review["selected_user"],str)
+            or review["mode"] != "manual" or not isinstance(review["selected_user"],str)
             or not all(type(review[k]) is int and review[k]>0 for k in ("target_reserve_bytes","target_reserve_inodes"))):
         raise Deferred("bounded exact run required")
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
@@ -386,8 +385,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
     policy=selected.schedule.policy_module.parse(policy_raw)
     if single != (policy["storage"]["generation_strategy"] == "single-reader"):
         raise Deferred("single-reader policy mismatch")
-    if not policy["enabled"] or policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
-        raise Deferred("private recovery policy not enabled")
+    if policy["profile"]!="operational-recovery" or policy["box_id"]!=review["box_id"]:
+        raise Deferred("incompatible recovery policy")
     exclusions = selected._policy_paths(policy,bindings)
     client = policy["content"].get("postgres_client_only") is True
     if client:
@@ -399,16 +398,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
         direct = selected.DirectGit(bindings, plan["mappings"],
                                     selected.git_owner(bindings, review["selected_user"]), exclusions)
     now=datetime.now(timezone.utc)
-    local,opening,closing,_,_=selected.schedule.window(policy,now)
-    opening,closing=opening.astimezone(timezone.utc),closing.astimezone(timezone.utc)
-    if (local.date().isoformat()!=review["scheduled_date"] or not opening<=now<closing
-            or (closing-now).total_seconds()<estimate):
-        raise Deferred("outside reviewed run window")
-    if review["mode"]=="scheduled":
-        gate=timer.launch_guard(policy_raw,now,estimated_seconds=estimate,
-                    policy_sha256=review["policy_sha256"],scheduled_date=review["scheduled_date"])
-        if not gate["eligible"] or request!=hashlib.sha256(gate["opportunity_id"].encode()).hexdigest()[:32]:
-            raise Deferred("scheduled opportunity missed or mismatched")
+    selected.schedule.policy_module.validate(policy)
+    opening, closing = now, now + timedelta(seconds=estimate)
     groups={g["id"] for g in inventory["groups"]}
     verifiers,owner_adapters=dict(verifiers),dict(owner_adapters)
     if (set(verifiers)!=groups or not all(callable(v) for v in verifiers.values())

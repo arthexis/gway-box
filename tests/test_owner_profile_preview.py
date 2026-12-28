@@ -30,6 +30,37 @@ composer = load("composer", "scripts/compose-recovery-dispatch.py")
 
 
 class OwnerPreview(unittest.TestCase):
+    def test_legacy_policy_does_not_enable_or_block_requested_operation(self):
+        receiver = composer.installed
+        policy = json.loads((ROOT/"docs/recovery/gway-001.example.json").read_bytes())
+        for raw in [json.dumps(dict(policy,enabled=v)).encode() for v in (False, True)] + [json.dumps(policy).encode()]:
+            with patch.object(receiver, "_read", return_value=raw):
+                original, parsed = receiver._archive_policy()
+                self.assertEqual(original, raw)
+                self.assertNotIn("enabled", parsed)
+                self.assertEqual(parsed, policy)
+        with patch.object(receiver, "_read", return_value=json.dumps(dict(policy, box_id="gway-004")).encode()):
+            with self.assertRaises(ValueError):
+                receiver._archive_policy()
+
+    def test_requested_either_side_of_former_close(self):
+        import datetime as dt
+        r = composer.installed
+        data = json.loads((ROOT/"docs/recovery/gway-001.example.json").read_bytes())
+        self.assertNotIn("schedule", data)
+        for hour, minute in ((11,59), (12,1), (23,59)):
+            instant = dt.datetime(2026,12,27,hour,minute,tzinfo=dt.timezone.utc)
+            with patch.object(r,"datetime", wraps=dt.datetime) as clock, \
+                 patch.object(r,"_archive_inputs",return_value=({},b"{}",data,{},{})), \
+                 patch.object(r,"_archive_components"), patch.object(r,"_archive_pins",return_value={}), \
+                 patch.object(r,"_pilot_idle"), patch.object(r.systemd,"verify_legacy_inactive",return_value=True), \
+                 patch.object(r.os.path,"lexists",return_value=False):
+                clock.now.return_value = instant
+                token = r.archive_grant("a"*32)
+                self.assertEqual(token["valid_until"], int(instant.timestamp())+14400)
+                with patch.object(r.time,"time",return_value=token["valid_until"]), self.assertRaises(ValueError):
+                    r._archive_execute(token)
+
     def test_admission_systemd_252(self):
         receiver = composer.installed
         own = b"  123 gway-box-owner-once.service start running\n"
@@ -521,6 +552,13 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
     def test_exact_previous_runtime_only_preserves_review(self):
         target = self.owner_inputs()
         draft = composer.owner_material(self.root)
+        upgrade = composer.prior_review(draft, on_demand_upgrade=True)
+        self.assertNotEqual(upgrade["source_sha256"], draft["source_sha256"])
+        target.write_bytes(composer.private.encode_private(upgrade))
+        target.chmod(0o600)
+        before = self.snapshot()
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        self.assertEqual(before, self.snapshot())
         old = composer.prior_review(draft)
         self.assertNotEqual(old["source_sha256"], draft["source_sha256"])
         target.write_bytes(composer.private.encode_private(old))
@@ -696,6 +734,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         (boot/"config.txt").write_text("arm_64bit=1\n")
         (boot/"kernel8.img").write_bytes(b"fixture")
         (source/"etc/systemd/system").mkdir(parents=True)
+        for name in ("gway-box-backup.timer", "gway-001-recovery-backup.timer", "external.timer"):
+            (source/"etc/systemd/system"/name).write_bytes(b"fixture")
         init = source/"usr/lib/systemd/systemd"
         init.parent.mkdir(parents=True)
         init.write_bytes(bytes.fromhex("7f454c460201"+"00"*12+"b700"))
@@ -770,6 +810,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertTrue(result["boot_reference_verified"])
             self.assertFalse(result["restore_verified"] or result["boot_tested"] or result["application_replay"])
             self.assertEqual(card.read_limits(result), card.recovery_limits(proposal["template"]["selection"]))
+            for name in ("gway-box-backup.timer","gway-001-recovery-backup.timer"):
+                self.assertEqual((dest/"root/etc/systemd/system"/name).readlink(),Path("/dev/null"))
+                self.assertEqual((source/"etc/systemd/system"/name).read_bytes(),b"fixture")
+            self.assertEqual((dest/"root/etc/systemd/system/external.timer").read_bytes(),b"fixture")
             self.assertIn("systemd.unit=gway-box-archive.target", (dest/"firmware/cmdline.txt").read_text())
             self.assertNotIn("systemd.unit=", (boot/"cmdline.txt").read_text())
             self.assertNotIn("abcdef00-02", (source/"etc/fstab").read_text())
@@ -839,10 +883,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mock(receiver.coordinator, "_paced_sample")
             identity = dict(root_uuid="old-r",boot_uuid="old-b",root_partuuid="r",boot_partuuid="b")
             mock(receiver, "_archive_inputs", return_value=(proposal,b"policy",{},enrollment,identity))
-            close = int(time.time())+20000
-            mock(receiver, "_archive_window", side_effect=lambda raw, pol, now, request:
-                 (dict(request_id=request,box_id="gway-001"), close))
             token = receiver.archive_grant("b"*32)
+            self.assertNotIn("enabled", token)
+            self.assertEqual(token["valid_until"] - token["valid_from"], 14400)
             state.mkdir(mode=0o700)
             mock(receiver, "sys", new=SimpleNamespace(flags=SimpleNamespace(isolated=True), dont_write_bytecode=True))
             mock(receiver.socket, "gethostname", return_value="gway-001")

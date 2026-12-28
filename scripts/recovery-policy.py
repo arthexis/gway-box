@@ -6,8 +6,6 @@ Unsupported schema features fail closed. No remote schema resolution.
 import json
 from pathlib import Path
 import re
-from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "docs/recovery/policy-v1.schema.json"
 KEYWORDS = {"$schema", "title", "type", "const", "enum", "additionalProperties",
@@ -33,7 +31,13 @@ def parse(raw):
 
 
 def defaults(value):
+    # Read legacy v1 policies without rewriting the authenticated input bytes.
     if type(value) is dict and type(value.get("storage")) is dict:
+        value = dict(value)
+        if type(value.pop("enabled", False)) is not bool:
+            raise ValueError("malformed legacy switch")
+        if "schedule" in value:
+            check(value.pop("schedule"), json.loads(r'{"type":"object","additionalProperties":false,"required":["time","timezone","window_end","retry_minutes","catch_up","stale_after_hours"],"properties":{"time":{"type":"string","pattern":"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},"timezone":{"type":"string","minLength":1},"window_end":{"type":"string","pattern":"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},"retry_minutes":{"type":"integer","minimum":1,"maximum":60},"catch_up":{"const":false},"stale_after_hours":{"type":"integer","minimum":1}}}'))
         storage = value["storage"]
         if "generation_strategy" not in storage:
             return {**value, "storage": {**storage, "generation_strategy": "single-reader"}}
@@ -95,13 +99,4 @@ def validate(policy):
     single = storage["generation_strategy"] == "single-reader"
     if storage["preserve_last_good"] is not (not single):
         raise ValueError("storage strategy must explicitly match last-good retention")
-    schedule = policy["schedule"]
-    try:
-        zone = ZoneInfo(schedule["timezone"])
-        start = datetime.strptime(schedule["time"], "%H:%M").time()
-        end = datetime.strptime(schedule["window_end"], "%H:%M").time()
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValueError("invalid schedule time or timezone") from exc
-    if start >= end:
-        raise ValueError("only nonempty same-day schedule windows are supported")
-    return zone, start, end
+    return policy

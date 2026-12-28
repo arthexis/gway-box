@@ -169,14 +169,7 @@ class InstalledTests(unittest.TestCase):
               self.bundle["review"]["mode"],now=self.f.now,slot_directory=self.slot,
               loader=self.loader,execute=self.execute,legacy_check=self.legacy_check)
 
-    def scheduled(self):
-        self.f.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
-        self.bundle["review"].update(mode="scheduled",
-             request_id=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32])
-        self.refresh()
-
     def test_live_legacy_blocks_before_claim_or_provider(self):
-        self.scheduled()
         def blocked():
             raise ValueError("legacy enabled")
         self.legacy_check=blocked
@@ -186,7 +179,6 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(list(self.slot.iterdir()),[])
 
     def test_malformed_projection_blocks_before_provider(self):
-        self.scheduled()
         for row in self.bundle["review"]["budget"]["capacity_projection"]["resources"].values():
             row["temporary_bytes"]=-1
         self.refresh()
@@ -205,8 +197,7 @@ class InstalledTests(unittest.TestCase):
         self.f.root_scope = private_scope
         self.assertEqual(self.dispatch()["status"], "candidate-offline-verified")
 
-    def test_scheduled_provider_failure_stops_before_media(self):
-        self.scheduled()
+    def test_provider_failure_stops_before_media(self):
         def reject(*args, **kwargs):
             raise ValueError("provider snapshot unavailable")
         self.f.f.capture_history = reject
@@ -307,7 +298,7 @@ class InstalledTests(unittest.TestCase):
                     return fd
                 options = dict(profile_bytes=(release/"profile.json").read_bytes(),profile_pin=fx.pin,
                     release_fd=directory(release),system_fd=directory(system),components=sources,
-                    provider=self.provider,policy=self.f.kw["policy_raw"],modes=["manual","scheduled"],services={})
+                    provider=self.provider,policy=self.f.kw["policy_raw"],modes=["manual"],services={})
                 with self.assertRaisesRegex(ValueError,"node-profile-changed"):
                     composer.compose_node(template,choices=raw_choices+b" ",**options)
                 with self.assertRaises(ValueError):
@@ -327,7 +318,7 @@ class InstalledTests(unittest.TestCase):
         def read(path, **kwargs):
             if path==installed.AUTHORIZATION:
                 return json.dumps(dict(schema_version=1,dispatch_sha256=self.pin,enabled=True,
-                    erase_enrollment_sha256=b["review"]["enrollment_sha256"],modes=["manual","scheduled"],
+                    erase_enrollment_sha256=b["review"]["enrollment_sha256"],modes=["manual"],
                     valid_from=0,valid_until=authority_end)).encode()
             if path==installed.DISPATCH:
                 return installed.selected.supervisor.canonical_json(document)
@@ -458,9 +449,6 @@ class InstalledTests(unittest.TestCase):
     def test_live_manual_cli(self):
         self.run_live_cli("manual")
 
-    def test_live_scheduled_cli(self):
-        self.run_live_cli("scheduled")
-
     def test_manual_dispatch_real_coordinator(self):
         outcome=self.dispatch()
         self.assertEqual(outcome["status"],"candidate-offline-verified")
@@ -513,7 +501,6 @@ class InstalledTests(unittest.TestCase):
         self.assertFalse(outcome["boot_tested"])
 
     def test_v2_component_pin_tamper_blocks_before_claim(self):
-        self.scheduled()
         self.bundle["schema_version"]=2
         self.custody_review()
         self.bundle["provider_components"]={name:"a"*64 for name in
@@ -524,39 +511,12 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertFalse(list(self.slot.iterdir()))
 
-    def test_scheduled_claim_shared_and_duplicate_blocked(self):
-        self.scheduled()
-        self.assertEqual(self.dispatch()["status"],"candidate-offline-verified")
-        record=json.loads((self.slot/"scheduled-20261220T180000Z.json").read_text())
-        self.assertEqual(record["status"],"dispatch-intent")
-        self.assertFalse(record["backup_admitted"])
-        with self.assertRaises(FileExistsError):
-            self.dispatch()
-        self.assertEqual(self.calls,["loader","builder","execute"])
+    def test_scheduled_dispatch_rejected_before_provider(self):
+        self.bundle["review"]["mode"]="scheduled"
+        self.refresh()
         with self.assertRaises(ValueError):
-            installed.opportunity.record_deferral(self.slot,slot=record["opportunity_id"],
-                    policy_sha256=record["policy_sha256"],estimated_seconds=120,reason="local-reservation-unavailable")
-
-    def test_historical_deferral_blocks_installed_dispatch(self):
-        self.scheduled()
-        installed.opportunity.record_deferral(self.slot,slot="scheduled-20261220T180000Z",
-             policy_sha256=self.bundle["review"]["policy_sha256"],estimated_seconds=120,
-             reason="local-reservation-unavailable")
-        with self.assertRaises(FileExistsError): self.dispatch()
-        self.assertEqual(self.calls,[])
-
-    def test_partial_slot_blocks_before_owner_code(self):
-        self.scheduled()
-        (self.slot/"scheduled-20261220T180000Z.json").touch(mode=0o600)
-        with self.assertRaises(FileExistsError): self.dispatch()
-        self.assertEqual(self.calls,[])
-
-    def test_missed_slot_no_provider_or_claim(self):
-        self.scheduled()
-        self.f.now=datetime(2026,12,20,18,1,tzinfo=timezone.utc)
-        with self.assertRaises(ValueError): self.dispatch()
-        self.assertEqual(self.calls,[])
-        self.assertEqual(list(self.slot.iterdir()),[])
+            self.dispatch()
+        self.assertFalse(self.calls)
 
     def test_provider_digest_change_no_effect(self):
         self.provider+=b"# changed"
@@ -564,7 +524,6 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
 
     def test_missing_owner_callback_no_execution(self):
-        self.scheduled()
         def loader(raw):
             def builder(bundle):
                 authority=self.builder(bundle)
@@ -574,22 +533,7 @@ class InstalledTests(unittest.TestCase):
         self.loader=loader
         with self.assertRaises(ValueError): self.dispatch()
         self.assertNotIn("execute",self.calls)
-        self.assertEqual(len(list(self.slot.iterdir())),1)
-
-    def test_installed_timer_plan_fixed_one_shot_no_activation(self):
-        self.scheduled()
-        result=installed._timer_plan(self.bundle,self.f.f.kw["policy_raw"],self.pin,
-                                datetime(2026,12,20,17,50,tzinfo=timezone.utc))
-        self.assertFalse(result["activation_authorized"])
-        self.assertFalse(result["admitted"])
-        service=result["units"]["gway-box-backup.service"]
-        self.assertIn("backup run-installed --mode scheduled --dispatch-sha256 "+self.pin,service)
-        self.assertIn("python3 -I -B",service)
-        self.assertIn("PrivateMounts=yes",service)
-        self.assertNotIn("PrivateDevices=yes",service)
-        timer=result["units"]["gway-box-backup.timer"]
-        self.assertIn("OnCalendar=2026-12-20 18:00:00 UTC",timer)
-        self.assertIn("Persistent=false",timer)
+        self.assertFalse(list(self.slot.iterdir()))
 
     def test_actual_system_scope_is_composed_with_owner_and_journal(self):
         sf=self.manager()
@@ -1036,14 +980,8 @@ class FleetWriterTests(unittest.TestCase):
     def test_004_manual(self):
         self.attempt("gway-004","manual")
 
-    def test_004_scheduled(self):
-        self.attempt("gway-004","scheduled")
-
     def test_recurring_manual(self):
         self.attempt("gway-004","manual",True)
-
-    def test_recurring_scheduled(self):
-        self.attempt("gway-004","scheduled",True)
 
     def test_001_cutover(self):
         self.attempt("gway-001","manual")

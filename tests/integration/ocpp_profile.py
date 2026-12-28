@@ -111,7 +111,7 @@ class Laboratory(unittest.TestCase):
             (folder/"package").write_bytes(package)
         fixture.release()
         plan = fixture.run_plan()
-        self.assertEqual(plan,fixture.run_plan("scheduled"))
+        fixture.run_plan("scheduled", valid=False)
         base = profiles.discovery.BASE
         owners[base] = Mock(pins=plan["pins"][base],methods={"boot":"stable-tree"})
         owners[base].verify.return_value = True
@@ -382,13 +382,14 @@ class Installed(unittest.TestCase):
         cls.runtime = root/"opt/gway-box"
 
     def test_run(self):
-        for mode in ("manual","scheduled"):
+        for empty in (False, True):
+            mode = "manual"
             with self.subTest(mode=mode):
                 case = installed_case.InstalledTests()
                 case.fixture_node,case.recurring = "gway-004",True
                 case.setUp()
                 self.addCleanup(case.doCleanups)
-                app = case.application = InstalledOwner(empty=mode=="scheduled")
+                app = case.application = InstalledOwner(empty=empty)
                 app.prepare(case)
                 try:
                     case.run_live_cli(mode)

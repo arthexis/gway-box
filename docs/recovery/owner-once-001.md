@@ -1,3 +1,5 @@
+> Historical design. [On-demand recovery](on-demand.md) supersedes the scheduling and approval instructions below.
+
 # Single-use manual owner operation for gway-001
 
 This static owner unit has no timer, install target, user command, environment

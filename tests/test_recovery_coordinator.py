@@ -508,9 +508,6 @@ class IntegrationTests(unittest.TestCase):
                 c._paced_sample(budget,".",50,validate,clock=lambda:now[0],sleep=sleep)
 
     def run_stream(self, fault=None, mode="manual", invoke=None):
-        if mode=="scheduled":
-            self.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
-            self.review["request_id"]=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32]
         parent,builder=self.enable_autonomous_base()
         self.prior=None
         self.kw["guarded_mounts"]=True
@@ -646,9 +643,6 @@ class IntegrationTests(unittest.TestCase):
 
     def test_stream_failed_unmount(self):
         self.assert_incomplete("unmount")
-
-    def test_stream_scheduled(self):
-        self.run_stream(mode="scheduled")
 
     def test_stream_mount_changed_before_first_effect(self):
         with self.assertRaisesRegex(ValueError,"mount or window"):
@@ -980,13 +974,6 @@ class IntegrationTests(unittest.TestCase):
         self.kw["assemble"]=c.assembly.assemble
         self.assertEqual(self.run_fixture()["status"],"candidate-offline-verified")
 
-    def test_exact_scheduled_slot_uses_same_transaction(self):
-        self.now=datetime(2026,12,20,18,0,30,tzinfo=timezone.utc)
-        self.review["mode"]="scheduled"
-        self.review["request_id"]=hashlib.sha256(b"scheduled-20261220T180000Z").hexdigest()[:32]
-        self.assertEqual(self.run_fixture()["status"],"candidate-offline-verified")
-        with self.assertRaises(ValueError): self.run_fixture()
-
     def test_reviewed_paths_cannot_be_substituted(self):
         self.kw["owner_import_paths"]=("/unreviewed",)
         with self.assertRaises(ValueError): self.run_fixture()
@@ -1013,11 +1000,6 @@ class IntegrationTests(unittest.TestCase):
         self.prior="8:16"
         with self.assertRaises(ValueError): self.run_fixture()
         self.assertNotIn("media-enter",self.events)
-
-    def test_missed_scheduled_start_no_catchup(self):
-        self.review["mode"]="scheduled"
-        with self.assertRaises(ValueError): self.run_fixture()
-        self.assertEqual(self.events,[])
 
     def test_unmapped_resource_never_reaches_media(self):
         self.plan["mappings"].pop()

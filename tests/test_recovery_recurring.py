@@ -315,7 +315,7 @@ class RecurringTests(unittest.TestCase):
              patch.object(installed, "datetime", wraps=datetime) as clock, \
              patch.object(c.runtime, "execute_recovery", side_effect=lambda **kw: kw["review"]):
             requests = set()
-            for day, mode in enumerate(["scheduled", "manual", "scheduled", "manual"]):
+            for day, mode in enumerate(["manual"]*4):
                 clock.now.return_value = self.now + timedelta(days=day)
                 from contextlib import redirect_stdout
                 import io
@@ -329,9 +329,6 @@ class RecurringTests(unittest.TestCase):
                 requests.add(result["request_id"])
                 with self.assertRaisesRegex(ValueError, "replayed"):
                     seen[-1].check()
-                if mode == "scheduled":
-                    with self.assertRaises(FileExistsError):
-                        installed.run(self.pin, mode)
             self.assertEqual(len(requests), 4)
             self.assertEqual(len(seen), 4)
 

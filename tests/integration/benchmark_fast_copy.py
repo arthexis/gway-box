@@ -4,7 +4,7 @@ from pathlib import Path
 from test_recovery_installed import InstalledTests
 def io():
  return {k:int(v) for k,v in (l.split(':') for l in Path('/proc/self/io').read_text().splitlines())}
-for mode in ('manual','scheduled'):
+for mode in ("manual",):
  runs=[]
  for i in range(6):
   t=InstalledTests()

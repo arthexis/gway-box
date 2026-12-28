@@ -145,7 +145,7 @@ class ComposeTests(unittest.TestCase):
                          max_temperature_millicelsius=75000,
                          target_projection={key:dict(bytes=500000, entries=100)
                                             for key in ("root","firmware")}),
-            run=dict(mode="scheduled", scheduled_date="2026-12-20", estimated_seconds=10800,
+            run=dict(mode="manual", request_id="1"*32, scheduled_date="2026-12-20", estimated_seconds=10800,
                      capture_seconds=3600, selected_user="fixture", budget=budget,
                      prior_generation_sha256=A, target_reserve_bytes=10000, target_reserve_inodes=10))
 
@@ -203,8 +203,7 @@ class ComposeTests(unittest.TestCase):
         output = self.directory / "dispatch.draft.json"
         with patch.object(c.installed, "_provider", side_effect=AssertionError), \
              patch.object(c.installed, "_read", side_effect=AssertionError), \
-             patch.object(c.runtime, "_observe", side_effect=AssertionError), \
-             patch.object(c.installed.opportunity, "claim_dispatch", side_effect=AssertionError):
+             patch.object(c.runtime, "_observe", side_effect=AssertionError):
             check = c.process(self.directory, pin, self.now)
             self.assertFalse(output.exists())
             result = c.process(self.directory, pin, self.now, write=True)
@@ -216,16 +215,12 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(c.raw_hash(raw), result["dispatch_sha256"])
         bundle = c.installed._parse(raw)
         self.assertEqual(len(bundle["provider_components"]), 13)
-        gate = c.installed._gate(bundle, self.data["policy"], "scheduled", self.now.replace(hour=18))
-        self.assertTrue(gate["eligible"])
-        plan = c.installed._timer_plan(bundle, self.data["policy"], result["dispatch_sha256"], self.now)
-        self.assertEqual(plan["on_calendar"], "2026-12-20 18:00:00 UTC")
-        self.assertFalse(plan["activation_authorized"])
+        self.assertIsNone(c.installed._gate(bundle, self.data["policy"], "manual", self.now))
         with self.assertRaises(FileExistsError):
             c.process(self.directory, pin, self.now, write=True)
         self.assertEqual(output.read_bytes(), raw)
 
-    def test_reviewed_scheduled_generation_is_pinned_and_budgeted(self):
+    def test_reviewed_manual_generation_is_pinned_and_budgeted(self):
         request=c.check_window(self.review["run"],self.data["policy"],self.now)
         spec=dict(schema_version=1,source_node=c.BOX,generation=request,scope="partial",
             resources=[dict(id="helper",owner="gway-box",category="backup-tools",stage="next-backup",kind="path",
@@ -254,7 +249,6 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(bundle["plan"]["schema_version"],2)
         self.assertEqual(bundle["plan"]["generation_evidence"]["baseline"]["generation"],request)
         self.assertEqual(bundle["review"]["assembly_plan_sha256"],c.digest(bundle["plan"]))
-        self.assertFalse(c.installed._timer_plan(bundle,self.data["policy"],A,self.now)["activation_authorized"])
         old_paths=dict(self.review["paths"])
         self.review["paths"].update(base_root="/fixture/base-once-reviewed/root",
                                     base_firmware="/fixture/base-once-reviewed/firmware")
@@ -295,7 +289,8 @@ class ComposeTests(unittest.TestCase):
         self.review["generation_evidence"]["baseline_sha256"]=c.media.digest(baseline)
         with self.assertRaises(ValueError): c.compose(self.review,self.data,self.now)
 
-    def test_manual_needs_explicit_request_and_remaining_window(self):
+    def test_manual_needs_explicit_request(self):
+        self.review["run"].pop("request_id")
         self.review["run"]["mode"] = "manual"
         with self.assertRaises(ValueError):
             c.compose(self.review, self.data, self.now)
@@ -303,20 +298,12 @@ class ComposeTests(unittest.TestCase):
         now = self.now.replace(hour=18, minute=10)
         bundle = c.compose(self.review, self.data, now)
         self.assertIsNone(c.installed._gate(bundle, self.data["policy"], "manual", now))
-        with self.assertRaises(ValueError):
-            c.compose(self.review, self.data, now.replace(hour=20))
+        self.assertEqual(c.compose(self.review, self.data, now.replace(hour=20)), bundle)
 
-    def test_no_late_or_disabled_or_foreign_schedule(self):
-        for now in (self.now.replace(hour=18), self.now.replace(day=21)):
-            with self.assertRaises(ValueError):
-                c.compose(self.review, self.data, now)
-        for key, value in (("enabled", False), ("timezone","UTC"), ("catch_up",True)):
-            policy = json.loads(self.data["policy"])
-            (policy if key=="enabled" else policy["schedule"])[key] = value
-            raw = json.dumps(policy).encode()
-            self.review["inputs"]["policy"] = c.raw_hash(raw)
-            with self.assertRaises(ValueError):
-                c.compose(self.review, dict(self.data, policy=raw), self.now)
+    def test_schedule_not_accepted(self):
+        self.review["run"]["mode"] = "scheduled"
+        with self.assertRaises(ValueError):
+            c.compose(self.review,self.data,self.now)
 
     def test_foreign_or_incomplete_resources_and_pins(self):
         for key, value in (("source_sha256", A), ("site_sha256", "bad")):

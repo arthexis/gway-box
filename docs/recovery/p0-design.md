@@ -1,3 +1,5 @@
+> Historical design. [On-demand recovery](on-demand.md) supersedes the scheduling and approval instructions below.
+
 # Adaptive operational recovery — P0 design and inventory
 
 **Installed backup update (#153).** The [live backup contract](live-backup-failure-policy.md)

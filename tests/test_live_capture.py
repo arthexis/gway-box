@@ -30,8 +30,6 @@ class LiveCapture(unittest.TestCase):
 
     def prepare(self, mode):
         case, f = self.case, self.f
-        if mode == "scheduled":
-            case.scheduled()
         f.enable_autonomous_base()
         self.cursor = f.w.root / "etc/cursor"
         self.cursor.write_bytes(b"1")
@@ -177,9 +175,6 @@ class LiveCapture(unittest.TestCase):
     def test_manual(self):
         self.success("manual")
 
-    def test_scheduled(self):
-        self.success("scheduled")
-
     def test_legacy_fixture_conflicting_publication(self):
         self.legacy_fixture = True
         self.prepare("manual")
@@ -192,18 +187,18 @@ class LiveCapture(unittest.TestCase):
 
     def test_legacy_fixture_unknown_effect_without_active_writer(self):
         self.legacy_fixture = True
-        self.prepare("scheduled")
+        self.prepare("manual")
         self.pending.touch()
         with self.assertRaisesRegex(ValueError, "publication unresolved"):
-            self.dispatch("scheduled")
+            self.dispatch("manual")
         self.assertTrue(self.pending.exists())
         self.assertNotIn("base-build", self.f.events)
 
     def test_wrong_burner(self):
-        self.prepare("scheduled")
+        self.prepare("manual")
         self.f.observation["blockdevices"][-1]["serial"] = "different"
         with self.assertRaises(ValueError):
-            self.dispatch("scheduled")
+            self.dispatch("manual")
         self.assertNotIn("base-build", self.f.events)
         self.assertNotIn("write", self.f.events)
 
@@ -243,24 +238,24 @@ class LiveCapture(unittest.TestCase):
 
     def test_legacy_fixture_effect_appears_after_base_before_group_seal(self):
         self.legacy_fixture = True
-        self.prepare("scheduled")
+        self.prepare("manual")
         capture = self.f.f.capture_history
         def race(*args):
             capture(*args)
             self.pending.write_bytes(b"unsettled")
         self.f.f.capture_history = race
         with self.assertRaisesRegex(ValueError, "publication unresolved"):
-            self.dispatch("scheduled")
+            self.dispatch("manual")
         self.assertNotIn("write", self.f.events)
         self.assertEqual(self.pending.read_bytes(), b"unsettled")
 
     def test_no_release_by_foreign_reservation_after_interruption(self):
-        self.prepare("scheduled")
+        self.prepare("manual")
         ledger = coordinator.journal.Journal(self.f.w.state)
         old = "f"*32
         token = ledger.reserve(old, "maintenance")
         with self.assertRaises(coordinator.journal.Busy):
-            self.dispatch("scheduled")
+            self.dispatch("manual")
         self.assertNotIn("base-build", self.f.events)
         with self.assertRaises(ValueError):
             ledger.finish(old, "0"*64, "failed")

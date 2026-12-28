@@ -127,7 +127,6 @@ class GroupTests(unittest.TestCase):
         policy = doc("example")
         policy["storage"].update(generation_strategy="independent-media", preserve_last_good=True)
         policy["enabled"] = True
-        policy["schedule"].update(time="12:00", window_end="16:00")
         policy["content"]["include"] = [str(self.source)]
         self.policy = sv.canonical_json(policy)
         plan = {"mappings": [dict(group=g, resource=k, source=".", volume="root", destination=k)

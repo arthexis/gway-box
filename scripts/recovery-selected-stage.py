@@ -872,20 +872,15 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     owner = git_owner(binding, selected_user)
     policy = schedule.policy_module.parse(policy_raw)
     schedule.policy_module.validate(policy)
-    if (policy["box_id"] != inventory["box_id"] or policy["profile"] != "operational-recovery"
-            or not policy["enabled"]):
-        raise Deferred("selected recovery policy disabled or incompatible")
+    if policy["box_id"] != inventory["box_id"] or policy["profile"] != "operational-recovery":
+        raise Deferred("selected recovery policy incompatible")
     exclusions = _policy_paths(policy, binding)
     if (is_direct(binding) != (direct is not None) or direct is not None and (
             not isinstance(direct, DirectGit) or direct.bindings != binding
             or direct.owner != owner or direct.exclusions != exclusions)):
         raise Deferred("direct transfer requires the bound candidate writer")
-    now = datetime.now(timezone.utc)
-    _, opening, closing, _, _ = schedule.window(policy, now)
-    if not opening.astimezone(timezone.utc) <= now < closing.astimezone(timezone.utc):
-        raise Deferred("outside approved capture window")
-    if (closing.astimezone(timezone.utc) - now).total_seconds() < estimated_seconds:
-        raise Deferred("insufficient approved capture window")
+    if type(estimated_seconds) is not int or not 0 < estimated_seconds <= 86400:
+        raise Deferred("invalid capture budget")
     deadline = time.monotonic() + estimated_seconds
     order = supervisor.contract.order_groups(inventory, dependencies)
     resources = {row["id"]: row for row in inventory["resources"]}
@@ -920,9 +915,6 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
     with admission(MappingProxyType(pins), staging_binding) as held:
         def check():
             supervisor.remaining(deadline)
-            now = datetime.now(timezone.utc)
-            if not opening.astimezone(timezone.utc) <= now < closing.astimezone(timezone.utc):
-                raise Deferred("approved capture window changed or ended")
             info = supervisor.private_directory(parent).lstat()
             if (info.st_dev, info.st_ino) != staging_binding:
                 raise Deferred("private staging binding changed")
@@ -1021,8 +1013,6 @@ def execute_selected_stage(destination, *, policy_raw, policy_sha256, inventory,
         raise Deferred("private staging binding changed after scope exit")
     _verify_stage_after_exit(destination, staged, stage_identity, deadline, seals)
     supervisor.remaining(deadline)
-    if datetime.now(timezone.utc) >= closing.astimezone(timezone.utc):
-        raise Deferred("approved capture window ended before execution receipt")
     outcome = {**pins, "schema_version": 1, "status": "selected-stage-verified",
                "stage_receipt_sha256": staged["receipt_sha256"],
                "outer_scope_exit_verified": True, "backup_admitted": False,

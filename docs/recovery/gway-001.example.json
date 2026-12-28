@@ -1,16 +1,7 @@
 {
   "schema_version": 1,
   "box_id": "gway-001",
-  "enabled": false,
   "profile": "operational-recovery",
-  "schedule": {
-    "time": "02:00",
-    "timezone": "America/Monterrey",
-    "window_end": "06:00",
-    "retry_minutes": 15,
-    "catch_up": false,
-    "stale_after_hours": 24
-  },
   "admission": {
     "require_authoritative_idle": true,
     "require_atomic_reservation": true,
