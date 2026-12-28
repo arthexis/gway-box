@@ -1802,7 +1802,7 @@ def public_reason(exc):
     trace = exc.__traceback__
     while trace:
         frame = trace.tb_frame
-        if frame.f_code is coordinator._locked_execute.__code__:
+        if frame.f_code in (coordinator._locked_execute.__code__, _archive_execute.__code__):
             phase = frame.f_locals.get("failure_phase")
             if type(phase) is str and phase in ("admission", "base", "prepare", "assemble", "offline", "copy", "check", "recheck", "capture", "database",
                                                 "classify", "firmware", "metadata", "git", "boot", "flush", "unmount"):
@@ -2185,11 +2185,28 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
     if hasattr(guard, "copy_guard"):
         active.copy_guard = lambda pause: mounted.copy_boundary() is True and guard.copy_guard(pause) is True
     _archive_check(active())
+    def seal(root):
+        _archive_check(root == dest and active())
+        for row in proposal["template"]["selection"]["bindings"]:
+            for entry in row["selectors"]:
+                rel = Path(entry["path"]).relative_to("/")
+                if rel == Path("boot/firmware/cmdline.txt"):
+                    continue  # published only after the sealed root
+                path = (firmware/rel.name if rel.parent == Path("boot/firmware") else dest/rel)
+                _archive_check(path.parent.resolve(strict=True) == path.parent)
+                mode = path.lstat().st_mode
+                if entry["kind"] == "preserve-link":
+                    _archive_check(stat.S_ISLNK(mode) and os.readlink(path) == os.readlink(source/rel))
+                elif entry["kind"] == "directory":
+                    _archive_check(stat.S_ISDIR(mode))
+                else:
+                    _archive_check(stat.S_ISREG(mode))
+        coordinator.card._syncfs(root)
     outcome = coordinator.assembly.base_capture.build(spec, root=dest, firmware=firmware,
         source_root=source, source_firmware=source_firmware, exclusions=exclusions,
         mappings=[], selected_sqlite=(), enrollment=enrolled, source_identity=source_identity,
         guard=active, deadline=deadline, capture_pin=approved_digest, on_target=True,
-        archive_only=True, progress=progress, prepare_archive=prepare)
+        archive_only=True, progress=progress, prepare_archive=prepare, sync_root=seal)
     _archive_check(active())
     result = dict(outcome, restore_verified=False, application_replay=False,
                   forwarding_enabled=False, initialize_cursor=False,
@@ -2516,6 +2533,7 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
     media = authority(bundle, runtime=coordinator)
     pin = review["enrollment_sha256"]
     result = None
+    _archive_check(coordinator.assembly.base_capture.verify_source_closure(Path("/"), exclusions, check, deadline))
     with media["hold_custody"](deadline, check) as custody:
         _pilot_recheck(custody.device, coordinator._observe(deadline))
         pins = dict(custody.recheck(), disposable_target=True, **{k:review[k] for k in
@@ -2598,9 +2616,17 @@ def _archive_execute(record):
         _archive_check(all(initial.get(k) is True for k in
             ("initial_budget_verified","resource_pressure_clear","private_staging_storage_verified")))
         bundle, exclusions, settings = _archive_layout(proposal, policy, enrollment, review)
-        result = _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
-                                   check, deadline, episode, budget, initial["staging_binding"])
+        with coordinator.system.hold_debian_packages() as packages:
+            def protected(force=False):
+                if force:
+                    coordinator._proof(packages, {}, ("root_package_lock_held",))
+                return check(force)
+            protected(True)
+            result = _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
+                                       protected, deadline, episode, budget, initial["staging_binding"])
+            protected(True)
     except BaseException:
+        failure_phase = getattr(episode, "phase_name", "admission")
         episode.finish("failed")
         raise
     episode.finish("pending" if result["copy_complete"] else "failed")
@@ -2616,6 +2642,7 @@ def _pilot_execute():
     record = _parse(_read(AUTHORIZATION, uid=0, private=True))
     if "request_id" in record:
         with coordinator.transfer_lock(PILOT_STATE):
+            require(not os.path.lexists(PILOT_STATE / "consumed.json"), "run-evidence-replayed")
             return _archive_execute(record)
     pin = record["dispatch_sha256"]
     envelope, policy, provider = _installed_inputs(pin, "manual")

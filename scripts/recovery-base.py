@@ -1015,7 +1015,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         require(not os.path.lexists(firmware/"cmdline.txt")
                 and boot_command == archive_command(source_firmware/"cmdline.txt"),
                 "archive command changed")
-        if not errors and not vanished and not any(r["status"] == "omitted" for r in record):
+        if not errors and not any(r["status"] == "omitted" for r in record):
+            verify_package_closure(source_root, root, exclusions, guard, deadline)
             unit = root/"etc/systemd/system"/ARCHIVE_TARGET
             for directory in ("etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system",
                               "usr/local/lib/systemd/system"):
@@ -1025,6 +1026,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require((firmware/"config.txt").read_bytes() == (source_firmware/"config.txt").read_bytes(),
                     "archive command changed")
             _archive_write(unit, ARCHIVE_UNIT)
+            if sync_root is not None:
+                sync_root(root)
             _check(guard, deadline)
             require(unit.read_bytes() == ARCHIVE_UNIT, "archive unit changed")
         else:

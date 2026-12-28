@@ -808,6 +808,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mock(receiver, "_archive_components", return_value=(authorities, lambda *a:None))
             mock(receiver, "write_admitted_archive", side_effect=local_writer)
             mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
+            packages = SimpleNamespace(recheck=lambda: {"root_package_lock_held":True})
+            mock(receiver.coordinator.system, "hold_debian_packages", return_value=contextlib.nullcontext(packages))
             mock(receiver.coordinator.notices, "Episode")
             mock(receiver.coordinator, "_initial_budget", return_value=dict(initial_budget_verified=True,
                  resource_pressure_clear=True, private_staging_storage_verified=True, staging_binding=(1,2)))
