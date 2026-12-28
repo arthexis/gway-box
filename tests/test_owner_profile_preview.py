@@ -976,6 +976,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mock(receiver, "_archive_layout", side_effect=layout)
             mock(receiver, "_archive_components", return_value=(authorities, lambda *a:None))
             mock(receiver, "write_admitted_archive", side_effect=local_writer)
+            real_scan = base.prepare_archive_source
+            def local_scan(*args, **kw):
+                self.assertEqual(kw["source_root"], Path("/"))
+                kw.update(source_root=source, source_firmware=boot)
+                return real_scan(*args, **kw)
+            mock(base, "prepare_archive_source", side_effect=local_scan)
             mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
             packages = SimpleNamespace(recheck=lambda: {"root_package_lock_held":True})
             mock(receiver.coordinator.system, "hold_debian_packages", return_value=contextlib.nullcontext(packages))
@@ -1001,8 +1007,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 with patch.dict(token,bad), self.assertRaises(ValueError):
                     receiver._archive_execute(token)
             mounted.prepare_disposable.assert_not_called()
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(receiver.pilot_main(),0)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(receiver.pilot_main(),0,output.getvalue())
             terminal=json.loads((state/"terminal.json").read_bytes())
             self.assertEqual(terminal["status"],"pending-boot")
             self.assertEqual(terminal["restore_exceptions"],card.REPORTS_WARNING)
