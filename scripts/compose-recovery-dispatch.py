@@ -811,8 +811,112 @@ def reconcile_local(root, draft):
         os.close(base)
 
 
-def public_plan(root, draft):
-    plan = reconcile_local(root, draft)
+# Only these three runtime blobs changed from #183 to #184. Reconstruct
+# the prior input digest without importing or executing a previous release.
+PRIOR_RUNTIME = {
+    "scripts/recovery-card-writer.py": "ab670a414567d21afe9a3a15ebb4f559007e9c1d7398333cf0ffe690bd43e7c9",
+    "scripts/recovery-coordinator.py": "d739fdd698b0c33ca4c8da75cb72a7331d9198f17182b16c638c2dc82e277529",
+    "scripts/recovery-installed.py": "1ffe01a4cf99917968d4a53331e0670983abfb81976d3079dbc7b86cf2615684"
+}
+
+
+def prior_review(draft):
+    inventory, _, _, pins = source_inputs()
+    order = [row["id"] for row in inventory["groups"]]
+    _, _, _, manifest = runtime_inputs(order)
+    require(PRIOR_RUNTIME.keys() <= manifest.keys())
+    manifest.update(PRIOR_RUNTIME)
+    previous = dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))
+    return dict(draft, source_sha256=digest(previous))
+
+
+def dispatch_proposal(draft, local):
+    """Prepare private v3 inputs, distinct from an executable dispatch or approval."""
+    include, omitted = local["candidates"], local["omitted"]
+    require(not local["pending"] and not local["admitted"] and not local["dispatch_created"])
+    require(not draft["admitted"] and not draft["media_authorized"] and not draft["dispatch_created"])
+    require(draft["requested_scope"] == "full-system-complete-kindle-archive-only")
+    require(not draft["comparison"]["additional_local_resources"])
+    require(set(include).isdisjoint(omitted) and set(include) | set(omitted) == installed.PILOT_RESOURCES)
+    require(set(omitted) <= {"postgres", "reports-cursors"})
+    if "postgres" in omitted:
+        require(omitted["postgres"] == "debian-local-cluster-not-applicable")
+    limits = runtime.card.recovery_limits({"bindings":[{"id": k} for k in include]})
+    if "reports-cursors" in omitted:
+        require(omitted["reports-cursors"] == "disabled-forwarder-no-local-state"
+                and local["exceptions"] == limits["restore_exceptions"])
+    require(include["reports-warehouse"]["method"] == "native-sqlite")
+    require(include["boot-root"]["method"] == "system-base")
+    require(include["kindle-state"]["method"] == "archive-only")
+    work, = include["worktrees"]["sources"]
+    require(work["kind"] == "directory")
+    postbox = Path(work["path"]) / "kindle-postbox"
+    archive = include["kindle-state"]["sources"]
+    require(len(archive) == 2 and all(x["kind"] == "directory" for x in archive)
+            and {Path(x["path"]) for x in archive} == {postbox/"state", postbox/"devices"})
+    inventory, graph, _, pins = source_inputs()
+    require(draft["source_sha256"] == digest(pins))
+    group = {key: row["id"] for row in inventory["groups"] for key in row["members"]}
+    bindings, mappings, native = [], [], []
+    seen = set()
+    for key, item in sorted(include.items()):
+        require(item["sources"])
+        selectors = []
+        for source in item["sources"]:
+            name = source["path"]
+            ident = (source["device"], source["inode"])
+            require(ident not in seen)
+            seen.add(ident)
+            if key == "boot-root":
+                require(name == "/" and source["kind"] == "system-root")
+                # The root and boot volume are the base itself, never an overlay.
+                selectors.append(dict(source, id="system"))
+                continue
+            path = runtime.assembly.base_capture.path(name)
+            part = path.name if key == "kindle-state" else "part-" + str(len(selectors))
+            selectors.append(dict(source, id=part))
+            if source["kind"] == "sqlite":
+                native.append(name)
+            mappings.append(dict(group=group[key], resource=key, source=part,
+                                 volume="root", destination=path.relative_to("/").as_posix()))
+        bindings.append(dict(id=key, method=item["method"], selectors=selectors))
+    require(sorted(native) == sorted(local["native_sqlite"]))
+    require({row["resource"] for row in mappings} == set(include) - {"boot-root"})
+    require(len({row["destination"] for row in mappings}) == len(mappings))
+    selection = dict(box_id=BOX, inventory_sha256=digest(inventory),
+                     dependencies_sha256=digest(graph), scope=draft["requested_scope"],
+                     bindings=bindings, omitted=omitted, kindle_disposition="archive-only-v1")
+    plan = dict(strategy="local-system-v1", native_sqlite=sorted(native),
+                # In-place layout for review. Never pass these as assembly overlays.
+                source_layout=mappings, selection_sha256=digest(selection),
+                forwarding_enabled=False, initialize_cursor=False, **limits)
+    return dict(schema_version=3, kind="owner-dispatch-proposal", modes=["manual"],
+                template=dict(selection=selection, plan=plan),
+                inputs_sha256=digest(draft), plan_sha256=digest(plan),
+                approved=False, admitted=False, media_authorized=False, dispatch_created=False)
+
+
+def stage_dispatch_proposal(root, draft, local, existing):
+    folder = root / "etc/gway-box"
+    target = folder / "owner-dispatch-proposal-v3.json"
+    proposal = dispatch_proposal(draft, local)
+    encoded = private.encode_private(proposal)
+    with private.private_parent(target) as (fd, _):
+        stamp = private.stamp(os.fstat(fd))
+    require(owner_material(root) == draft and reconcile_local(root, draft) == local and not existing())
+    created = not os.path.lexists(target)
+    if created:
+        private.write_private_bytes(target, encoded, expected_parent=stamp)
+    require(installed._read(target, uid=os.geteuid(), private=True) == encoded and not existing())
+    plan = proposal["template"]["plan"]
+    return dict(status="created" if created else "unchanged", selected=len(local["candidates"]),
+                omitted=len(local["omitted"]), native_sqlite=len(plan["native_sqlite"]),
+                restore_exceptions=plan["restore_exceptions"], approved=False, dispatch_created=False)
+
+
+def public_plan(root, draft, plan=None):
+    if plan is None:
+        plan = reconcile_local(root, draft)
     result = dict(candidates={k: v["method"] for k, v in plan["candidates"].items()},
                   pending=plan["pending"], omitted=plan["omitted"])
     result["counts"] = {k: len(v) for k, v in result.items()}
@@ -820,7 +924,7 @@ def public_plan(root, draft):
     return result
 
 
-def proposal_coverage(root, draft):
+def proposal_coverage(root, draft, plan=None):
     """Project only known public keys and enums from the final sanitized selection."""
     report = draft["comparison"]
     rows = {r["id"]: r for r in draft["selection_candidate"]["bindings"]}
@@ -833,7 +937,7 @@ def proposal_coverage(root, draft):
         states.setdefault(state, []).append(key)
     candidates = sorted(k for k, row in rows.items()
                         if row["basis"]["kind"] == "owner-source" and row["selectors"])
-    return dict(local=states, candidate_selectors=candidates, local_plan=public_plan(root, draft),
+    return dict(local=states, candidate_selectors=candidates, local_plan=public_plan(root, draft, plan),
                 unresolved=sorted(set(rows) - set(candidates)),
                 additional_count=report["additional_local_resources"],
                 kindle_pair_candidate=bool(report["paired_archive_selectors"]
@@ -854,23 +958,32 @@ def stage_owner_review(root):
     def status(value):
         return dict(status=value, admitted=False, activation_authorized=False,
                     dispatch_created=False)
+    def receipt(value, draft, previous):
+        local = reconcile_local(root, draft)
+        coverage = proposal_coverage(root, draft, local)
+        def changed():
+            return existing() or installed._read(target, uid=os.geteuid(), private=True) != previous
+        if (not local["pending"] and set(local["omitted"]) <= {"postgres", "reports-cursors"}
+                and not draft["comparison"]["additional_local_resources"]):
+            coverage["dispatch_proposal"] = stage_dispatch_proposal(root, draft, local, changed)
+        return dict(status(value), coverage=coverage)
     if existing():
         return status("existing-configuration-preserved")
     draft = owner_material(root)
     target = folder / "owner-proposal.json"
     if os.path.lexists(target):
         before = installed._read(target, uid=os.geteuid(), private=True)
-        if before != private.encode_private(draft):
+        if before != private.encode_private(draft) and before != private.encode_private(prior_review(draft)):
             return status("owner-review-drift")
         require(not existing())
-        return dict(status("unchanged"), coverage=proposal_coverage(root, draft))
+        return receipt("unchanged", draft, before)
     with private.private_parent(target) as (fd, _):
         parent = private.stamp(os.fstat(fd))
     require(owner_material(root) == draft and not existing())
     private.write_private(target, draft, expected_parent=parent)
     require(not existing() and installed._read(target, uid=os.geteuid(), private=True)
             == private.encode_private(draft))
-    return dict(status("private-proposal-created"), coverage=proposal_coverage(root, draft))
+    return receipt("private-proposal-created", draft, private.encode_private(draft))
 
 
 def main(argv=None):

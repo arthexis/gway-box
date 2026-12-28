@@ -496,6 +496,73 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertFalse(cursor.exists())
         self.assertFalse((self.root/"etc/systemd/system").exists())
 
+    def test_exact_previous_runtime_only_preserves_review(self):
+        target = self.owner_inputs()
+        draft = composer.owner_material(self.root)
+        old = composer.prior_review(draft)
+        self.assertNotEqual(old["source_sha256"], draft["source_sha256"])
+        target.write_bytes(composer.private.encode_private(old))
+        target.chmod(0o600)
+        before = self.snapshot()
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        self.assertEqual(before, self.snapshot())
+        old["policy_sha256"] = "a"*64
+        target.write_bytes(composer.private.encode_private(old))
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
+
+    def test_effective_plan_no_phantom_destinations_or_approval(self):
+        import copy
+        self.owner_inputs()
+        draft = composer.owner_material(self.root)
+        draft["comparison"]["additional_local_resources"] = 0
+        absent = {"postgres":"debian-local-cluster-not-applicable",
+                  "reports-cursors":"disabled-forwarder-no-local-state"}
+        candidates = {}
+        def source(path, kind, i):
+            return dict(path=path, kind=kind, device=12, inode=i)
+        for i, key in enumerate(sorted(composer.installed.PILOT_RESOURCES - absent.keys()), 10):
+            candidates[key] = dict(method="retain-in-system-base",
+                                   sources=[source("/lab/"+key, "directory", i)])
+        candidates.update({
+            "boot-root":dict(method="system-base", sources=[source("/", "system-root", 1)]),
+            "worktrees":dict(method="repository-parent", sources=[source("/repos", "directory", 2)]),
+            "kindle-state":dict(method="archive-only", sources=[
+                source("/repos/kindle-postbox/state", "directory", 3),
+                source("/repos/kindle-postbox/devices", "directory", 4)]),
+            "reports-warehouse":dict(method="native-sqlite", sources=[source("/db/warehouse", "sqlite", 5)])})
+        local = dict(candidates=candidates, omitted=absent, pending={}, admitted=False,
+                     dispatch_created=False, native_sqlite=("/db/warehouse",),
+                     exceptions={"reports-cursors":"continuity-unknown-review-before-forwarding"})
+        proposal = composer.dispatch_proposal(draft, local)
+        plan = proposal["template"]["plan"]
+        self.assertFalse(plan["forwarding_enabled"] or plan["initialize_cursor"])
+        self.assertEqual(plan["restore_exceptions"], local["exceptions"])
+        self.assertEqual(len(proposal["template"]["selection"]["bindings"]), 21)
+        self.assertFalse(set(absent) & {m["resource"] for m in plan["source_layout"]})
+        self.assertFalse(proposal["approved"] or proposal["dispatch_created"] or proposal["admitted"])
+        with patch.object(composer, "owner_material", return_value=draft), patch.object(
+                composer, "reconcile_local", return_value=local):
+            for expected in ("created", "unchanged"):
+                result = composer.stage_dispatch_proposal(self.root, draft, local, lambda: False)
+                self.assertEqual(result["status"], expected)
+                self.assertNotIn("/repos", json.dumps(result))
+            target = self.directory/"owner-dispatch-proposal-v3.json"
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(target.read_bytes()), proposal)
+            self.assertFalse(self.grant.exists())
+            target.write_bytes(b"private drift")
+            with self.assertRaises(ValueError):
+                composer.stage_dispatch_proposal(self.root, draft, local, lambda: False)
+            self.assertEqual(target.read_bytes(), b"private drift")
+        for invalid in (dict(local, pending={"csms":"missing"}), dict(local, exceptions={}),
+                        dict(local, admitted=True), dict(local, native_sqlite=())):
+            with self.assertRaises(ValueError):
+                composer.dispatch_proposal(draft, invalid)
+        broken = copy.deepcopy(local)
+        broken["candidates"]["kindle-state"]["sources"].pop()
+        with self.assertRaises(ValueError):
+            composer.dispatch_proposal(draft, broken)
+
     def test_no_staging_when_preview_requested(self):
         with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()):
