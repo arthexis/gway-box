@@ -1149,6 +1149,77 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
                 restore_exceptions=plan["restore_exceptions"], approved=False, dispatch_created=False)
 
 
+def initial_distribution(root, proposal, changed, now):
+    """First install uses the native private inputs, never a historical dispatch."""
+    folder = root / "etc/gway-box"
+    pair = folder / "recurring.draft.json"
+    def read(path, private_input=True):
+        return installed._read(path, uid=os.geteuid(), private=private_input)
+    def receipt(status, **detail):
+        return dict(status=status, admitted=False, dispatch_created=False, **detail)
+    if os.path.lexists(pair):
+        old = installed._parse(read(pair))
+        require(set(old) == {"site.py", "recovery-dispatch.json"})
+        old_bundle = installed.validate_recurring(installed._parse(old["recovery-dispatch.json"].encode()))
+        installed._match_distribution(proposal, old_bundle)
+        return receipt("existing-pair-preserved")
+    inventory, graph, _, _ = source_inputs()
+    groups = {row["id"] for row in inventory["groups"]}
+    files = {"review":"review.json", "selection":"selection.json", "approval":"approval.json",
+             "policy":"recovery-policy.json", **{g:g+".json" for g in groups}}
+    missing = sorted(k for k, v in files.items() if not os.path.lexists(folder/v))
+    if missing:
+        return receipt("private-inputs-incomplete", missing=missing)
+    def snapshot():
+        require(not changed() and installed._parse(read(folder / installed.OWNER_PROPOSAL.name)) == proposal)
+        return {k:read(folder/v) for k,v in files.items()}, read(root/"opt/gway-box/owners/components/site.py", False)
+    inputs, site = snapshot()
+    review = installed._parse(inputs["review"])
+    require(review["site_sha256"] == raw_hash(site) and review["run"]["mode"] == "manual"
+            and review["custody"]["prior_format"] == "disposable-target-v1")
+    bundle = compose(review, {k:inputs[k] for k in INPUTS}, now)
+    installed._match_distribution(proposal, bundle)
+    services = initial_services(bundle, inputs, now.timestamp())
+    document = dict(schema_version=3, template=bundle, modes=["manual"], services=services,
+                    legacy_dispatch_sha256=raw_hash(runtime.supervisor.canonical_json(bundle)))
+    installed.validate_recurring(document)
+    output = {"site.py":site.decode(), "recovery-dispatch.json":runtime.supervisor.canonical_json(document).decode()}
+    require(len(private.encode_private(output)) <= installed.LIMIT)
+    with private.private_parent(pair) as (fd, _):
+        parent = private.stamp(os.fstat(fd))
+    require(snapshot() == (inputs, site))
+    private.write_private(pair, output, expected_parent=parent)
+    require(installed._parse(read(pair)) == output and not changed())
+    return receipt("manual-pair-created", groups=len(groups))
+
+
+def initial_services(bundle, inputs, now):
+    approvals = {r["id"]: r for r in bundle["approval"]["resources"]}
+    groups = {r["id"]: r["owner_restore_evidence_sha256"] for r in bundle["approval"]["groups"]}
+    services = {}
+    for group in bundle["inventory"]["groups"]:
+        name = group["id"]
+        raw = inputs[name]
+        row = installed._parse(raw)
+        require(raw_hash(raw) == groups[name] and raw == runtime.supervisor.canonical_json(row)
+                and row["group"] == name and row["selection"] == digest(bundle["selection"])
+                and row.get("revoked", False) is False and row.get("status", "reviewed") == "reviewed"
+                and type(row["valid_from"]) in (int, float) and type(row["valid_until"]) in (int, float)
+                and 0 <= row["valid_from"] <= now < row["valid_until"])
+        resources = row.get("resources")
+        if resources is None:
+            require(name == "kindle-replay" and group["members"] == ["kindle-state"])
+            resources = {"kindle-state":row["resource"]}
+        require(set(resources) == set(group["members"]))
+        for key, resource in resources.items():
+            require(digest(resource) == approvals[key]["owner_evidence_sha256"]
+                    and resource["binding"] == approvals[key]["binding_sha256"])
+        for unit, expected in row.get("services", {}).items():
+            if "sha256" in expected:
+                services[digest([name, unit, expected])] = sha(expected["sha256"])
+    return services
+
+
 def public_plan(root, draft, plan=None):
     if plan is None:
         plan = reconcile_local(root, draft)
@@ -1216,6 +1287,10 @@ def stage_owner_review(root):
         elif (not local["pending"] and set(local["omitted"]) <= {"postgres", "reports-cursors"}
                 and not draft["comparison"]["additional_local_resources"]):
             coverage["dispatch_proposal"] = stage_dispatch_proposal(root, draft, local, changed)
+        if "dispatch_proposal" in coverage:
+            proposal = installed._parse(installed._read(folder / installed.OWNER_PROPOSAL.name,
+                                                        uid=os.geteuid(), private=True))
+            coverage["distribution"] = initial_distribution(root, proposal, changed, datetime.now(timezone.utc))
         return dict(status(value), coverage=coverage)
     if existing():
         return status("existing-configuration-preserved")

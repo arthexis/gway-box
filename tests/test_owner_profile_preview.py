@@ -596,6 +596,48 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         with self.assertRaises(ValueError):
             composer.system_sources(self.root, "node-identity")
 
+    def test_first_install_uses_group_contracts_without_previous_dispatch(self):
+        encode = composer.runtime.supervisor.canonical_json
+        digest = composer.digest
+        group = dict(id="reports-replay", members=["reports-warehouse"])
+        expected = {"sha256":"a"*64}
+        record = {"binding":"b"*64}
+        row = dict(group=group["id"], selection="c"*64, valid_from=1, valid_until=100,
+                   resources={"reports-warehouse":record}, services={"reports.service":expected})
+        bundle = dict(inventory=dict(groups=[group]), selection={}, review={"selection_sha256":"c"*64},
+                      approval=dict(groups=[dict(id=group["id"], owner_restore_evidence_sha256=digest(row))],
+                          resources=[dict(id="reports-warehouse", binding_sha256=record["binding"],
+                                          owner_evidence_sha256=digest(record))]))
+        def services():
+            return composer.initial_services(bundle, {group["id"]:encode(row)}, 50)
+        self.assertEqual(services(), {digest([group["id"], "reports.service", expected]):"a"*64})
+        for change in (dict(revoked=True), dict(valid_until=50), dict(selection="d"*64),
+                       dict(resources={"reports-warehouse":{"binding":"e"*64}})):
+            with patch.dict(row, change):
+                bundle["approval"]["groups"][0]["owner_restore_evidence_sha256"] = digest(row)
+                with self.assertRaises(ValueError):
+                    services()
+
+    def test_first_install_missing_inputs_cannot_mint_approvals(self):
+        self.owner_inputs()
+        before = self.snapshot()
+        result = composer.initial_distribution(self.root, {}, lambda: False, None)
+        self.assertEqual(result["status"], "private-inputs-incomplete")
+        self.assertIn("review", result["missing"])
+        self.assertIn("reports-replay", result["missing"])
+        self.assertFalse(result["dispatch_created"] or result["admitted"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_static_owner_install_has_no_activation(self):
+        unit = (ROOT/"packaging/systemd/gway-box-owner-once.service").read_bytes()
+        play = (ROOT/"packaging/ansible/install-owner-review-001.yml").read_text()
+        self.assertIn(hashlib.sha256(unit).hexdigest(), play)
+        self.assertIn("BOX_OWNER_UNIT static-inactive", play)
+        self.assertIn("force: false", play)
+        self.assertNotIn("[Install]", unit.decode())
+        for token in ("state: started", "state: restarted", "enabled: true", "ansible.builtin.shell"):
+            self.assertNotIn(token, play)
+
     def test_effective_plan_no_phantom_destinations_or_approval(self):
         import copy
         self.owner_inputs()
