@@ -376,15 +376,81 @@ def process(directory, pin, now, *, write=False):
             "generation_evidence_bound": bundle["plan"]["schema_version"]==2}
 
 
+def profile_preview(root, handoffs=()):
+    """Compare local init/update with 001's reviewed source. Never authorize it."""
+    fleet = load("recovery-fleet")
+    directory = root / "etc/gway-box"
+    operation = "update" if os.path.lexists(directory / fleet.NODE_PROFILE) else "init"
+    args = argparse.Namespace(operation=operation, from_dispatch=None,
+                              **{key: [] for key in fleet.CHOICES})
+    local, _, _, _ = fleet.proposal(root, args)
+    require(local["box_id"] == BOX)
+    inventory, graph, _, _ = source_inputs()
+    catalog = fleet.legacy_selection(inventory, graph)
+    baseline = installed._parse(source_bytes("docs/recovery/gway-001.selection.json"))
+    selection, receipt = private.compose(inventory, graph, baseline, handoffs)
+    # Compile the reviewed checkout's own providers only. No site, marker
+    # or handoff can choose executable code or a filename.
+    names = catalog["profile"]["required"]
+    def builder(key):
+        path = "owners/components/" + key + ".py"
+        return installed._compile_builder(source_bytes(path), ROOT / path)
+    adapters = builder("group-adapters").owner_module
+    profiles = {key: builder("group-" + key) for key in names}
+    adapters.validate_profiles(dict(inventory=inventory, dependencies=graph,
+                                    selection=selection, review=dict(box_id=BOX)),
+                               runtime=runtime, profiles=profiles)
+    bindings = {r["id"]: r for r in selection["bindings"]}
+    require(set(bindings) == set(catalog["claims"]) == installed.PILOT_RESOURCES)
+    disposition = {}
+    for key, expected in catalog["claims"].items():
+        observed = local["resources"].get(key)
+        state = "undeclared"
+        if observed is not None:
+            if any(observed[k] != expected[k] for k in ("owner", "method")):
+                state = "ownership-drift"
+            elif not observed["present"]:
+                state = "absent"
+            else:
+                state = observed["choice"]
+        disposition[key] = dict(local=state, basis=bindings[key]["basis"]["kind"])
+    work = [row["path"] for row in bindings["worktrees"]["selectors"]
+            if row["kind"] == "git-worktree" and Path(row["path"]).name == "kindle-postbox"]
+    archive = (bindings["kindle-state"].get("kindle_disposition") == "archive-only-v1"
+               and len(work) == 1 and tuple(private.selection.kindle_delegation(bindings, work[0]))
+               == ("state", "devices"))
+    return dict(status="owner-review-required", operation=operation, groups=names,
+                resources=disposition, proposed_amendments=receipt["amended_resource_count"],
+                additional_local_resources=len(set(local["resources"]) - set(bindings)),
+                paired_archive_selectors=archive, handoffs_authenticated=False,
+                dispatch_created=False, admitted=False, activation_authorized=False)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--profile-preview", action="store_true",
+                        help="Compare local owner choices with 001 source contracts, without publishing")
+    parser.add_argument("--handoff", action="append", type=Path, default=[],
+                        help="Private owner amendment for --profile-preview only")
     parser.add_argument("--source-pins", action="store_true")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--review-sha256")
     parser.add_argument("--write-draft", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.source_pins:
+        require(not args.handoff or args.profile_preview)
+        if args.profile_preview:
+            require(not args.source_pins and args.directory is None and args.review_sha256 is None
+                    and not args.write_draft and len(args.handoff) <= 100)
+            changes = []
+            total = 0
+            for path in args.handoff:
+                change = private.read_private(path)
+                total += len(json.dumps(change, ensure_ascii=True).encode("ascii"))
+                require(total <= installed.LIMIT)
+                changes.append(change)
+            result = profile_preview(Path("/"), changes)
+        elif args.source_pins:
             require(args.directory is None and args.review_sha256 is None and not args.write_draft)
             pins = source_inputs()[-1]
             result = {"source_sha256": digest(pins), **pins}

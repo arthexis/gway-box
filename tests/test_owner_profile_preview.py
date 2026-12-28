@@ -24,6 +24,9 @@ owner = load("owner_preview", "packaging/preview-owner-profile.py")
 fleet = load("preview_fleet", "scripts/recovery-fleet.py")
 
 
+composer = load("composer", "scripts/compose-recovery-dispatch.py")
+
+
 class OwnerPreview(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -119,3 +122,52 @@ class OwnerPreview(unittest.TestCase):
                 self.assertEqual(json.loads(output.getvalue()),
                                  {"version": 1, "status": "preview-unavailable"})
             entry.assert_called_once_with()
+
+    def test_real_001_graph_without_private_dispatch(self):
+        self.grant.unlink()
+        before = self.snapshot()
+        result = composer.profile_preview(self.root)
+        self.assertEqual(result["operation"], "init")
+        self.assertEqual(len(result["groups"]), 9)
+        self.assertEqual(len(result["resources"]), 23)
+        self.assertEqual(result["resources"]["boot-root"]["local"], "pending")
+        self.assertEqual(result["resources"]["kindle-state"],
+                         {"local":"undeclared", "basis":"unresolved"})
+        self.assertFalse(result["paired_archive_selectors"])
+        self.assertFalse(result["dispatch_created"] or result["admitted"])
+        self.assertEqual(result["additional_local_resources"], 1)
+        self.assertEqual(before, self.snapshot())
+        for secret in ("app-data", "private-marker", self.identity, "sha256", "/home/"):
+            self.assertNotIn(secret, json.dumps(result))
+
+    def test_private_amendment_never_confers_authority(self):
+        base = json.loads((ROOT/"docs/recovery/gway-001.selection.json").read_text())
+        handoff = dict(schema_version=1, box_id="gway-001", owner="kindle-postbox",
+                       repository="example/private", revision="d"*40,
+                       base_selection_sha256=composer.private.selection.canonical_digest(base),
+                       changes=[dict(resource="kindle-state", reason="Private synthetic owner proposal",
+                                     kindle_disposition="archive-only-v1",
+                                     selectors=[dict(id="state", kind="directory", path="/lab/private-state")])])
+        before = self.snapshot()
+        result = composer.profile_preview(self.root, [handoff])
+        self.assertEqual(result["proposed_amendments"], 1)
+        self.assertFalse(result["paired_archive_selectors"] or result["handoffs_authenticated"])
+        self.assertNotIn("private", json.dumps(result))
+        with self.assertRaises(ValueError):
+            composer.profile_preview(self.root, [dict(handoff, owner="other")])
+        self.assertEqual(before, self.snapshot())
+
+    def test_preview_cli_is_read_only_and_respects_existing_decisions(self):
+        result, target, prior, data = fleet.proposal(self.root, SimpleNamespace(
+            operation="init", from_dispatch=None, include=[], exclude=["app-data"],
+            regenerable=[], pending=[]))
+        fleet.apply_proposal(result,target,prior,data)
+        before = self.snapshot()
+        out = io.StringIO()
+        with patch.object(composer, "Path", side_effect=lambda p: self.root if p=="/" else Path(p)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(composer.main(["--profile-preview"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["operation"], "update")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(composer.main(["--profile-preview", "--write-draft"]), 2)
+        self.assertEqual(before, self.snapshot())

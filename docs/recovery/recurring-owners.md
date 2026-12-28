@@ -227,3 +227,36 @@ in the draft. Inspect remaining_clock, remaining_literal and export_comparison
 in context before approval. A module selected for privileged execution
 cannot authorize itself by supplying its current bytes. Unknown execution
 guards are retained. The report contains no code, filenames or hash values.
+
+## Reconstruct the 001 review before touching a missing dispatch
+
+From a trusted, reviewed Box checkout in the owner's isolated environment:
+
+```sh
+python3 -IB scripts/compose-recovery-dispatch.py --profile-preview
+```
+
+This invokes the same proposal as profile init or update, checks the public
+001 inventory and dependency graph against all nine original owner modules,
+and compares their 23 expected resources with declared local resources.
+Only source-owned component code is imported. Private site code is never
+imported. The public selection is an incomplete baseline. Historical paths
+and unresolved obligations carry no current owner approval. No profile,
+dispatch, authority, device observation or backup is produced.
+
+Optional repeated --handoff inputs use the same protected private candidate
+format as compose-recovery-selection.py. The summary exposes only public
+resource IDs, basis and disposition categories, counts and the structural
+Kindle archive pairing check. A paired overlay cannot certify completeness.
+Unrecognized local choices remain private and untouched. Do not apply
+profile init during legacy recovery: a new node profile requires a fleet
+dispatch with matching binding.
+
+Prefer an intact owner-reviewed recurring dispatch or the exact reviewed
+migration pair. Without either, the Box composer needs the private review,
+selection, approval and policy inputs. Preserve original owner selectors,
+approval evidence and group contracts, mappings, custody, enrollment,
+system reviews and service identities. An owner must explicitly review
+the replacements for missing inputs. Recompose the private selection with
+the approved handoffs, verify the dispatch draft and use the migration above.
+Never infer these details from a directory listing or a previous run ID.
