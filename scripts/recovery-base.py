@@ -550,9 +550,6 @@ def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sq
                     for t in typed for e in root_excluded), "typed base resource overlaps reviewed exclusion/overlay")
     root_excluded.update(str(path(p).relative_to("/")) for name in ("native_sqlite","mutable_files","runtime_ipc","swap")
                          for p in spec[name])
-    if archive_only:
-        root_excluded.update({"etc/gway-box/recovery-run-authority.json",
-                              "etc/gway-box/owner-delegation-candidate.json"})
     sidecars=("-wal","-shm","-journal")
     for p in selected_sqlite:
         db=path(p).relative_to("/")
@@ -680,6 +677,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                 "canonical source filesystem required")
     root_excluded, firmware_excluded, disposables = capture_filters(
         spec, source_root, parent, exclusions, mappings, selected_sqlite)
+    if archive_only:
+        root_excluded.update({"etc/gway-box/recovery-run-authority.json",
+                              "etc/gway-box/owner-delegation-candidate.json"})
     sidecars=("-wal","-shm","-journal")
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
