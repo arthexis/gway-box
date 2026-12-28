@@ -2260,12 +2260,16 @@ def _pilot_selection(bundle, record):
 
 def _pilot_idle():
     # The existing package, state and owner transactions remain authoritative.
+    # systemd 252 accepts --output=json but emits text for list-jobs.
+    # Use its headerless, untruncated four-column interface on all versions.
     output = subprocess.check_output(
-        ["/usr/bin/systemctl", "list-jobs", "--no-pager", "--output=json"],
-        timeout=5, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
-    jobs = json.loads(output)
-    require(type(jobs) is list and all(job["unit"] == "gway-box-owner-once.service"
-            and job["type"] == "start" for job in jobs), "resource-unavailable")
+        ["/usr/bin/systemctl", "list-jobs", "--no-pager", "--no-legend", "--plain", "--full"],
+        timeout=5, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    for row in output.splitlines():
+        fields = row.split()
+        require(len(fields) == 4 and fields[0].isdigit()
+                and fields[1:] == [b"gway-box-owner-once.service", b"start", b"running"],
+                "resource-unavailable")
     processes = subprocess.check_output(["/usr/bin/ps", "-eo", "comm="], timeout=5,
         stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}).splitlines()
     require(not {p.strip().lower() for p in processes}.intersection(
