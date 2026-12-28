@@ -5,6 +5,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -236,6 +238,34 @@ class OwnerPreview(unittest.TestCase):
         with self.assertRaises(ValueError):
             composer.stage_owner_review(self.root)
         self.assertFalse(target.exists())
+
+    def test_isolated_install_cli_reaches_real_staging_only_in_fixture(self):
+        target = self.owner_inputs()
+        # Exercise the production flags in a fresh interpreter. Redirect only the
+        # fixed root argument, before simulating the installer identity.
+        driver = """
+import importlib.util, json, pathlib, sys
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("draft", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+root = pathlib.Path(sys.argv[2])
+stage = module.stage_owner_review
+def isolated(requested):
+    assert requested == pathlib.Path("/") and root != requested
+    return stage(root)
+with patch.object(module, "stage_owner_review", isolated), patch("socket.gethostname", return_value="gway-001"), patch("os.getresuid", return_value=(0, 0, 0)):
+    raise SystemExit(module.main(sys.argv[3:]))
+"""
+        for expected in ("private-proposal-created", "unchanged"):
+            result = subprocess.run([sys.executable, "-IB", "-c", driver,
+                                     composer.__file__, str(self.root), "--stage-owner-review"],
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(json.loads(result.stdout), dict(
+                status=expected, admitted=False, activation_authorized=False, dispatch_created=False))
+            self.assertTrue(target.is_file())
+            self.assertFalse(self.grant.exists() or self.profile.exists())
 
     def test_no_staging_when_preview_requested(self):
         with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
