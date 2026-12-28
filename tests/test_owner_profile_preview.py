@@ -659,9 +659,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         source, boot, dest = self.root/"fixture", self.root/"firmware", self.root/"assembly"
         for path in (source/"etc", boot, dest/"root", dest/"firmware"):
             path.mkdir(parents=True)
-        (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\\nPARTUUID=b /boot/firmware vfat defaults 0 2\\n")
-        (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\\n")
-        (boot/"config.txt").write_text("arm_64bit=1\\n")
+        (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\nPARTUUID=b /boot/firmware vfat defaults 0 2\n")
+        (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\n")
+        (boot/"config.txt").write_text("arm_64bit=1\n")
         with contextlib.ExitStack() as stack:
             for row in proposal["template"]["selection"]["bindings"]:
                 for item in row["selectors"]:
