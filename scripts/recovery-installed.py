@@ -1725,7 +1725,7 @@ def _failure_operation(exc):
                 "verify_source_closure", "verify_package_closure", "_package_closure",
                 "read", "_checkpoint", "partial_allocation", "_make_pair", "_remove_partial_file",
                 "selected_databases", "capture_filters", "build", "sqlite_header", "verify_link",
-                "scan_specials", "confirm_missing", "open_chain", "copy"}:
+                "scan_specials", "confirm_missing", "open_chain", "copy", "prepare_archive_source"}:
             operation = name.lstrip("_").replace("_", "-")
             line = trace.tb_lineno
         elif frame.f_globals is vars(coordinator) and name in {
@@ -1810,7 +1810,9 @@ def _reason(exc):
                "offline filesystem check not clean":"filesystem-check-failed",
                "offline device binding changed":"device-binding-changed",
                "live recovery authority unavailable":"authority-unavailable",
-               "unclassified special object in base capture":"base-unclassified-special",
+               "unclassified base socket":"base-unclassified-socket",
+               "unclassified base fifo":"base-unclassified-fifo",
+               "unclassified base device":"base-unclassified-device",
                "runtime IPC became durable file":"ipc-type-changed",
                "runtime IPC parent changed":"ipc-parent-changed",
                "autonomous base and selected staging capacity unavailable":"base-capacity",
@@ -2123,7 +2125,7 @@ def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
 
 def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadline, enrollment,
                            source_identity, source_root, source_firmware, exclusions, settings,
-                           progress=None, prepare=None):
+                           progress=None, prepare=None, source_plan=None):
     """Payload only, after sole-use intent and native disposable admission.
 
     Does not acquire or erase a target, activate a service, or certify closure.
@@ -2180,13 +2182,16 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
         source_root=source, source_firmware=source_firmware, exclusions=exclusions,
         mappings=[], selected_sqlite=(), enrollment=enrolled, source_identity=source_identity,
         guard=active, deadline=deadline, capture_pin=approved_digest, on_target=True,
-        archive_only=True, progress=progress, prepare_archive=prepare, sync_root=seal)
+        archive_only=True, progress=progress, prepare_archive=prepare, sync_root=seal,
+        source_plan=source_plan)
     _archive_check(active())
     result = dict(outcome, restore_verified=False, application_replay=False,
                   forwarding_enabled=False, initialize_cursor=False,
                   restore_exceptions=proposal["template"]["plan"]["restore_exceptions"])
     if outcome["status"] != "base-generated":
         return result
+    _archive_check(json.loads(coordinator.card._boot_file(dest, "etc/gway-box/archive-manifest.json"))
+                   == {"volatile_contents_excluded": ["/tmp/*"]})
     boot = coordinator.card.boot_references(dest, firmware, enrolled)
     unit = coordinator.assembly.base_capture.ARCHIVE_TARGET
     _archive_check(coordinator.card._boot_file(dest, "etc/systemd/system/" + unit) ==
@@ -2535,6 +2540,9 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
     pin = review["enrollment_sha256"]
     result = None
     _archive_check(coordinator.assembly.base_capture.verify_source_closure(Path("/"), exclusions, check, deadline))
+    source_plan = coordinator.assembly.base_capture.prepare_archive_source(
+        bundle["plan"]["base_capture"], source_root=Path("/"), source_firmware=Path("/boot/firmware"),
+        parent=attempt/"assembly", exclusions=exclusions, guard=check, deadline=deadline)
     with media["hold_custody"](deadline, check) as custody:
         _pilot_recheck(custody.device, coordinator._observe(deadline))
         pins = dict(custody.recheck(), disposable_target=True, **{k:review[k] for k in
@@ -2563,7 +2571,8 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
             result = write_admitted_archive(proposal, approved_digest=digest(proposal),
                 mounted=mounted, guard=health, deadline=deadline, enrollment=enrollment,
                 source_identity=source, source_root=Path("/"), source_firmware=Path("/boot/firmware"),
-                exclusions=exclusions, settings=settings, progress=progress, prepare=prepare)
+                exclusions=exclusions, settings=settings, progress=progress, prepare=prepare,
+                source_plan=source_plan)
             for path in (mounted.target_root, mounted.target_firmware):
                 coordinator.card._syncfs(path)
             _archive_check(check() and mounted.recheck()["enrollment_sha256"] == pin)
@@ -2571,6 +2580,7 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
     _archive_check(check())
     complete = result["status"] == "base-generated" and result.get("boot_reference_verified") is True
     return dict(result, request_id=request, copy_complete=complete, flushed=True, unmounted=True,
+                volatile_contents_excluded=coordinator.assembly.base_capture.ARCHIVE_VOLATILE,
                 status="copy-completed-pending-boot" if complete else "partial")
 
 
@@ -2698,6 +2708,8 @@ def pilot_main():
         summary = dict(status="pending-boot" if complete else "incomplete",
                        request_id=result["request_id"], restore_verified=False)
         summary.update(coordinator.card.read_limits(result))
+        if "volatile_contents_excluded" in result:
+            summary["volatile_contents_excluded"] = result["volatile_contents_excluded"]
         selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", summary)
         print(json.dumps(summary))
         return 0 if complete else 3

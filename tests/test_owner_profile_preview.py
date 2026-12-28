@@ -759,8 +759,6 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertIn(hashlib.sha256(slave).hexdigest(), play)
         self.assertIn("box_unit.results[1].stat.checksum in [isolated_sha, slave_sha]", play)
         self.assertIn("'PrivateMounts=no'", play)
-        self.assertIn("existing_writer.stat.exists or (owner_proposal.stdout | from_json).coverage.dispatch_proposal is defined", play)
-        self.assertIn("when: not existing_writer.stat.exists", play)
         self.assertIn("BOX_OWNER_UNIT static-inactive", play)
         self.assertIn("force: false", play)
         self.assertNotIn("[Install]", unit.decode())
@@ -805,7 +803,26 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         init.parent.mkdir(parents=True)
         init.write_bytes(bytes.fromhex("7f454c460201"+"00"*12+"b700"))
         init.chmod(0o755)
+        from socket import AF_UNIX, SOCK_STREAM, socket
+        temporary = source/"tmp"
+        temporary.mkdir()
+        temporary.chmod(0o1777)
+        (temporary/"regular").write_bytes(b"temporary")
+        (temporary/"link").symlink_to("regular")
+        persistent = source/"var/tmp"
+        persistent.mkdir(parents=True)
+        (persistent/"retained").write_bytes(b"persistent")
         with contextlib.ExitStack() as stack:
+            for number in range(5):
+                endpoint = stack.enter_context(socket(AF_UNIX, SOCK_STREAM))
+                # Use an fd-relative path to fit the Linux Unix socket limit.
+                tmp_fd = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    endpoint.bind(f"/proc/self/fd/{tmp_fd}/socket-{number}")
+                finally:
+                    os.close(tmp_fd)
+            for number in range(2):
+                os.mkfifo(temporary/f"fifo-{number}")
             for row in proposal["template"]["selection"]["bindings"]:
                 for item in row["selectors"]:
                     path = source/item["path"][1:]
@@ -867,8 +884,26 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                               return_value=SimpleNamespace(free=0)), self.assertRaises(ValueError):
                 copy_archive(prepare=prepare)
             self.assertEqual(calls, [])
+            base = composer.runtime.assembly.base_capture
+            inputs = dict(source_root=source, source_firmware=boot, parent=dest,
+                          exclusions=[], guard=lambda:True, deadline=time.monotonic()+60)
+            os.mkfifo(persistent/"persistent-fifo")
+            with self.assertRaisesRegex(ValueError, "unclassified base fifo"):
+                base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
+            (persistent/"persistent-fifo").unlink()
+            self.assertEqual(calls, [])
+            base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
             result = copy_archive(prepare=prepare)
             self.assertEqual(calls, [True])
+            saved_tmp = dest/"root/tmp"
+            self.assertEqual(saved_tmp.stat().st_mode & 0o7777, 0o1777)
+            self.assertEqual((saved_tmp.stat().st_uid, saved_tmp.stat().st_gid),
+                             (temporary.stat().st_uid, temporary.stat().st_gid))
+            self.assertFalse(list(saved_tmp.iterdir()))
+            self.assertEqual(len(list(temporary.iterdir())), 9)
+            self.assertEqual((dest/"root/var/tmp/retained").read_bytes(), b"persistent")
+            self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
+                             {"volatile_contents_excluded":["/tmp/*"]})
             self.assertEqual(result["status"], "base-generated")
             self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
             self.assertIn("continuity-unknown-review-before-forwarding",

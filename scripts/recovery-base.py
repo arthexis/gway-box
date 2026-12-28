@@ -20,8 +20,17 @@ import selectors
 import time
 
 MAX_ITEMS = 4096
-RUNTIME_DIRS = ("dev", "proc", "sys", "run", "boot/firmware",
+RUNTIME_DIRS = ("dev", "proc", "sys", "run", "tmp", "boot/firmware",
                 "var/lib/gway-box/staging")
+
+
+ARCHIVE_STATE_EXCLUSIONS = frozenset({
+    "etc/gway-box/recovery-run-authority.json",
+    "etc/gway-box/owner-delegation-candidate.json",
+    "var/lib/gway-box-owner-once",
+    "var/lib/gway-box-opportunities/owner-001-start.json",
+})
+ARCHIVE_VOLATILE = ["/tmp/*"]
 
 
 class Deferred(ValueError):
@@ -647,43 +656,8 @@ def retain_static(root, source, excludes, previous, guard, deadline):
     return used,count
 
 
-def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
-          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None,
-          checkpoint=None, sync_root=None, capacity=None, archive_only=False, prepare_archive=None):
-    """Copy into private mounts or a reviewed legacy base, then verify.
-
-    A fresh direct mount is empty. Explicit restarts admit only unchanged
-    ext4 regular files after renewed custody and a sealed transfer interval.
-    """
-    validate(spec)
-    if archive_only:
-        require(on_target and not mappings and not selected_sqlite and checkpoint is None,
-                "archive requires a fresh direct target")
-        boot_command = archive_command(Path(source_firmware)/"cmdline.txt")
-    root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
-    parent=root.parent
-    require(root==parent/"root" and firmware==parent/"firmware"
-            and (parent.name=="assembly" if on_target else parent.name.startswith("base-once-"))
-            and parent.parent.resolve(strict=True)==parent.parent,
-            "private base pair required")
-    used_bytes,used_inodes=(0,0) if on_target else partial_allocation(root,firmware,capture_pin)
-    if on_target:
-        _check(guard,deadline)
-        if prepare_archive is None:
-            require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
-                    and not any(firmware.iterdir()),"nonempty direct mount")
-        else:
-            require(archive_only and callable(prepare_archive), "archive requires a fresh direct target")
-    require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
-    for src in (source_root,source_firmware):
-        require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
-                "canonical source filesystem required")
-    root_excluded, firmware_excluded, disposables = capture_filters(
-        spec, source_root, parent, exclusions, mappings, selected_sqlite)
-    if archive_only:
-        root_excluded.update({"etc/gway-box/recovery-run-authority.json",
-                              "etc/gway-box/owner-delegation-candidate.json",
-                              "var/lib/gway-box-owner-once", "var/lib/gway-box-opportunities/owner-001-start.json"})
+def _discover_base(spec, source_root, root_excluded, disposables, mappings,
+                   selected_sqlite, guard, deadline, on_target, archive_only):
     sidecars=("-wal","-shm","-journal")
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
@@ -779,7 +753,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     total=0
     links=set()
     possible_sidecars={}
-    def scan_specials(src):
+    def scan_specials(src, guard=guard):
         nonlocal total
         root_info=src.lstat()
         dev=root_info.st_dev
@@ -823,8 +797,10 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                             if rel not in contents and info.st_dev==dev:
                                 pending.append((item,chain+(info,)))
                             continue
-                        require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
-                                "unclassified special object in base capture")
+                        if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                            kind = ("socket" if stat.S_ISSOCK(info.st_mode) else
+                                    "fifo" if stat.S_ISFIFO(info.st_mode) else "device")
+                            raise Deferred("unclassified base " + kind)
                         try:
                             if stat.S_ISLNK(info.st_mode):verify_link(item,rel,fd)
                             database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info,fd)
@@ -851,8 +827,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         root_excluded.update(str(rel)+suffix for suffix in sidecars)
     total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
     _check(guard, deadline)
-    if prepare_archive is not None:
-        require(archive_only and on_target and total <= spec["max_bytes"],
+    if archive_only:
+        require(total <= spec["max_bytes"],
                 "base allocation below reviewed bound")
         for rel in native:
             src = source_root/rel
@@ -870,6 +846,68 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
                     "native SQLite shadow exceeds RAM bound")
         _check(guard,deadline)
+    return native, total, vanished, scan_specials, sqlite_header
+
+
+def prepare_archive_source(spec, *, source_root, source_firmware, parent, exclusions, guard, deadline):
+    """Run the real archive source discovery before entering writable custody."""
+    validate(spec)
+    source_root, source_firmware = Path(source_root), Path(source_firmware)
+    for src in (source_root, source_firmware):
+        require(src.is_absolute() and src.resolve(strict=True) == src and src.is_dir(),
+                "canonical source filesystem required")
+    archive_command(source_firmware / "cmdline.txt")
+    tmp = source_root / "tmp"
+    if os.path.lexists(tmp):
+        require(stat.S_ISDIR(tmp.lstat().st_mode), "archive temporary directory is not a directory")
+    omit, _, disposables = capture_filters(spec, source_root, parent, exclusions, (), ())
+    omit.update(ARCHIVE_STATE_EXCLUSIONS)
+    return _discover_base(spec, source_root, omit, disposables, (), (), guard, deadline, True, True), omit
+
+
+def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
+          enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None,
+          checkpoint=None, sync_root=None, capacity=None, archive_only=False, prepare_archive=None, source_plan=None):
+    """Copy into private mounts or a reviewed legacy base, then verify.
+
+    A fresh direct mount is empty. Explicit restarts admit only unchanged
+    ext4 regular files after renewed custody and a sealed transfer interval.
+    """
+    validate(spec)
+    if archive_only:
+        require(on_target and not mappings and not selected_sqlite and checkpoint is None,
+                "archive requires a fresh direct target")
+        boot_command = archive_command(Path(source_firmware)/"cmdline.txt")
+    root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
+    parent=root.parent
+    require(root==parent/"root" and firmware==parent/"firmware"
+            and (parent.name=="assembly" if on_target else parent.name.startswith("base-once-"))
+            and parent.parent.resolve(strict=True)==parent.parent,
+            "private base pair required")
+    used_bytes,used_inodes=(0,0) if on_target else partial_allocation(root,firmware,capture_pin)
+    if on_target:
+        _check(guard,deadline)
+        if prepare_archive is None:
+            require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
+                    and not any(firmware.iterdir()),"nonempty direct mount")
+        else:
+            require(archive_only and callable(prepare_archive), "archive requires a fresh direct target")
+    require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
+    for src in (source_root,source_firmware):
+        require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
+                "canonical source filesystem required")
+    root_excluded, firmware_excluded, disposables = capture_filters(
+        spec, source_root, parent, exclusions, mappings, selected_sqlite)
+    if archive_only:
+        root_excluded.update(ARCHIVE_STATE_EXCLUSIONS)
+    if source_plan is None:
+        source_plan = _discover_base(spec, source_root, root_excluded, disposables, mappings,
+                                     selected_sqlite, guard, deadline, on_target, archive_only), root_excluded
+    else:
+        require(archive_only, "archive source plan outside archive")
+    (native, total, vanished, scan_specials, sqlite_header), root_excluded = source_plan
+    sidecars = ("-wal", "-shm", "-journal")
+    if prepare_archive is not None:
         prepare_archive()
         _check(guard,deadline)
         require(not any(root.iterdir()) and not any(firmware.iterdir()), "nonempty direct mount")
@@ -926,7 +964,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     # Reconcile the actual static payload: a new database introduced after
     # discovery must not slip through as an ordinary flat copy.
     known=set(native)
-    scan_specials(root)
+    scan_specials(root, guard)
     added=native-known
     if added:
         for rel in added:
@@ -949,7 +987,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if not on_target:
             copy(source_root,root,root_excluded,False)
         known=set(native)
-        scan_specials(root)
+        scan_specials(root, guard)
         require(native==known,"base SQLite inventory did not stabilize")
     if archive_only:
         firmware_excluded.add("cmdline.txt")
@@ -1026,7 +1064,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require((firmware/"config.txt").read_bytes() == (source_firmware/"config.txt").read_bytes(),
                     "archive command changed")
             _archive_write(unit, ARCHIVE_UNIT)
-            # In the offline image only. Preserve any legacy fragment as data.
+            manifest = root / "etc/gway-box/archive-manifest.json"
+            manifest.parent.mkdir(mode=0o755, exist_ok=True)
+            _archive_write(manifest, (json.dumps({"volatile_contents_excluded": ARCHIVE_VOLATILE}) + "\n").encode())
             for name in ("gway-box-backup.timer", "gway-001-recovery-backup.timer"):
                 timer = unit.parent / name
                 if os.path.lexists(timer):
