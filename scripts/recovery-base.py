@@ -240,12 +240,48 @@ def _sqlite(src, dst, guard, deadline):
     shutil.copystat(src,dst,follow_symlinks=False)
 
 
-def _rewrite_boot(root, firmware, enrollment, source_identity):
+ARCHIVE_TARGET = "gway-box-archive.target"
+ARCHIVE_UNIT = b"[Unit]\nDescription=Offline archive - application recovery not certified\nDefaultDependencies=no\n# reports-cursors: continuity-unknown-review-before-forwarding\n# Kindle archive only. No application replay.\n"
+
+
+def archive_command(source):
+    """Refuse alternate init paths, extra systemd transactions and ambiguous commands."""
+    config = source.with_name("config.txt")
+    require(config.resolve(strict=True) == config and config.is_file() and config.stat().st_size <= 65536,
+            "archive boot command unavailable")
+    for line in config.read_text(encoding="ascii").splitlines():
+        directive = line.partition("#")[0].strip().lower()
+        require(not re.match(r"^(?:include\b|cmdline\s*=|os_prefix\s*=|kernel\s*=)", directive),
+                "ambiguous archive boot command")
+    before = _stamp(source)
+    require(source.resolve(strict=True) == source and stat.S_ISREG(before[2])
+            and before[5] == 1 and 0 < before[6] <= 65536, "archive boot command unavailable")
+    command = source.read_bytes().decode("ascii")
+    require(before == _stamp(source) and len(command.splitlines()) == 1
+            and all(32 <= ord(c) <= 126 for c in command.rstrip("\n"))
+            and not any(c in command for c in ("'", '"', "\\"))
+            and not any(t.startswith(("init=", "rdinit=", "systemd.", "rd.systemd.", "SYSTEMD_"))
+                        or t in ("--", "single", "emergency", "rescue", "s", "S", "b")
+                        or t.isdigit() for t in command.split()), "ambiguous archive boot command")
+    return command.rstrip("\n") + " systemd.unit=" + ARCHIVE_TARGET + "\n"
+
+
+def _archive_write(path, data):
+    require(path.parent.resolve(strict=True) == path.parent and not os.path.lexists(path),
+            "unsafe archive publication")
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    require(path.read_bytes() == data, "archive publication changed")
+
+
+def _rewrite_boot(root, firmware, enrollment, source_identity, *, archive_line=None):
     # Only the two source mount references and the single root= token change.
     boot, ext = enrollment["partitions"]
     fstab = root/"etc/fstab"
     cmdline = firmware/"cmdline.txt"
-    for p in (fstab,cmdline):
+    for p in ((fstab,cmdline) if archive_line is None else (fstab,)):
         require(p.resolve(strict=True) == p and stat.S_ISREG(p.lstat().st_mode)
                 and p.lstat().st_nlink == 1 and p.stat().st_size <= 65536,
                 "unsafe boot reference file")
@@ -265,14 +301,18 @@ def _rewrite_boot(root, firmware, enrollment, source_identity):
         found.add(mount)
         lines.append(re.sub(r"^(\s*)\S+", lambda m: m[1]+"PARTUUID="+part["partuuid"], line, count=1))
     require(found == set(mapping), "source fstab mount references missing")
-    command = cmdline.read_text()
+    command = cmdline.read_text() if archive_line is None else archive_line
     tokens = command.split()
     roots = [t for t in tokens if t.startswith("root=")]
     require(len(command.splitlines()) == 1 and len(roots) == 1 and roots[0] in {
         "root=UUID="+source_identity["root_uuid"], "root=PARTUUID="+source_identity["root_partuuid"]},
         "source firmware root reference differs")
     fstab.write_text("".join(lines))
-    cmdline.write_text(re.sub(r"(?<!\S)root=\S+", "root=PARTUUID="+ext["partuuid"], command, count=1))
+    line = re.sub(r"(?<!\S)root=\S+", "root=PARTUUID="+ext["partuuid"], command, count=1)
+    if archive_line is None:
+        cmdline.write_text(line)
+    else:
+        _archive_write(cmdline, line.encode("ascii"))
 
 
 def verify_source_closure(source_root, exclusions, guard, deadline):
@@ -609,13 +649,17 @@ def retain_static(root, source, excludes, previous, guard, deadline):
 
 def build(spec, *, root, firmware, source_root, source_firmware, exclusions, mappings,
           enrollment, source_identity, guard, deadline, capture_pin, selected_sqlite=(), runner=_rsync, on_target=False, progress=None,
-          checkpoint=None, sync_root=None, capacity=None):
+          checkpoint=None, sync_root=None, capacity=None, archive_only=False, prepare_archive=None):
     """Copy into private mounts or a reviewed legacy base, then verify.
 
     A fresh direct mount is empty. Explicit restarts admit only unchanged
     ext4 regular files after renewed custody and a sealed transfer interval.
     """
     validate(spec)
+    if archive_only:
+        require(on_target and not mappings and not selected_sqlite and checkpoint is None,
+                "archive requires a fresh direct target")
+        boot_command = archive_command(Path(source_firmware)/"cmdline.txt")
     root,firmware,source_root,source_firmware=map(Path,(root,firmware,source_root,source_firmware))
     parent=root.parent
     require(root==parent/"root" and firmware==parent/"firmware"
@@ -625,14 +669,21 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     used_bytes,used_inodes=(0,0) if on_target else partial_allocation(root,firmware,capture_pin)
     if on_target:
         _check(guard,deadline)
-        require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
-                and not any(firmware.iterdir()),"nonempty direct mount")
+        if prepare_archive is None:
+            require((checkpoint is not None and checkpoint.previous is not None or not any(root.iterdir()))
+                    and not any(firmware.iterdir()),"nonempty direct mount")
+        else:
+            require(archive_only and callable(prepare_archive), "archive requires a fresh direct target")
     require(used_bytes<=spec["max_bytes"] and used_inodes<=spec["max_inodes"], "partial base exceeds capacity")
     for src in (source_root,source_firmware):
         require(src.is_absolute() and src.resolve(strict=True)==src and src.is_dir(),
                 "canonical source filesystem required")
     root_excluded, firmware_excluded, disposables = capture_filters(
         spec, source_root, parent, exclusions, mappings, selected_sqlite)
+    if archive_only:
+        root_excluded.update({"etc/gway-box/recovery-run-authority.json",
+                              "etc/gway-box/owner-delegation-candidate.json",
+                              "var/lib/gway-box-owner-once", "var/lib/gway-box-opportunities/owner-001-start.json"})
     sidecars=("-wal","-shm","-journal")
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
@@ -800,6 +851,28 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         root_excluded.update(str(rel)+suffix for suffix in sidecars)
     total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
     _check(guard, deadline)
+    if prepare_archive is not None:
+        require(archive_only and on_target and total <= spec["max_bytes"],
+                "base allocation below reviewed bound")
+        for rel in native:
+            src = source_root/rel
+            info = src.lstat()
+            require(stat.S_ISREG(info.st_mode) and sqlite_header(src, info),
+                    "base SQLite inventory changed during copy")
+            size = info.st_size
+            for suffix in sidecars:
+                try:
+                    member = Path(str(src)+suffix).lstat()
+                except FileNotFoundError:
+                    continue
+                require(stat.S_ISREG(member.st_mode), "base SQLite inventory changed during copy")
+                size += member.st_size
+            require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
+                    "native SQLite shadow exceeds RAM bound")
+        _check(guard,deadline)
+        prepare_archive()
+        _check(guard,deadline)
+        require(not any(root.iterdir()) and not any(firmware.iterdir()), "nonempty direct mount")
     restarting = on_target and checkpoint is not None and checkpoint.previous is not None
     if restarting:
         used_bytes,used_inodes = retain_static(root,source_root,root_excluded,checkpoint.previous,guard,deadline)
@@ -878,6 +951,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         known=set(native)
         scan_specials(root)
         require(native==known,"base SQLite inventory did not stabilize")
+    if archive_only:
+        firmware_excluded.add("cmdline.txt")
     copy(source_firmware,firmware,firmware_excluded,True)
     if on_target and checkpoint is not None:
         checkpoint.save("firmware")
@@ -935,7 +1010,30 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         progress.phase("database")
     record=[]
     _independent_databases(root,source_root,native,guard,deadline,resumed,record)
-    _rewrite_boot(root,firmware,enrollment,source_identity)
+    if archive_only:
+        _check(guard, deadline)
+        require(not os.path.lexists(firmware/"cmdline.txt")
+                and boot_command == archive_command(source_firmware/"cmdline.txt"),
+                "archive command changed")
+        if not errors and not any(r["status"] == "omitted" for r in record):
+            verify_package_closure(source_root, root, exclusions, guard, deadline)
+            unit = root/"etc/systemd/system"/ARCHIVE_TARGET
+            for directory in ("etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system",
+                              "usr/local/lib/systemd/system"):
+                for suffix in ("", ".wants", ".requires", ".d", ".upholds"):
+                    require(not os.path.lexists(root/directory/(ARCHIVE_TARGET + suffix)),
+                            "archive target already defined")
+            require((firmware/"config.txt").read_bytes() == (source_firmware/"config.txt").read_bytes(),
+                    "archive command changed")
+            _archive_write(unit, ARCHIVE_UNIT)
+            if sync_root is not None:
+                sync_root(root)
+            _check(guard, deadline)
+            require(unit.read_bytes() == ARCHIVE_UNIT, "archive unit changed")
+        else:
+            return dict(status="partial", mutable_errors=errors, vanished_entries=vanished,
+                        databases=record, media_written=True, restore_verified=False)
+    _rewrite_boot(root,firmware,enrollment,source_identity, archive_line=boot_command if archive_only else None)
     verify_ipc(spec,source_root)
     _check(guard,deadline)
     if errors or any(row["status"]=="omitted" for row in record):

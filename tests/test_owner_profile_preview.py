@@ -632,11 +632,246 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         unit = (ROOT/"packaging/systemd/gway-box-owner-once.service").read_bytes()
         play = (ROOT/"packaging/ansible/install-owner-review-001.yml").read_text()
         self.assertIn(hashlib.sha256(unit).hexdigest(), play)
+        self.assertIn(b"PrivateMounts=yes\n", unit)
+        self.assertIn(hashlib.sha256(unit.replace(b"PrivateMounts=yes\n", b"")).hexdigest(), play)
+        self.assertIn("box_unit.results[1].stat.checksum == previous_sha", play)
+        self.assertIn("'PrivateMounts=yes'", play)
         self.assertIn("BOX_OWNER_UNIT static-inactive", play)
         self.assertIn("force: false", play)
         self.assertNotIn("[Install]", unit.decode())
         for token in ("state: started", "state: restarted", "enabled: true", "ansible.builtin.shell"):
             self.assertNotIn(token, play)
+
+    def exercise_archive_copy(self, proposal):
+        import copy
+        import sqlite3
+        import time
+        settings = dict(exclusions=[], mutable_files=[], runtime_ipc=[], swap=[],
+                        max_bytes=32*1024**2, max_inodes=2000, retries=2)
+        spec = composer.archive_base_spec(proposal, **settings)
+        self.assertEqual(len(spec["native_sqlite"]), 2)
+        for excluded in ("/db", "/repos/kindle-postbox", "/var/lib/private"):
+            with self.assertRaises(ValueError):
+                composer.archive_base_spec(proposal, **dict(settings, exclusions=[excluded]))
+        corrupt = copy.deepcopy(proposal)
+        corrupt["template"]["plan"]["source_layout"][0]["destination"] = "etc/shadow"
+        corrupt["plan_sha256"] = composer.digest(corrupt["template"]["plan"])
+        with self.assertRaises(ValueError):
+            composer.archive_base_spec(corrupt, **settings)
+        if not Path("/usr/bin/rsync").is_file():
+            return
+        source, boot, dest = self.root/"fixture", self.root/"firmware", self.root/"assembly"
+        for path in (source/"etc", boot, dest/"root", dest/"firmware"):
+            path.mkdir(parents=True)
+        (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\nPARTUUID=b /boot/firmware vfat defaults 0 2\n")
+        (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\n")
+        (boot/"config.txt").write_text("cmdline=alternate.txt\n")
+        with self.assertRaises(composer.runtime.assembly.base_capture.Deferred) as failure:
+            composer.runtime.assembly.base_capture.archive_command(boot/"cmdline.txt")
+        self.assertIn("ambiguous archive boot command", str(failure.exception))
+        (source/"etc/gway-box").mkdir(exist_ok=True)
+        (source/"etc/gway-box/recovery-run-authority.json").write_text("fixture")
+        (boot/"config.txt").write_text("arm_64bit=1\n")
+        (boot/"kernel8.img").write_bytes(b"fixture")
+        (source/"etc/systemd/system").mkdir(parents=True)
+        init = source/"usr/lib/systemd/systemd"
+        init.parent.mkdir(parents=True)
+        init.write_bytes(bytes.fromhex("7f454c460201"+"00"*12+"b700"))
+        init.chmod(0o755)
+        with contextlib.ExitStack() as stack:
+            for row in proposal["template"]["selection"]["bindings"]:
+                for item in row["selectors"]:
+                    path = source/item["path"][1:]
+                    if row["id"] == "boot-root":
+                        path = boot/path.name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if item["kind"] == "sqlite":
+                        db = stack.enter_context(contextlib.closing(sqlite3.connect(path)))
+                        db.execute("PRAGMA journal_mode=WAL")
+                        db.execute("CREATE TABLE data(n)")
+                        db.execute("INSERT INTO data VALUES(37)")
+                        db.commit()
+                    elif item["kind"] == "preserve-link":
+                        path.symlink_to("private/gway-fault-retention")
+                    elif item["kind"] == "directory":
+                        path.mkdir(exist_ok=True)
+                        (path/"file").write_bytes(b"archive")
+                    else:
+                        path.write_bytes(b"fixture")
+            from unittest.mock import Mock
+            enrollment = dict(schema_version=1, box_id="gway-001", model="fixture", reader_serial="test",
+                size_bytes=104857600, partitions=[
+                    dict(number=1,size_bytes=10485760,partuuid="abcdef00-01",uuid="abcd-0011",fstype="vfat"),
+                    dict(number=2,size_bytes=83886080,partuuid="abcdef00-02",
+                         uuid="abcdef00-aaaa-bbbb-cccc-000000000001",fstype="ext4")])
+            card = composer.runtime.card
+            owner = SimpleNamespace(live=True, streaming=True, disposable=True, enrollment=enrollment,
+                 binding={"enrollment_sha256": card.media.digest(enrollment)}, bundle={"plan":{"base_capture":spec}},
+                 paths={"root":dest/"root","firmware":dest/"firmware"})
+            mounted = Mock(custodian=owner, live=True, started=True, target_root=dest/"root",
+                           target_firmware=dest/"firmware")
+            flags = dict.fromkeys(("owner_media_scope_held","isolated_mount_namespace_held",
+                    "all_namespace_mounts_holders_swap_clear","disposable_target_authorized",
+                    "target_health_verified","board_power_health_clear"),True)
+            mounted.recheck.return_value = flags
+            mounted.copy_boundary.return_value = True
+            def copy_archive(target=enrollment, prepare=None):
+                return composer.write_admitted_archive(proposal, approved_digest=composer.digest(proposal),
+                    mounted=mounted, source_root=source, source_firmware=boot, exclusions=[], settings={k:v for k,v in settings.items() if k != "exclusions"},
+                    enrollment=target, source_identity=dict(root_uuid="old-r", boot_uuid="old-b",
+                    root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60, prepare=prepare)
+            with self.assertRaises(ValueError):
+                copy_archive(dict(enrollment, reader_serial="other"))
+            with patch.dict(flags, all_namespace_mounts_holders_swap_clear=False), self.assertRaises(ValueError):
+                copy_archive()
+            mounted.require_capacity.side_effect = ValueError("full")
+            with self.assertRaises(ValueError):
+                copy_archive()
+            mounted.require_capacity.side_effect = None
+            self.assertFalse(list((dest/"root").iterdir()))
+            self.assertFalse(list((dest/"firmware").iterdir()))
+            mounted.started = False
+            calls = []
+            def prepare():
+                calls.append(True)
+                mounted.started = True
+            with patch.object(composer.runtime.assembly.base_capture.shutil, "disk_usage",
+                              return_value=SimpleNamespace(free=0)), self.assertRaises(ValueError):
+                copy_archive(prepare=prepare)
+            self.assertEqual(calls, [])
+            result = copy_archive(prepare=prepare)
+            self.assertEqual(calls, [True])
+            self.assertEqual(result["status"], "base-generated")
+            self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
+            self.assertIn("continuity-unknown-review-before-forwarding",
+                          (dest/"root/etc/systemd/system/gway-box-archive.target").read_text())
+            self.assertTrue(result["boot_reference_verified"])
+            self.assertFalse(result["restore_verified"] or result["boot_tested"] or result["application_replay"])
+            self.assertEqual(card.read_limits(result), card.recovery_limits(proposal["template"]["selection"]))
+            self.assertIn("systemd.unit=gway-box-archive.target", (dest/"firmware/cmdline.txt").read_text())
+            self.assertNotIn("systemd.unit=", (boot/"cmdline.txt").read_text())
+            self.assertNotIn("abcdef00-02", (source/"etc/fstab").read_text())
+            self.assertIn("abcdef00-02", (dest/"root/etc/fstab").read_text())
+            self.assertTrue((dest/"root/var/lib/gway-fault-retention").is_symlink())
+            for name in ("state", "devices"):
+                self.assertEqual((dest/"root/repos/kindle-postbox"/name/"file").read_bytes(), b"archive")
+            for name in spec["native_sqlite"]:
+                target = dest/"root"/name[1:]
+                self.assertFalse(Path(str(target)+"-wal").exists())
+                with contextlib.closing(sqlite3.connect(target.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+                    self.assertEqual(db.execute("SELECT n FROM data").fetchone(), (37,))
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+            # Drive the installed service entrypoint with disposable directories.
+            # Only hardware, live credentials, clock window and source locations
+            # are substituted. Exercise the real grant, intent and terminal receipt.
+            receiver = composer.installed
+            state = self.root/"pilot"
+            trial = self.root/"second"/"assembly"
+            trial.mkdir(parents=True)
+            for part in ("root", "firmware"):
+                (trial/part).mkdir()
+            mounted.started = False
+            mounted.target_root, mounted.target_firmware = trial/"root", trial/"firmware"
+            owner.paths = {"root":mounted.target_root, "firmware":mounted.target_firmware}
+            owner.device = {"device":"/dev/sdb"}
+            owner.recheck = lambda: {"target_device_number":"8:16"}
+            flags["enrollment_sha256"] = owner.binding["enrollment_sha256"]
+            mounted.copy_health.return_value = True
+            def activate(pin, check, deadline):
+                self.assertFalse(mounted.started)
+                self.assertTrue(check())
+                self.assertTrue((state/"consumed.json").is_file())
+                self.assertEqual(pin, flags["enrollment_sha256"])
+                mounted.started = True
+            mounted.prepare_disposable.side_effect = activate
+            def authorities(bundle, runtime):
+                owner.bundle = bundle
+                return {"hold_custody":lambda *args: contextlib.nullcontext(owner),
+                        "media_scope":lambda *args, **kw: contextlib.nullcontext(mounted)}
+            real_writer = receiver.write_admitted_archive
+            def local_writer(*args, **kw):
+                self.assertEqual(kw["source_root"],Path("/"))
+                kw.update(source_root=source, source_firmware=boot)
+                return real_writer(*args, **kw)
+            def layout(proposal, policy, target, review):
+                return (dict(review=review, enrollment=target, plan={"base_capture":spec}), [],
+                        {k:v for k,v in settings.items() if k!="exclusions"})
+            def mock(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, **kwargs))
+            mock(receiver, "PILOT_STATE", new=state)
+            mock(receiver, "AUTHORIZATION", new=self.root/"grant")
+            mock(receiver, "_pilot_idle")
+            mock(receiver, "_pilot_recheck")
+            mock(receiver, "_archive_selection")
+            mock(receiver, "_archive_swap", return_value=[])
+            mock(receiver, "_archive_layout", side_effect=layout)
+            mock(receiver, "_archive_components", return_value=(authorities, lambda *a:None))
+            mock(receiver, "write_admitted_archive", side_effect=local_writer)
+            mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
+            packages = SimpleNamespace(recheck=lambda: {"root_package_lock_held":True})
+            mock(receiver.coordinator.system, "hold_debian_packages", return_value=contextlib.nullcontext(packages))
+            mock(receiver.coordinator.notices, "Episode")
+            mock(receiver.coordinator, "_initial_budget", return_value=dict(initial_budget_verified=True,
+                 resource_pressure_clear=True, private_staging_storage_verified=True, staging_binding=(1,2)))
+            mock(receiver.coordinator, "_paced_sample")
+            identity = dict(root_uuid="old-r",boot_uuid="old-b",root_partuuid="r",boot_partuuid="b")
+            mock(receiver, "_archive_inputs", return_value=(proposal,b"policy",{},enrollment,identity))
+            close = int(time.time())+20000
+            mock(receiver, "_archive_window", side_effect=lambda raw, pol, now, request:
+                 (dict(request_id=request,box_id="gway-001"), close))
+            token = receiver.archive_grant("b"*32)
+            state.mkdir(mode=0o700)
+            mock(receiver, "sys", new=SimpleNamespace(flags=SimpleNamespace(isolated=True), dont_write_bytecode=True))
+            mock(receiver.socket, "gethostname", return_value="gway-001")
+            mock(receiver.os, "getresuid", return_value=(0,0,0))
+            def read_private(path, **opts):
+                return {receiver.AUTHORIZATION:json.dumps(token).encode(), receiver.POLICY:b"policy",
+                        receiver.OWNER_PROPOSAL:json.dumps(proposal).encode()}[path]
+            mock(receiver, "_read", side_effect=read_private)
+            for bad in ({"enabled":False}, {"valid_until":0}, {"selection_sha256":"a"*64},
+                        {"erase_enrollment_sha256":"0"*64}, {"dispatch_sha256":"0"*64}):
+                with patch.dict(token,bad), self.assertRaises(ValueError):
+                    receiver._archive_execute(token)
+            mounted.prepare_disposable.assert_not_called()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(receiver.pilot_main(),0)
+            terminal=json.loads((state/"terminal.json").read_bytes())
+            self.assertEqual(terminal["status"],"pending-boot")
+            self.assertEqual(terminal["restore_exceptions"],card.REPORTS_WARNING)
+            self.assertFalse(terminal["restore_verified"])
+            with self.assertRaises(ValueError):
+                receiver._pilot_execute()
+            mounted.prepare_disposable.assert_called_once()
+
+    def test_archive_device_inputs_require_independent_identity(self):
+        import test_recovery_media as fixture
+        case = fixture.MediaTests()
+        case.setUp()
+        root, unlock, disk = case.obs["blockdevices"]
+        root["size"] = 128177930240
+        root["children"][0].update(size=127632670720, uuid="source-root", partuuid="00000001-02")
+        root["children"].append(fixture.device("/dev/mmcblk0p1", "179:1", kind="part",
+            size=536870912, mountpoints=["/boot/firmware"], uuid="source-boot", partuuid="00000001-01"))
+        unlock.update(size=8086618112, serial="unlock")
+        disk["size"] = 125069950976
+        first, second = disk["children"]
+        first["size"], second["size"] = 536870912, 124524691456
+        pins = {disk["serial"]: "ae848fc5b34e3f9b", "unlock": "644a9a1071878326",
+                first["partuuid"]: "01f540d8fb73809d", first["uuid"]: "abc7763ad1cc66b6",
+                second["partuuid"]: "e5dafa9824e96f06", second["uuid"]: "d0aa4c948e2b029d",
+                "00000001-01": "020f0ebc4343f619", "00000001-02": "23ffbfb1f6545740"}
+        receiver = composer.installed
+        with self.assertRaises(ValueError):
+            receiver.archive_device_inputs(case.obs)
+        with patch.object(receiver, "_pilot_hash", side_effect=pins.get):
+            candidate, source = receiver.archive_device_inputs(case.obs)
+            self.assertEqual(source["root_uuid"], "source-root")
+            self.assertEqual(candidate["size_bytes"], 125069950976)
+            with patch.dict(first, mountpoints=["/media/in-use"]), self.assertRaises(ValueError):
+                receiver.archive_device_inputs(case.obs)
+            with patch.dict(second, partuuid="deadbeef-02"), self.assertRaises(ValueError):
+                receiver.archive_device_inputs(case.obs)
 
     def test_effective_plan_no_phantom_destinations_or_approval(self):
         import copy
@@ -666,6 +901,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                      dispatch_created=False, native_sqlite=("/db/warehouse", "/var/lib/private/gway-fault-retention/faults.sqlite3"),
                      exceptions={"reports-cursors":"continuity-unknown-review-before-forwarding"})
         proposal = composer.dispatch_proposal(draft, local)
+        self.exercise_archive_copy(proposal)
         plan = proposal["template"]["plan"]
         self.assertFalse(plan["forwarding_enabled"] or plan["initialize_cursor"])
         self.assertEqual(plan["restore_exceptions"], local["exceptions"])
@@ -758,6 +994,19 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 self.assertEqual(data.pop("previous_proposal_sha256"), composer.raw_hash(raw))
                 self.assertEqual(data, proposal)
                 self.assertFalse(self.grant.exists())
+            material = json.loads(target.read_bytes())
+            material["inputs_sha256"] = composer.digest(composer.prior_review(draft, system_release=True))
+            frozen = composer.private.encode_private(material)
+            target.write_bytes(frozen)
+            result = composer.stage_dispatch_proposal(self.root, draft, local, lambda: False, upgrading=True)
+            self.assertEqual(result["status"], "unchanged")
+            self.assertEqual(target.read_bytes(), frozen)
+            self.assertFalse(self.grant.exists())
+            for change in (dict(inputs_sha256="0"*64), dict(approved=True), dict(previous_proposal_sha256="0"*64)):
+                target.write_bytes(composer.private.encode_private(dict(material, **change)))
+                with self.assertRaises(ValueError):
+                    composer.stage_dispatch_proposal(self.root, draft, local, lambda: False, upgrading=True)
+            target.write_bytes(frozen)
             for changes in (dict(approved=True), dict(plan_sha256="0"*64), dict(media_authorized=True)):
                 with self.assertRaises(ValueError):
                     composer.link_previous(proposal, draft, composer.private.encode_private(dict(old, **changes)))

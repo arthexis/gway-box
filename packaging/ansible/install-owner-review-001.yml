@@ -57,7 +57,8 @@
         - (owner_proposal.stdout | from_json).status in ['unchanged', 'private-proposal-created']
         - (owner_proposal.stdout | from_json).coverage.dispatch_proposal is defined
       vars:
-        fixed_sha: "a788c15dbc49e26751589e52791906eaf328635e67fa7902793ff1c131712c51"
+        previous_sha: "a788c15dbc49e26751589e52791906eaf328635e67fa7902793ff1c131712c51"
+        fixed_sha: "0bb1940683f4b01de47fe8e0aaa616f553695c8ea848c2635abccb0757e0dd1f"
         fixed_path: /etc/systemd/system/gway-box-owner-once.service
       block:
         - name: Refuse revoked or active authority
@@ -86,10 +87,10 @@
           ansible.builtin.assert:
             that:
               - box_unit.results[0].stat.isreg and box_unit.results[0].stat.checksum == fixed_sha
-              - not box_unit.results[1].stat.exists or (box_unit.results[1].stat.isreg and box_unit.results[1].stat.nlink == 1 and box_unit.results[1].stat.uid == 0 and box_unit.results[1].stat.gid == 0 and box_unit.results[1].stat.mode == '0644' and box_unit.results[1].stat.checksum == fixed_sha)
+              - not box_unit.results[1].stat.exists or (box_unit.results[1].stat.isreg and box_unit.results[1].stat.nlink == 1 and box_unit.results[1].stat.uid == 0 and box_unit.results[1].stat.gid == 0 and box_unit.results[1].stat.mode == '0644' and box_unit.results[1].stat.checksum in [fixed_sha, previous_sha])
         - name: Check system manager before publication
           ansible.builtin.command:
-            argv: [/usr/bin/systemctl, show, --all, '--property=LoadState,ActiveState,Job,DropInPaths,FragmentPath', gway-box-owner-once.service]
+            argv: [/usr/bin/systemctl, show, --all, '--property=LoadState,ActiveState,Job,NeedDaemonReload,DropInPaths,FragmentPath', gway-box-owner-once.service]
           register: box_before
           changed_when: false
           failed_when: box_before.rc not in [0, 4]
@@ -110,6 +111,15 @@
             force: false
             follow: false
           when: not box_unit.results[1].stat.exists
+        - name: Isolate mounts on the exact inactive predecessor only
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../systemd/gway-box-owner-once.service"
+            dest: "{{ fixed_path }}"
+            owner: root
+            group: root
+            mode: '0644'
+            follow: false
+          when: box_unit.results[1].stat.exists and box_unit.results[1].stat.checksum == previous_sha
         - name: Verify the published service
           ansible.builtin.stat:
             path: "{{ fixed_path }}"
@@ -117,19 +127,19 @@
             checksum_algorithm: sha256
           register: box_published
           failed_when: not box_published.stat.isreg or box_published.stat.nlink != 1 or box_published.stat.uid != 0 or box_published.stat.gid != 0 or box_published.stat.mode != '0644' or box_published.stat.checksum != fixed_sha
-        - name: Refresh manager metadata for a newly installed unit only
+        - name: Refresh manager metadata after installation or interrupted migration
           ansible.builtin.systemd:
             daemon_reload: true
-          when: "'LoadState=not-found' in box_before.stdout_lines"
+          when: "'LoadState=not-found' in box_before.stdout_lines or 'NeedDaemonReload=yes' in box_before.stdout_lines or (box_unit.results[1].stat.exists and box_unit.results[1].stat.checksum == previous_sha)"
         - name: Read back the effective service
           ansible.builtin.command:
-            argv: [/usr/bin/systemctl, show, --all, '--property=LoadState,ActiveState,Job,UnitFileState,NeedDaemonReload,DropInPaths,FragmentPath', gway-box-owner-once.service]
+            argv: [/usr/bin/systemctl, show, --all, '--property=LoadState,ActiveState,Job,UnitFileState,PrivateMounts,NeedDaemonReload,DropInPaths,FragmentPath', gway-box-owner-once.service]
           changed_when: false
           register: box_after
         - name: Verify static inactive unit without overrides
           ansible.builtin.assert:
             that:
-              - "['LoadState=loaded','ActiveState=inactive','UnitFileState=static','NeedDaemonReload=no','DropInPaths=','FragmentPath=' + fixed_path] | difference(box_after.stdout_lines) | length == 0"
+              - "['LoadState=loaded','ActiveState=inactive','UnitFileState=static','PrivateMounts=yes','NeedDaemonReload=no','DropInPaths=','FragmentPath=' + fixed_path] | difference(box_after.stdout_lines) | length == 0"
               - "'Job=' in box_after.stdout_lines or 'Job=0' in box_after.stdout_lines"
         - name: Report fixed inactive state
           ansible.builtin.debug:
