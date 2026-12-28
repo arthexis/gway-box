@@ -260,3 +260,30 @@ system reviews and service identities. An owner must explicitly review
 the replacements for missing inputs. Recompose the private selection with
 the approved handoffs, verify the dispatch draft and use the migration above.
 Never infer these details from a directory listing or a previous run ID.
+
+### Owner-managed installation for a missing 001 configuration
+
+The separate owner entrypoint packaging/ansible/install-owner-review-001.yml
+is for a trusted, root-controlled reviewed checkout managed locally on 001.
+It includes the standard inactive runtime installation and then runs the
+fixed --stage-owner-review phase without elevation or user commands. Never
+invoke it through the existing inactive deployment runner or a mutable
+runner checkout. Enabling this entrypoint requires owner-manager enrollment
+and coordinated release pins. This proposal grants no live permissions.
+
+When there is no active dispatch or delegation it reads the existing local
+policy, checks the installed provider, pins the local site as data and
+derives profile choices using normal init/update. Optional protected
+owner-handoffs.d files follow the existing private amendment format and
+carry no execution authority. The only new configuration artifact is
+/etc/gway-box/owner-proposal.json, exclusively created mode 0600. It
+contains the proposed profile, candidate selection, input fingerprints and
+unresolved obligations. Historical paths are dropped from the candidate.
+No missing resource is implicitly included. This artifact is never a
+dispatch, approval or active profile.
+
+Unchanged input returns unchanged. Existing active configurations are
+preserved. On owner-review-drift keep the old proposal and reconcile with
+the owner. Missing or unsafe inputs fail closed. Execution still requires
+a separately validated owner selection, approved dispatch, media identity,
+custody and admission. Never treat a successful install as backup readiness.

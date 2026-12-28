@@ -29,7 +29,7 @@ composer = load("composer", "scripts/compose-recovery-dispatch.py")
 
 class OwnerPreview(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.directory = self.root / "etc/gway-box"
@@ -171,3 +171,56 @@ class OwnerPreview(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(composer.main(["--profile-preview", "--write-draft"]), 2)
         self.assertEqual(before, self.snapshot())
+
+    def owner_inputs(self):
+        self.grant.unlink()
+        self.directory.chmod(0o700)
+        policy = self.directory / "recovery-policy.json"
+        policy.write_bytes((ROOT / "docs/recovery/gway-001.example.json").read_bytes())
+        policy.chmod(0o600)
+        owners = self.root / "opt/gway-box/owners"
+        (owners / "components").mkdir(parents=True)
+        (owners / "recovery-provider.py").write_bytes((ROOT / "owners/recovery-provider.py").read_bytes())
+        (owners / "components/site.py").write_text("raise AssertionError('private-site-never-imported')")
+        return self.directory / "owner-proposal.json"
+
+    def test_staged_proposal_never_activates_and_is_idempotent(self):
+        target = self.owner_inputs()
+        before = self.snapshot()
+        result = composer.stage_owner_review(self.root)
+        self.assertEqual(result["status"], "private-proposal-created")
+        self.assertNotIn("sha256", json.dumps(result))
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        data = json.loads(target.read_bytes())
+        self.assertFalse(data["admitted"] or data["media_authorized"])
+        self.assertEqual(len(data["selection_candidate"]["bindings"]), 23)
+        self.assertTrue(all(not row["selectors"] for row in data["selection_candidate"]["bindings"]))
+        self.assertEqual(data["node_profile_candidate"]["resources"]["boot-root"]["choice"], "pending")
+        after = self.snapshot()
+        self.assertEqual(set(after) - set(before), {target})
+        self.assertFalse(self.profile.exists() or self.grant.exists())
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        self.assertEqual(self.snapshot(), after)
+        (self.root / "opt/gway-box/owners/components/site.py").write_text("updated")
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
+        self.assertEqual(self.snapshot()[target], after[target])
+
+    def test_existing_or_unsafe_inputs_never_replaced(self):
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "existing-configuration-preserved")
+        target = self.owner_inputs()
+        policy = self.directory / "recovery-policy.json"
+        target.symlink_to(policy)
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            composer.stage_owner_review(self.root)
+        self.assertEqual(self.snapshot(), before)
+        target.unlink()
+        policy.chmod(0o644)
+        with self.assertRaises(ValueError):
+            composer.stage_owner_review(self.root)
+        self.assertFalse(target.exists())
+
+    def test_no_staging_when_preview_requested(self):
+        with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(composer.main(["--stage-owner-review","--profile-preview"]), 2)
