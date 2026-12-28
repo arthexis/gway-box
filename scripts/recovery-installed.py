@@ -2009,6 +2009,14 @@ def _match_distribution(proposal, bundle):
             check(len(observed) == 1 and key in {"worktrees", "codex-primary", "codex-agent"})
             parent = Path(next(iter(observed)))
             check(all(parent in Path(p).parents for p in bound))
+        elif key == "remote-fault-history" and any(s["kind"] == "preserve-link" for s in sources):
+            # DynamicUser alias belongs to the system image. Only the real
+            # database is eligible for a native SQLite payload.
+            alias = "/var/lib/gway-fault-retention"
+            db = "/var/lib/private/gway-fault-retention/faults.sqlite3"
+            check(item["method"] == "native-sqlite" and set(observed) == {alias, db}
+                  and observed[alias]["kind"] == "preserve-link"
+                  and observed[db]["kind"] == "sqlite" and set(bound) == {db})
         elif key != "boot-root":
             check(set(observed) == set(bound))
         if key != "boot-root":

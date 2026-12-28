@@ -529,9 +529,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             "kindle-state":dict(method="archive-only", sources=[
                 source("/repos/kindle-postbox/state", "directory", 3),
                 source("/repos/kindle-postbox/devices", "directory", 4)]),
+            "remote-fault-history":dict(method="native-sqlite", sources=[
+                source("/var/lib/private/gway-fault-retention/faults.sqlite3", "sqlite", 6),
+                source("/var/lib/gway-fault-retention", "preserve-link", 7)]),
             "reports-warehouse":dict(method="native-sqlite", sources=[source("/db/warehouse", "sqlite", 5)])})
         local = dict(candidates=candidates, omitted=absent, pending={}, admitted=False,
-                     dispatch_created=False, native_sqlite=("/db/warehouse",),
+                     dispatch_created=False, native_sqlite=("/db/warehouse", "/var/lib/private/gway-fault-retention/faults.sqlite3"),
                      exceptions={"reports-cursors":"continuity-unknown-review-before-forwarding"})
         proposal = composer.dispatch_proposal(draft, local)
         plan = proposal["template"]["plan"]
@@ -544,6 +547,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         selection = copy.deepcopy(proposal["template"]["selection"])
         mappings = []
         for row in selection["bindings"]:
+            if row["id"] == "remote-fault-history":
+                row["selectors"] = [s for s in row["selectors"] if s["kind"] == "sqlite"]
             if row["id"] == "worktrees":
                 row["selectors"] = [dict(id="kindle", path="/repos/kindle-postbox", kind="git-worktree")]
             if row["id"] in ("worktrees", "kindle-state"):
