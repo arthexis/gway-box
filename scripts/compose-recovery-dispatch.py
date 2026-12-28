@@ -484,7 +484,7 @@ def unit_observation(unit, fields):
     import subprocess
     try:
         out = subprocess.check_output(
-            ["/usr/bin/systemctl", "show", unit + ".service", "--no-pager",
+            ["/usr/bin/systemctl", "show", unit if unit.endswith(".timer") else unit + ".service", "--no-pager",
              "--property=" + ",".join(fields)], timeout=5, stderr=subprocess.DEVNULL,
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
     except subprocess.SubprocessError:
@@ -529,6 +529,42 @@ def reports_state():
     return paths[0]
 
 
+def optional_sqlite_absent(directory, path, *, idle):
+    """An empty slot on an observed filesystem, never evidence of a first run."""
+    if not idle():
+        return False
+    def observe():
+        names = directory(str(Path(path).parent).lstrip("/"))
+        stem = Path(path).stem
+        # Include WAL/SHM/journal, alternate suffixes and renamed copies.
+        return not any(name.startswith(stem) for name in names)
+    return observe() and idle() and observe()
+
+
+def forwarder_idle(path):
+    service = unit_observation("ocpp-reports-forwarder",
+                               ("LoadState", "ActiveState", "UnitFileState", "MainPID"))
+    timer = unit_observation("ocpp-reports-forwarder.timer", ("LoadState", "ActiveState"))
+    return (service == dict(LoadState="loaded", ActiveState="inactive",
+                            UnitFileState="disabled", MainPID="0")
+            and timer == dict(LoadState="not-found", ActiveState="inactive")
+            and reports_state() == path)
+
+
+def cursor_disposition(path, directory, probe, omitted, pending, exceptions):
+    key = "reports-cursors"
+    try:
+        cursor = probe(path, "sqlite")
+    except FileNotFoundError:
+        if optional_sqlite_absent(directory, path, idle=lambda: forwarder_idle(path)):
+            omitted[key] = "disabled-forwarder-no-local-state"
+            exceptions[key] = "continuity-unknown-review-before-forwarding"
+        else:
+            pending[key] = "forwarder-cursor-absent-history-unknown"
+        return None
+    return "paired-cursor-review", [cursor]
+
+
 def reconcile_local(root, draft):
     """Derive an in-memory typed plan. Never promote a historical binding or authorize a write."""
     fleet = load("recovery-fleet")
@@ -537,7 +573,7 @@ def reconcile_local(root, draft):
     require(draft["requested_scope"] == "full-system-complete-kindle-archive-only")
     observed = draft["comparison"]["resources"]
     rows = draft["node_profile_candidate"]["resources"]
-    candidates, omitted, pending = {}, {}, {}
+    candidates, omitted, pending, exceptions = {}, {}, {}, {}
     inventory_rows = {r["id"]: r for r in inventory["resources"]}
     require(set(inventory_rows) == set(observed) == installed.PILOT_RESOURCES)
     base = os.open(root, discovery.DIRECTORY)
@@ -710,13 +746,7 @@ def reconcile_local(root, draft):
             require(source["inode"] == inode)
             return "native-sqlite", [source]
         if key == "reports-cursors" and root == Path("/"):
-            path = reports_state()
-            try:
-                cursor = probe(path, "sqlite")
-            except FileNotFoundError:
-                pending[key] = "forwarder-cursor-absent-history-unknown"
-                return
-            return "paired-cursor-review", [cursor]
+            return cursor_disposition(reports_state(), directory_names, probe, omitted, pending, exceptions)
         if key == "arthexis-state":
             if choice("arthexis-app") in ("exclude", "regenerable"):
                 return
@@ -776,7 +806,7 @@ def reconcile_local(root, draft):
         native = runtime.assembly.base_capture.selected_databases(sqlite_rows)
         require(len(native) == len(set(native)) == len(sqlite_rows))
         return dict(candidates=candidates, omitted=omitted, pending=pending,
-                    native_sqlite=native, dispatch_created=False, admitted=False)
+                    native_sqlite=native, exceptions=exceptions, dispatch_created=False, admitted=False)
     finally:
         os.close(base)
 
@@ -786,6 +816,7 @@ def public_plan(root, draft):
     result = dict(candidates={k: v["method"] for k, v in plan["candidates"].items()},
                   pending=plan["pending"], omitted=plan["omitted"])
     result["counts"] = {k: len(v) for k, v in result.items()}
+    result["restore_exceptions"] = plan["exceptions"]
     return result
 
 
