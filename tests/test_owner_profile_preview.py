@@ -895,6 +895,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual(refused.exception.counts["linked-fifo"], 2)
             (persistent/"linked-fifo").unlink()
             (persistent/"persistent-fifo").chmod(0o640)
+            os.mkfifo(persistent/".lgd-nfy0")
+            (persistent/".lgd-nfy1").write_bytes(b"ordinary name collision")
             endpoint = stack.enter_context(socket(AF_UNIX, SOCK_STREAM))
             persistent_fd = os.open(persistent, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -914,11 +916,13 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual((dest/"root/var/tmp/retained").read_bytes(), b"persistent")
             self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
                              {"volatile_contents_excluded":["/tmp/*"], "sockets_omitted":1,
-                              "fifos_recreated":1,"runtime_ipc_excluded":[]})
+                              "fifos_recreated":1,"runtime_fifos_omitted":1,"runtime_ipc_excluded":[]})
             copied_fifo = (dest/"root/var/tmp/persistent-fifo").lstat()
             self.assertTrue(__import__("stat").S_ISFIFO(copied_fifo.st_mode))
             self.assertEqual(copied_fifo.st_mode & 0o777, 0o640)
             self.assertFalse((dest/"root/var/tmp/runtime-socket").exists())
+            self.assertFalse((dest/"root/var/tmp/.lgd-nfy0").exists())
+            self.assertEqual((dest/"root/var/tmp/.lgd-nfy1").read_bytes(), b"ordinary name collision")
             self.assertEqual(result["status"], "base-generated")
             self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
             self.assertIn("continuity-unknown-review-before-forwarding",

@@ -813,8 +813,12 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                                     "fifo" if stat.S_ISFIFO(info.st_mode) else "device")
                             if not archive_only or src != source_root:
                                 raise Deferred("unclassified base " + kind)
-                            if kind == "fifo" and info.st_nlink != 1:
-                                kind = "linked-fifo"
+                            if kind == "fifo":
+                                if info.st_nlink != 1:
+                                    kind = "linked-fifo"
+                                elif re.fullmatch(r"\.lgd-nfy[0-9]+", rel.name):
+                                    # lgpio creates these notification endpoints in its working directory.
+                                    kind = "runtime-fifo"
                             require(len(specials) < MAX_ITEMS, "archive special object inventory exceeded")
                             specials[rel] = kind, info
                             continue
@@ -840,7 +844,7 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                 os.close(fd)
     scan_specials(source_root)
     counts = {kind: sum(row[0] == kind for row in specials.values())
-              for kind in ("socket", "fifo", "device", "linked-fifo")}
+              for kind in ("socket", "fifo", "runtime-fifo", "device", "linked-fifo")}
     if counts["device"] or counts["linked-fifo"]:
         raise UnsupportedArchiveSpecials(counts)
     root_excluded.update(map(str, specials))
@@ -877,7 +881,7 @@ def _same_special(source, relative, kind, original):
     try:
         current = item.lstat()
     except FileNotFoundError:
-        require(kind == "socket", "archive fifo changed")
+        require(kind in ("socket", "runtime-fifo"), "archive fifo changed")
         return False
     require(os.path.samestat(original, current) and current.st_mode == original.st_mode
             and current.st_uid == original.st_uid and current.st_gid == original.st_gid,
@@ -888,6 +892,7 @@ def _same_special(source, relative, kind, original):
 def archive_manifest(spec, counts):
     return dict(volatile_contents_excluded=ARCHIVE_VOLATILE,
                 sockets_omitted=counts["socket"], fifos_recreated=counts["fifo"],
+                runtime_fifos_omitted=counts["runtime-fifo"],
                 runtime_ipc_excluded=spec["runtime_ipc"])
 
 
@@ -908,10 +913,11 @@ def _archive_generated_exclusions(source_root):
             if name == ARCHIVE_MANIFEST and raw != content:
                 prior = json.loads(raw)
                 require(type(prior) is dict and set(prior) == {
-                    "volatile_contents_excluded", "sockets_omitted", "fifos_recreated", "runtime_ipc_excluded"}
+                    "volatile_contents_excluded", "sockets_omitted", "fifos_recreated",
+                    "runtime_fifos_omitted", "runtime_ipc_excluded"}
                     and prior["volatile_contents_excluded"] == ARCHIVE_VOLATILE
                     and all(type(prior[k]) is int and 0 <= prior[k] <= MAX_ITEMS
-                            for k in ("sockets_omitted", "fifos_recreated"))
+                            for k in ("sockets_omitted", "fifos_recreated", "runtime_fifos_omitted"))
                     and type(prior["runtime_ipc_excluded"]) is list
                     and len(prior["runtime_ipc_excluded"]) <= MAX_ITEMS,
                     "unknown prior archive artifact")
@@ -1127,7 +1133,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     if archive_only:
         for relative, (kind, original) in sorted(specials.items()):
             _check(guard, deadline)
-            if not _same_special(source_root, relative, kind, original) or kind == "socket":
+            if not _same_special(source_root, relative, kind, original) or kind in ("socket", "runtime-fifo"):
                 continue
             target = root / relative
             require(target.parent.resolve(strict=True) == target.parent, "archive special parent changed")

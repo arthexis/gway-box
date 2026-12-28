@@ -1779,7 +1779,7 @@ def _reason(exc):
         counts = exc.counts
         return ("installed-recovery-base-unsupported-device-" + str(counts["device"]) +
                 "-linked-fifo-" + str(counts["linked-fifo"]) + "-socket-" + str(counts["socket"]) +
-                "-fifo-" + str(counts["fifo"]))
+                "-fifo-" + str(counts["fifo"]) + "-runtime-fifo-" + str(counts["runtime-fifo"]))
     bridge = coordinator.bridge
     if (type(exc) is bridge.OwnerFailure and len(exc.args) == 2
             and all(type(value) is str for value in exc.args)
@@ -2523,9 +2523,7 @@ def _archive_layout(proposal, policy, enrollment, review):
     projection = _archive_projection()
     usage = projection["root"]
     exclusions = sorted(str(p) for p in selected.reviewed_exclusions(policy))
-    # The dedicated 001 profile declares lgpio's notification endpoint.
-    # verify_ipc refuses this disposition if the path becomes durable data.
-    settings = dict(mutable_files=[], runtime_ipc=["/home/arthe/.lgd-nfy0"], swap=_archive_swap(), retries=3,
+    settings = dict(mutable_files=[], runtime_ipc=[], swap=_archive_swap(), retries=3,
                     max_bytes=usage["bytes"] + max(2**30, usage["bytes"]//8),
                     max_inodes=usage["entries"] + max(65536, usage["entries"]//8))
     spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
