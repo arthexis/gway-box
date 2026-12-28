@@ -8,6 +8,7 @@ Type=oneshot
 User=root
 Group=root
 UMask=0077
+PrivateMounts=yes
 StateDirectory=gway-box-owner-once
 StateDirectoryMode=0700
 ExecStart=/usr/bin/python3 -IB /opt/gway-box/scripts/recovery-installed.py --owner-once
