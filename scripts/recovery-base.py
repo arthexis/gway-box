@@ -31,6 +31,8 @@ ARCHIVE_STATE_EXCLUSIONS = frozenset({
     "var/lib/gway-box-opportunities/owner-001-start.json",
 })
 ARCHIVE_VOLATILE = ["/tmp/*"]
+ARCHIVE_MANIFEST = "etc/gway-box/archive-manifest.json"
+ARCHIVE_MANIFEST_BYTES = b'{"volatile_contents_excluded": ["/tmp/*"]}\n'
 
 
 class Deferred(ValueError):
@@ -849,6 +851,23 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
     return native, total, vanished, scan_specials, sqlite_header
 
 
+def _archive_generated_exclusions(source_root):
+    # An activated archive can retain these generated files. Replace only
+    # recognized bytes and keep the previous copy and its receipt intact.
+    generated = {ARCHIVE_MANIFEST: ARCHIVE_MANIFEST_BYTES,
+                 "etc/systemd/system/" + ARCHIVE_TARGET: ARCHIVE_UNIT}
+    exclusions = set(ARCHIVE_STATE_EXCLUSIONS)
+    for name, content in generated.items():
+        original = source_root / name
+        if os.path.lexists(original):
+            info = original.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_size == len(content)
+                    and original.resolve(strict=True) == original
+                    and original.read_bytes() == content, "unknown prior archive artifact")
+            exclusions.add(name)
+    return exclusions
+
+
 def prepare_archive_source(spec, *, source_root, source_firmware, parent, exclusions, guard, deadline):
     """Run the real archive source discovery before entering writable custody."""
     validate(spec)
@@ -861,7 +880,7 @@ def prepare_archive_source(spec, *, source_root, source_firmware, parent, exclus
     if os.path.lexists(tmp):
         require(stat.S_ISDIR(tmp.lstat().st_mode), "archive temporary directory is not a directory")
     omit, _, disposables = capture_filters(spec, source_root, parent, exclusions, (), ())
-    omit.update(ARCHIVE_STATE_EXCLUSIONS)
+    omit.update(_archive_generated_exclusions(source_root))
     return _discover_base(spec, source_root, omit, disposables, (), (), guard, deadline, True, True), omit
 
 
@@ -899,7 +918,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     root_excluded, firmware_excluded, disposables = capture_filters(
         spec, source_root, parent, exclusions, mappings, selected_sqlite)
     if archive_only:
-        root_excluded.update(ARCHIVE_STATE_EXCLUSIONS)
+        root_excluded.update(_archive_generated_exclusions(source_root))
     if source_plan is None:
         source_plan = _discover_base(spec, source_root, root_excluded, disposables, mappings,
                                      selected_sqlite, guard, deadline, on_target, archive_only), root_excluded
@@ -1064,11 +1083,13 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require((firmware/"config.txt").read_bytes() == (source_firmware/"config.txt").read_bytes(),
                     "archive command changed")
             _archive_write(unit, ARCHIVE_UNIT)
-            manifest = root / "etc/gway-box/archive-manifest.json"
+            manifest = root / ARCHIVE_MANIFEST
             manifest.parent.mkdir(mode=0o755, exist_ok=True)
-            _archive_write(manifest, (json.dumps({"volatile_contents_excluded": ARCHIVE_VOLATILE}) + "\n").encode())
+            _archive_write(manifest, ARCHIVE_MANIFEST_BYTES)
             for name in ("gway-box-backup.timer", "gway-001-recovery-backup.timer"):
                 timer = unit.parent / name
+                if timer.is_symlink() and os.readlink(timer) == "/dev/null":
+                    continue
                 if os.path.lexists(timer):
                     previous = timer.with_name(name + ".saved")
                     require((timer.is_symlink() or stat.S_ISREG(timer.lstat().st_mode))

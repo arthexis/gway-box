@@ -930,6 +930,14 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     self.assertEqual(db.execute("SELECT n FROM data").fetchone(), (37,))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+            # Simulate the source of a second archive after activation has
+            # restored the normal command line but kept the generated files.
+            (source/base.ARCHIVE_MANIFEST).write_bytes((dest/"root"/base.ARCHIVE_MANIFEST).read_bytes())
+            unit = base.ARCHIVE_TARGET
+            (source/"etc/systemd/system"/unit).write_bytes((dest/"root/etc/systemd/system"/unit).read_bytes())
+            historical = source/"etc/systemd/system/gway-box-backup.timer"
+            historical.rename(historical.with_name(historical.name + ".saved"))
+            historical.symlink_to("/dev/null")
             # Drive the installed service entrypoint with disposable directories.
             # Only hardware, live credentials, clock window and source locations
             # are substituted. Exercise the real grant, intent and terminal receipt.
@@ -1009,6 +1017,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mounted.prepare_disposable.assert_not_called()
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(receiver.pilot_main(),0,output.getvalue())
+            self.assertEqual((trial/"root"/base.ARCHIVE_MANIFEST).read_bytes(), base.ARCHIVE_MANIFEST_BYTES)
+            self.assertEqual((trial/"root/etc/systemd/system"/unit).read_bytes(), base.ARCHIVE_UNIT)
+            self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer.saved").read_bytes(), b"fixture")
+            self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer").readlink(), Path("/dev/null"))
             terminal=json.loads((state/"terminal.json").read_bytes())
             self.assertEqual(terminal["status"],"pending-boot")
             self.assertEqual(terminal["restore_exceptions"],card.REPORTS_WARNING)
