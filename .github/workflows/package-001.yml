@@ -1,0 +1,76 @@
+name: Package inert 001 proposal
+on:
+  pull_request:
+    paths:
+      - packaging/provision-001.py.in
+      - packaging/package-001.py
+      - .github/workflows/package-001.yml
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reproduce and compare against both Git trees
+        run: |
+          set -eu
+          python3 -IBS packaging/build-owner-proposal.py > candidate.tar
+          python3 -IBS packaging/package-001.py
+          cp candidate.tar dist/
+          sha256sum dist/* > hashes
+          python3 -IBS packaging/build-owner-proposal.py > candidate.tar
+          cmp candidate.tar dist/candidate.tar
+          python3 -IBS packaging/package-001.py
+          sha256sum -c hashes
+          cat hashes
+          systemd-analyze verify packaging/gway-box-owner-proposal.service
+      - name: Test only in simulated filesystem
+        run: |
+          python3 -IBS - <<'PY'
+          import os, pathlib, tempfile, socket, runpy
+          from unittest.mock import patch
+          ns = runpy.run_path("dist/provision-001.py")
+          def refused():
+              try:
+                  ns["provision"]()
+              except (ValueError, OSError):
+                  return
+              raise AssertionError()
+          with tempfile.TemporaryDirectory() as tmp:
+              # Redirect all absolute paths before simulating metadata.
+              P = pathlib.Path
+              def local(s):
+                  return P(tmp + str(s)) if str(s).startswith("/") else P(s)
+              f = ns["provision"].__globals__
+              f["Path"] = local
+              for d in ("/opt/gway-box-owner", "/etc/gway-box", "/etc/systemd/system"):
+                  local(d).mkdir(parents=True)
+              original = P.lstat
+              def meta(p):
+                  s = original(p)
+                  return os.stat_result((s.st_mode & ~0o022 if p == P("/tmp") else s.st_mode,
+                      s.st_ino,s.st_dev,s.st_nlink,0,0,*s[6:]))
+              with patch.object(P,"lstat",meta), patch.object(os,"geteuid",return_value=0), patch.object(os,"getegid",return_value=0):
+                  refused()
+                  with patch.object(socket,"gethostname",return_value="gway-001"):
+                      ns["provision"]()
+                      ns["provision"]()
+                      disabled = local("/opt/gway-box-owner/disabled")
+                      disabled.touch()
+                      refused()
+                      disabled.unlink()
+                      marker = local("/etc/gway-box/owner-proposal-approval.json")
+                      marker.unlink()
+                      refused()
+                      assert not marker.exists()
+                      assert not local("/var").exists()
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: box-001-proposal-177
+          path: dist/
+          if-no-files-found: error

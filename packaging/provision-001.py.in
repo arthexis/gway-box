@@ -1,0 +1,106 @@
+"""Local administrator only. Authenticate this whole file before invocation."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+import zlib
+
+REV = "17ee6ac11ca04ef5b1df1289f936b7814d130471"
+UNIT = "gway-box-owner-proposal.service"
+OP = "stage-001-owner-proposal-v1"
+DATA = None
+PIN = None
+
+
+def check(ok):
+    if not ok:
+        raise ValueError("refused")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def directory(path):
+    for item in (*reversed(path.parents), path):
+        s = item.lstat()
+        check(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022)
+
+
+def verify(path, content, mode):
+    directory(path.parent)
+    s = path.lstat()
+    check(stat.S_ISREG(s.st_mode) and s.st_uid == s.st_gid == 0 and s.st_nlink == 1
+          and stat.S_IMODE(s.st_mode) == mode and s.st_size == len(content))
+    check(path.read_bytes() == content)
+
+
+def publish(path, content, mode):
+    with path.open("xb") as f:
+        f.write(content)
+        f.flush()
+        os.fchmod(f.fileno(), mode)
+        os.fsync(f.fileno())
+    verify(path, content, mode)
+
+
+def provision():
+    check(sys.argv[1:] == [] and sys.flags.isolated and sys.flags.no_site)
+    check(os.geteuid() == os.getegid() == 0 and socket.gethostname() == "gway-001")
+    raw = zlib.decompress(base64.b64decode(DATA, validate=True))
+    check(digest(raw) == PIN)
+    files = {k: base64.b64decode(v, validate=True) for k, v in json.loads(raw).items()}
+    unit = files.pop(UNIT)
+    check(len(files) == 57 and all(not Path(k).is_absolute() and ".." not in Path(k).parts
+          and (k == "proposal.py" or k.startswith("source/")) for k in files))
+    approval = (json.dumps(dict(operation=OP, node="gway-001", revision=REV,
+                     adapter_sha256=digest(files["proposal.py"])), sort_keys=True) + "\n").encode()
+    base = Path("/opt/gway-box-owner-review")
+    root = base / REV
+    marker = Path("/etc/gway-box/owner-proposal-approval.json")
+    service = Path("/etc/systemd/system") / UNIT
+    disabled = Path("/opt/gway-box-owner/disabled")
+    for d in (base.parent, service.parent, marker.parent, disabled.parent):
+        directory(d)
+    check(not os.path.lexists(disabled))
+    for parent in (service.parent, Path("/run/systemd/system"), Path("/usr/lib/systemd/system")):
+        if parent != service.parent:
+            check(not os.path.lexists(parent / UNIT))
+        for prefix in ("service", "gway-.service", "gway-box-.service", "gway-box-owner-.service", UNIT):
+            check(not os.path.lexists(parent / (prefix + ".d")))
+        check(not list(parent.glob("*/" + UNIT)))
+    # No repair of revoked, partial or modified installations.
+    new = not any(os.path.lexists(p) for p in (base, service, marker))
+    dirs = {p for k in files for p in Path(k).parents}
+    if new:
+        os.umask(0o077)
+        base.mkdir()
+        root.mkdir()
+        for d in sorted(dirs - {Path(".")}, key=lambda p: len(p.parts)):
+            (root / d).mkdir()
+        for k, data in files.items():
+            publish(root / k, data, 0o644)
+        publish(service, unit, 0o644)
+    for d in dirs:
+        directory(root / d)
+        check({p.name for p in (root / d).iterdir()} ==
+              {p.name for p in dirs | set(map(Path, files)) if p != Path(".") and p.parent == d})
+    for k, data in files.items():
+        verify(root / k, data, 0o644)
+    verify(service, unit, 0o644)
+    check(not os.path.lexists(disabled))
+    if new:
+        publish(marker, approval, 0o600)
+    verify(marker, approval, 0o600)
+    print(OP, "installed" if new else "unchanged", PIN, "activation=false")
+
+
+if __name__ == "__main__":
+    try:
+        provision()
+    except Exception:
+        sys.exit("Provisioning refused or incomplete. Inspect locally. No start requested.")
