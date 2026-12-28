@@ -79,8 +79,9 @@ class ComposeTests(unittest.TestCase):
         with closing(sqlite3.connect((image/"root/var/lib/reports/warehouse.db").as_uri()+"?mode=ro",
                                      uri=True)) as db:
             self.assertEqual(db.execute("SELECT n FROM events").fetchone(), (17,))
+        self.assertEqual(rows, c.writer_layout(inventory, selection, []))
         with self.assertRaises(ValueError):
-            c.writer_layout(inventory, selection, [])
+            c.writer_layout(inventory, selection, [dict(boot[0], volume="root")])
         wrong = copy.deepcopy(rows)
         wrong[-1]["destination"] = "etc/shadow"
         with self.assertRaises(ValueError):

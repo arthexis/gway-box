@@ -314,7 +314,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             private = composer.reconcile_local(self.root, json.loads(original))
             self.assertEqual(private["native_sqlite"], ("/" + str(db.relative_to(self.root)),))
             self.assertFalse(private["dispatch_created"] or private["admitted"])
-            self.assertEqual(private["candidates"]["boot-root"]["sources"][0]["path"], "/")
+            self.assertIn("boot-root", private["pending"])
             restored = self.root / "snapshot.sqlite"
             composer.runtime.assembly.base_capture._sqlite(
                 self.root / private["native_sqlite"][0].lstrip("/"), restored,
@@ -510,6 +510,39 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         target.write_bytes(composer.private.encode_private(old))
         self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
 
+    def test_system_mounts_match_only_exact_devices(self):
+        import os
+        mounts = ("22 1 179:2 / / rw - ext4 /dev/mmcblk0p2 rw\n"
+                  "23 22 179:1 / /boot/firmware rw - vfat /dev/mmcblk0p1 rw\n")
+        table = "PARTUUID=abcd-02 / ext4 defaults 0 1\nUUID=CAFE-1234 /boot/firmware vfat defaults 0 2\n"
+        devices = {"/dev/disk/by-partuuid/abcd-02": os.makedev(179,2),
+                   "/dev/disk/by-uuid/CAFE-1234": os.makedev(179,1)}
+        self.assertEqual(composer.boot_devices(mounts, table, devices.get)["/"], os.makedev(179,2))
+        for bad in (mounts+mounts, mounts.replace("179:1", "8:1"), mounts.replace("vfat","ext4"),
+                    mounts.replace("/ /boot/", "/bind /boot/")):
+            with self.assertRaises(ValueError):
+                composer.boot_devices(bad, table, devices.get)
+        with self.assertRaises(ValueError):
+            composer.boot_devices(mounts, table.replace("abcd-02","abcd-01"), devices.get)
+
+    def test_identity_metadata_only_no_external_links(self):
+        etc = self.root/"etc"
+        (etc/"hosts").write_text("fixture")
+        for path in ("ssh/host_key", "ssl/private/test.key", "NetworkManager/system-connections/test"):
+            item = etc/path
+            item.parent.mkdir(parents=True)
+            item.write_text("synthetic")
+            item.chmod(0o600)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError), \
+                patch.object(Path, "read_text", side_effect=AssertionError):
+            method, sources = composer.system_sources(self.root, "node-identity")
+        self.assertEqual(method, "system-snapshot")
+        self.assertEqual(len(sources), 6)
+        self.assertNotIn("synthetic", json.dumps(sources))
+        (etc/"ssh/alias").symlink_to(etc/"hostname")
+        with self.assertRaises(ValueError):
+            composer.system_sources(self.root, "node-identity")
+
     def test_effective_plan_no_phantom_destinations_or_approval(self):
         import copy
         self.owner_inputs()
@@ -524,7 +557,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             candidates[key] = dict(method="retain-in-system-base",
                                    sources=[source("/lab/"+key, "directory", i)])
         candidates.update({
-            "boot-root":dict(method="system-base", sources=[source("/", "system-root", 1)]),
+            "boot-root":dict(method="system-snapshot", sources=[source("/boot/firmware/test.dtb", "file", 1)]),
+            "node-identity":dict(method="system-snapshot", sources=[source("/etc/hostname", "file", 8)]),
             "worktrees":dict(method="repository-parent", sources=[source("/repos", "directory", 2)]),
             "kindle-state":dict(method="archive-only", sources=[
                 source("/repos/kindle-postbox/state", "directory", 3),
@@ -558,8 +592,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             if row["id"] == "kindle-state":
                 row.update(owner="kindle-postbox", method="owner-contract", kindle_disposition="archive-only-v1")
             for source in row["selectors"]:
-                mappings.append(dict(resource=row["id"], source=source["id"], volume="root",
-                                     destination=source["path"].lstrip("/")))
+                fw = row["id"] == "boot-root"
+                mappings.append(dict(resource=row["id"], source=source["id"], volume="firmware" if fw else "root",
+                                     destination=Path(source["path"]).name if fw else source["path"].lstrip("/")))
         bundle = dict(selection=selection, approval=dict(inventory_review_sha256=box.digest(proposal),
                       selection_sha256=box.digest(selection)), plan=dict(
                       base_capture=dict(strategy="local-system-v1"), mappings=mappings))

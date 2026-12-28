@@ -318,14 +318,17 @@ def writer_layout(inventory, selection, supplied):
                 and not any(s["kind"] in ("repository-parent", "discovery-root") for s in sources))
         rows = pending.get(key, [])
         archive = key == "kindle-state" and binding.get("kindle_disposition") == "archive-only-v1"
-        if key != "boot-root" and (selected._native(binding) or archive):
+        system = key in ("boot-root", "node-identity") and all(s["kind"] == "file" for s in sources)
+        if system or (key != "boot-root" and (selected._native(binding) or archive)):
             expected = []
             for source in sources:
                 path = selected.selection_module.absolute_selector(source["path"])
                 if archive:
                     require(source["id"] == path.name and path.name in ("state", "devices"))
+                fw = key == "boot-root" and path.parent == Path("/boot/firmware")
                 expected.append(dict(group=groups[key], resource=key, source=source["id"],
-                                     volume="root", destination=path.relative_to("/").as_posix()))
+                                     volume="firmware" if fw else "root",
+                                     destination=path.name if fw else path.relative_to("/").as_posix()))
             require(not rows or rows == expected)
             rows = expected
         require(rows)
@@ -630,6 +633,120 @@ def cursor_disposition(path, directory, probe, omitted, pending, exceptions):
     return "paired-cursor-review", [cursor]
 
 
+def boot_devices(mountinfo, fstab, resolve):
+    """Match the two base-writer mountpoints to fstab by block device."""
+    wanted = {"/": "ext4", "/boot/firmware": "vfat"}
+    mounted, declared = {}, {}
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        require(len(fields) >= 10 and "-" in fields)
+        name = fields[4]
+        if name not in wanted:
+            continue
+        require(name not in mounted and fields[3] == "/" and
+                fields[fields.index("-")+1:][:1] == [wanted[name]])
+        require(re.fullmatch(r"[0-9]+:[0-9]+", fields[2]))
+        mounted[name] = os.makedev(*map(int, fields[2].split(":")))
+    for line in fstab.splitlines():
+        fields = line.partition("#")[0].split()
+        if len(fields) < 2 or fields[1] not in wanted:
+            continue
+        key = fields[1]
+        require(len(fields) == 6 and key not in declared and fields[2] == wanted[key]
+                and re.fullmatch(r"(PARTUUID|UUID)=[a-fA-F0-9-]+", fields[0]))
+        kind, value = fields[0].split("=")
+        declared[key] = resolve("/dev/disk/by-" + kind.lower() + "/" + value)
+    require(set(mounted) == set(wanted) and len(set(mounted.values())) == 2 and mounted == declared)
+    return mounted
+
+
+def system_sources(root, key):
+    """Only metadata leaves the descriptor walk. Boot rewrites remain base-owned."""
+    def resolve(name):
+        meta = os.stat(name)
+        require(stat.S_ISBLK(meta.st_mode))
+        return meta.st_rdev
+
+    admin = os.geteuid()
+    rootdev = root.stat().st_dev
+    found = []
+    def trusted(path, device, directory=False):
+        require(path.resolve(strict=True) == path)
+        info = path.lstat()
+        require(info.st_dev == device and info.st_uid == admin and not info.st_mode & 0o022)
+        if directory:
+            require(stat.S_ISDIR(info.st_mode))
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 64*1024*1024)
+        return info
+
+    def add(path, device):
+        info = trusted(path, device)
+        name = "/" + path.relative_to(root).as_posix()
+        selected.selection_module.absolute_selector(name)
+        require(len(found) < 512)
+        found.append(dict(path=name, kind="file", device=device, inode=info.st_ino))
+
+    def scan(directory, device, suffix=None, depth=0):
+        require(depth <= 8)
+        before = trusted(directory, device, True)
+        with os.scandir(directory) as entries:
+            names = []
+            for entry in entries:
+                require(len(names) < 512)
+                names.append(entry.name)
+        for name in sorted(names):
+            path = directory/name
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            if suffix is None and stat.S_ISDIR(path.lstat().st_mode):
+                scan(path, device, depth=depth+1)
+            else:
+                add(path, device)
+        after = trusted(directory, device, True)
+        require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns)
+
+    trusted(root/"etc", rootdev, True)
+    if key == "node-identity":
+        for name in ("machine-id", "hostname", "hosts"):
+            add(root/"etc"/name, rootdev)
+        # Other paths (including distribution CA symlink forests) stay in
+        # the normal system base, without following their links here.
+        for name in ("ssh", "NetworkManager/system-connections", "systemd/network",
+                     "wireguard", "netplan", "wpa_supplicant", "ssl/private",
+                     "openvpn", "ipsec.d/private"):
+            path = root/"etc"/name
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            scan(path, rootdev)
+        return "system-snapshot", found
+
+    require(key == "boot-root")
+    table = root/"etc/fstab"
+    info = trusted(table, rootdev)
+    require(info.st_size <= 65536)
+    with os.fdopen(os.open(table, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        require(os.path.samestat(os.fstat(stream.fileno()), info))
+        raw = stream.read(65537)
+        require(len(raw) == info.st_size and os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns)
+    require(root == Path("/"))
+    mounts = boot_devices(Path("/proc/self/mountinfo").read_text(), raw.decode(), resolve)
+    firmware = root/"boot/firmware"
+    device = mounts["/boot/firmware"]
+    require(mounts["/"] == rootdev and firmware.stat().st_dev == device)
+    trusted(firmware, device, True)
+    for name in ("cmdline.txt", "config.txt"):
+        require(trusted(firmware/name, device).st_size > 0)
+    # Only concrete device trees are restored as firmware overlays.
+    # fstab, cmdline, kernel, config and remaining files use the base writer.
+    scan(firmware, device, ".dtb")
+    require(found)
+    add(root/"etc/debian_version", rootdev)
+    return "system-snapshot", found
+
+
 def reconcile_local(root, draft):
     """Derive an in-memory typed plan. Never promote a historical binding or authorize a write."""
     fleet = load("recovery-fleet")
@@ -779,12 +896,8 @@ def reconcile_local(root, draft):
         # Only exact public scope declarations can be checked here. Neither
         # historical selectors nor an amendment can supply a probe path.
         scope = row["scope"].split(";", 1)[0]
-        if key == "boot-root":
-            probe("/etc/machine-id", "file")
-            info = os.fstat(base)
-            return "system-base", [dict(path="/", kind="system-root", device=dev, inode=info.st_ino)]
-        if key == "node-identity":
-            return "identity-partial", [probe("/etc/machine-id", "file"), probe("/etc/hostname", "file")]
+        if key in ("boot-root", "node-identity"):
+            return system_sources(root, key)
         if key == "postgres" and choice(key) != "include" and client_only():
             omitted[key] = "debian-local-cluster-not-applicable"
             return
@@ -911,7 +1024,7 @@ def dispatch_proposal(draft, local):
         require(omitted["reports-cursors"] == "disabled-forwarder-no-local-state"
                 and local["exceptions"] == limits["restore_exceptions"])
     require(include["reports-warehouse"]["method"] == "native-sqlite")
-    require(include["boot-root"]["method"] == "system-base")
+    require(all(include[k]["method"] == "system-snapshot" for k in ("boot-root", "node-identity")))
     require(include["kindle-state"]["method"] == "archive-only")
     work, = include["worktrees"]["sources"]
     require(work["kind"] == "directory")
@@ -932,22 +1045,22 @@ def dispatch_proposal(draft, local):
             ident = (source["device"], source["inode"])
             require(ident not in seen)
             seen.add(ident)
-            if key == "boot-root":
-                require(name == "/" and source["kind"] == "system-root")
-                # The root and boot volume are the base itself, never an overlay.
-                selectors.append(dict(source, id="system"))
-                continue
             path = runtime.assembly.base_capture.path(name)
+            if key in ("boot-root", "node-identity"):
+                require(source["kind"] == "file")
+                selected.selection_module.absolute_selector(name)
             part = path.name if key == "kindle-state" else "part-" + str(len(selectors))
             selectors.append(dict(source, id=part))
             if source["kind"] == "sqlite":
                 native.append(name)
+            fw = key == "boot-root" and path.parent == Path("/boot/firmware")
             mappings.append(dict(group=group[key], resource=key, source=part,
-                                 volume="root", destination=path.relative_to("/").as_posix()))
+                                 volume="firmware" if fw else "root",
+                                 destination=path.name if fw else path.relative_to("/").as_posix()))
         bindings.append(dict(id=key, method=item["method"], selectors=selectors))
     require(sorted(native) == sorted(local["native_sqlite"]))
-    require({row["resource"] for row in mappings} == set(include) - {"boot-root"})
-    require(len({row["destination"] for row in mappings}) == len(mappings))
+    require({row["resource"] for row in mappings} == set(include))
+    require(len({(row["volume"], row["destination"]) for row in mappings}) == len(mappings))
     selection = dict(box_id=BOX, inventory_sha256=digest(inventory),
                      dependencies_sha256=digest(graph), scope=draft["requested_scope"],
                      bindings=bindings, omitted=omitted, kindle_disposition="archive-only-v1")

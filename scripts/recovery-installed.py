@@ -1984,13 +1984,14 @@ def _match_distribution(proposal, bundle):
     check(set(row["resource"] for row in mappings) == set(actual))
     for row in mappings:
         key = row["resource"]
-        if key == "boot-root":
-            continue
         options = actual[key]["selectors"]
         source = [s for s in options if s["id"] == row["source"]
                   or row["source"] == "." and len(options) == 1]
-        check(len(source) == 1 and row["volume"] == "root"
-              and "/" + row["destination"] == source[0]["path"])
+        check(len(source) == 1)
+        path = Path(source[0]["path"])
+        fw = key == "boot-root" and path.parent == Path("/boot/firmware")
+        check(row["volume"] == ("firmware" if fw else "root")
+              and row["destination"] == (path.name if fw else str(path.relative_to("/"))))
     layout = {(row["resource"], row["source"]): row for row in plan["source_layout"]}
     check(len(layout) == len(plan["source_layout"]))
     databases = []
@@ -2000,11 +2001,14 @@ def _match_distribution(proposal, bundle):
         bound = {s["path"]: s for s in actual[key]["selectors"]}
         check(len(observed) == len(sources) > 0 and len(bound) == len(actual[key]["selectors"]) > 0)
         for source in sources:
-            if source["kind"] == "system-root":
-                check(key == "boot-root" and source["path"] == "/")
-                continue
             row = layout.pop((key, source["id"]))
-            check(row["volume"] == "root" and "/" + row["destination"] == source["path"])
+            path = Path(source["path"])
+            if key in ("boot-root", "node-identity"):
+                check(item["method"] == "system-snapshot" and source["kind"] == "file"
+                      and path != Path("/") and bound.get(source["path"], {}).get("kind") == "file")
+            fw = key == "boot-root" and path.parent == Path("/boot/firmware")
+            check(row["volume"] == ("firmware" if fw else "root")
+                  and row["destination"] == (path.name if fw else str(path.relative_to("/"))))
         if item["method"] in ("repository-parent", "discovery-root"):
             check(len(observed) == 1 and key in {"worktrees", "codex-primary", "codex-agent"})
             parent = Path(next(iter(observed)))
@@ -2017,11 +2021,10 @@ def _match_distribution(proposal, bundle):
             check(item["method"] == "native-sqlite" and set(observed) == {alias, db}
                   and observed[alias]["kind"] == "preserve-link"
                   and observed[db]["kind"] == "sqlite" and set(bound) == {db})
-        elif key != "boot-root":
+        else:
             check(set(observed) == set(bound))
-        if key != "boot-root":
-            check({"/" + row["destination"] for row in mappings if row["resource"] == key}
-                  == set(bound))
+        check({("/boot/firmware/" if row["volume"] == "firmware" else "/") + row["destination"]
+               for row in mappings if row["resource"] == key} == set(bound))
         if item["method"] == "native-sqlite":
             databases.extend(s["path"] for s in sources if s["kind"] == "sqlite")
         if key == "kindle-state":
