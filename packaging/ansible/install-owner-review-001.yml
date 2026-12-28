@@ -45,3 +45,9 @@
       no_log: true
       changed_when: owner_proposal.rc == 0 and (owner_proposal.stdout | from_json).status == 'private-proposal-created'
       when: not ansible_check_mode
+    - name: Report the public coverage of a byte-matched inactive draft
+      ansible.builtin.debug:
+        msg: "BOX_PROPOSAL_COVERAGE {{ (owner_proposal.stdout | from_json).coverage | to_json }}"
+      when:
+        - not ansible_check_mode
+        - (owner_proposal.stdout | from_json).status in ['unchanged', 'private-proposal-created']

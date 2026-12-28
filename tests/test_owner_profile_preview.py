@@ -204,7 +204,9 @@ class OwnerPreview(unittest.TestCase):
         self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
         self.assertEqual(self.snapshot(), after)
         (self.root / "opt/gway-box/owners/components/site.py").write_text("updated")
-        self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
+        drift = composer.stage_owner_review(self.root)
+        self.assertEqual(drift["status"], "owner-review-drift")
+        self.assertNotIn("coverage", drift)
         self.assertEqual(self.snapshot()[target], after[target])
 
     def test_normal_install_preserves_prior_review_and_disabled_state(self):
@@ -262,7 +264,15 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                                      composer.__file__, str(self.root), "--stage-owner-review"],
                                     text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertEqual(json.loads(result.stdout), dict(
+            receipt = json.loads(result.stdout)
+            coverage = receipt.pop("coverage")
+            self.assertEqual(coverage["unresolved"], sorted(composer.installed.PILOT_RESOURCES))
+            self.assertFalse(coverage["candidate_selectors"] or coverage["kindle_pair_candidate"])
+            self.assertFalse(coverage["authenticated"] or coverage["admitted"])
+            self.assertEqual(coverage["additional_count"], 1)
+            for value in ("sha256", "app-data", str(self.root), self.identity, "private-site"):
+                self.assertNotIn(value, result.stdout)
+            self.assertEqual(receipt, dict(
                 status=expected, admitted=False, activation_authorized=False, dispatch_created=False))
             self.assertTrue(target.is_file())
             self.assertFalse(self.grant.exists() or self.profile.exists())
