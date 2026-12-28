@@ -459,6 +459,43 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             service["ActiveState"] = "active"
             self.assertFalse(composer.forwarder_idle(path))
 
+    def test_warehouse_restore_and_closed_receipt_preserve_forwarding_limit(self):
+        import sqlite3
+        import time
+        runtime = composer.runtime
+        card = runtime.card
+        source = self.root/"warehouse.sqlite"
+        cursor = self.root/"forward.sqlite"
+        restored = self.root/"restored.sqlite"
+        with contextlib.closing(sqlite3.connect(source)) as db:
+            db.execute("pragma journal_mode=wal")
+            db.execute("create table sources(source_id text, cursor integer)")
+            db.execute("insert into sources values ('fixture', 17)")
+            db.commit()
+            runtime.assembly.base_capture._sqlite(source, restored, lambda: True, time.monotonic()+20)
+        with contextlib.closing(sqlite3.connect(restored.as_uri()+"?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("select cursor from sources").fetchall(), [(17,)])
+            self.assertEqual(db.execute("select name from sqlite_master where name='forward_cursors'").fetchall(), [])
+        limits = card.recovery_limits({"bindings":[{"id":"reports-warehouse"}]})
+        expected = {"restore_exceptions":{"reports-cursors":"continuity-unknown-review-before-forwarding"}}
+        self.assertEqual(limits, expected)
+        self.assertEqual(card.recovery_limits({"bindings":[]}), {})
+        request = "a"*32
+        attempt = self.root/("attempt-"+request)
+        attempt.mkdir(mode=0o700)
+        outcome = dict(schema_version=2, request_id=request, restore_verified=False, **limits)
+        prepared = "closed-"+runtime.digest(outcome)+".json"
+        runtime.supervisor.write_receipt(attempt, prepared, outcome)
+        result = runtime.publish_closed(attempt, outcome)
+        self.assertEqual(card.read_limits(result), expected)
+        saved = json.loads(card._boot_file(attempt, "copy-status.json"))
+        self.assertEqual(card.read_limits(saved), expected)
+        self.assertEqual(runtime.publish_closed(attempt, outcome), result)
+        with self.assertRaises(card.Deferred):
+            card.read_limits({"restore_exceptions":{"reports-cursors":"cleared"}})
+        self.assertFalse(cursor.exists())
+        self.assertFalse((self.root/"etc/systemd/system").exists())
+
     def test_no_staging_when_preview_requested(self):
         with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()):

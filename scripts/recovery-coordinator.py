@@ -700,7 +700,7 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                          "restore_verified":False,"verified_databases":len(rows)-len(missing),
                          "omitted_databases":len(missing),
                          "blocked":["selected-stage","assembly","verification" if stream else "media","restore"]}
-                return {**summary,"mutable_errors":len(mutable_errors),
+                return {**summary,**card.recovery_limits(selection),"mutable_errors":len(mutable_errors),
                         "pacing_waits":getattr(episode,"pacing_waits",0)}
             if base_result["status"]!="base-generated":
                 raise Deferred("unverified base result")
@@ -946,6 +946,8 @@ def _transaction(*, episode, state, workspace, policy_raw, inventory, dependenci
                 outcome.update(single_reader=True, prior_generation_preserved=False, **replacement)
             if plan["schema_version"]==2:
                 outcome["generation_evidence"]=assembled["generation_evidence"]
+    # Include recovery limits before sealing the receipt, including resumed publication.
+    outcome.update(card.recovery_limits(selection))
     # Not terminal until all held owner boundaries exited normally.
     supervisor.remaining(deadline)
     if datetime.now(timezone.utc)>=closing:
