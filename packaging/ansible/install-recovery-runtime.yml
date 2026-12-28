@@ -40,6 +40,55 @@
         group: "{{ 'root' if (box_timer_install | default(false)) else omit }}"
       loop: [opt/gway-box, opt/gway-box/scripts, opt/gway-box/docs, opt/gway-box/docs/recovery]
       when: not ansible_check_mode
+    - name: Publish the immutable owner adapter before replacing the entrypoint
+      when:
+        - box_001_owner_adapter | default(false) | bool
+        - not ansible_check_mode
+      vars:
+        adapter_sha: "4843ddbfc0af0a69bbed0fa8c71eb32542aa3b4d8e7c391f3711a41890e42d29"
+        adapter_path: "{{ box_timer_prefix }}/opt/gway-box/scripts/group-adapters-{{ adapter_sha }}.py"
+      block:
+        - name: Require the exact enrolled node
+          ansible.builtin.command:
+            argv: [/usr/bin/hostname, -s]
+          changed_when: false
+          register: adapter_host
+        - name: Check the fixed local scope
+          ansible.builtin.assert:
+            that:
+              - adapter_host.stdout == "gway-001"
+              - box_timer_install is sameas true
+              - box_timer_prefix == ''
+              - box_profile_tools is sameas true
+        - name: Inspect existing adapter without following links
+          ansible.builtin.stat:
+            path: "{{ adapter_path }}"
+            follow: false
+            checksum_algorithm: sha256
+          register: adapter_before
+        - name: Refuse drift in a previously published adapter
+          ansible.builtin.assert:
+            that:
+              - not adapter_before.stat.exists or (adapter_before.stat.isreg and adapter_before.stat.nlink == 1 and adapter_before.stat.uid == 0 and adapter_before.stat.gid == 0 and adapter_before.stat.mode == '0644' and adapter_before.stat.checksum == adapter_sha)
+        - name: Install only the reviewed public group adapter
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../../owners/components/group-adapters.py"
+            dest: "{{ adapter_path }}"
+            owner: root
+            group: root
+            mode: '0644'
+            force: false
+          when: not adapter_before.stat.exists
+        - name: Verify publication before replacing any runtime file
+          ansible.builtin.stat:
+            path: "{{ adapter_path }}"
+            follow: false
+            checksum_algorithm: sha256
+          register: adapter_after
+        - name: Require canonical publication
+          ansible.builtin.assert:
+            that:
+              - adapter_after.stat.isreg and adapter_after.stat.nlink == 1 and adapter_after.stat.uid == 0 and adapter_after.stat.gid == 0 and adapter_after.stat.mode == '0644' and adapter_after.stat.checksum == adapter_sha
     - name: Copy the enumerated inactive source closure
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../../{{ item }}"

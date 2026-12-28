@@ -774,6 +774,13 @@ def validate_profiles(bundle, *, runtime, profiles):
         if name=="remote-continuation" and "remote-fault-history" in groups[name]:
             require("remote-fault-history" not in members)
             members={**members,"remote-fault-history":("gway-remote","sqlite")}
+        # The forwarder database is separate from the ingestion cursors
+        # checked by validate and verify_warehouse. Keep both checks intact.
+        if name == "reports-replay" and groups[name] == ("reports-warehouse", "reports-auth"):
+            require("reports-cursors" not in resources and
+                    members.get("reports-cursors") == ("ocpp-reports", "owner-contract") and
+                    groups["charging-recovery"] == ("csms",))
+            members = {k: v for k, v in members.items() if k != "reports-cursors"}
         # Native sound/LCD snapshots have independent owner approval and
         # payload verification. Never let them enter the stable-file projection.
         if name == "system-rebuild":

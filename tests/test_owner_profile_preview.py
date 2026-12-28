@@ -314,7 +314,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             private = composer.reconcile_local(self.root, json.loads(original))
             self.assertEqual(private["native_sqlite"], ("/" + str(db.relative_to(self.root)),))
             self.assertFalse(private["dispatch_created"] or private["admitted"])
-            self.assertEqual(private["candidates"]["boot-root"]["sources"][0]["path"], "/")
+            self.assertIn("boot-root", private["pending"])
             restored = self.root / "snapshot.sqlite"
             composer.runtime.assembly.base_capture._sqlite(
                 self.root / private["native_sqlite"][0].lstrip("/"), restored,
@@ -504,11 +504,93 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         target.write_bytes(composer.private.encode_private(old))
         target.chmod(0o600)
         before = self.snapshot()
-        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        preview = composer.stage_owner_review(self.root)
+        self.assertEqual(preview["status"], "unchanged")
+        self.assertTrue(preview["coverage"]["system_preview_only"])
+        self.assertNotIn("dispatch_proposal", preview["coverage"])
         self.assertEqual(before, self.snapshot())
         old["policy_sha256"] = "a"*64
         target.write_bytes(composer.private.encode_private(old))
         self.assertEqual(composer.stage_owner_review(self.root)["status"], "owner-review-drift")
+
+    def test_owner_adapter_upgrade_reinstall_and_rollback(self):
+        box = composer.installed
+        adapter = (ROOT/"owners/components/group-adapters.py").read_bytes()
+        sha = hashlib.sha256(adapter).hexdigest()
+        self.assertEqual(sha, box.ADAPTER_SHA256)
+        self.assertIn(sha, (ROOT/"packaging/ansible/install-recovery-runtime.yml").read_text())
+        old = b"previous reviewed fixture"
+        prev = hashlib.sha256(old).hexdigest()
+        folder = self.root/"owners/components"
+        folder.mkdir(parents=True)
+        original = folder/"group-adapters.py"
+        original.write_bytes(old)
+        new = self.root/box.ADAPTER_FILE.name
+        with patch.object(box, "COMPONENTS", folder), patch.object(box, "ADAPTER_FILE", new), \
+             patch.object(box, "_component_pins", side_effect=lambda pin: {"group-adapters": pin}), \
+             patch.object(box, "_read", side_effect=lambda path, **kw: path.read_bytes()):
+            self.assertEqual(box._component_bytes(prev)["group-adapters"], old)
+            with self.assertRaises(FileNotFoundError):
+                box._component_bytes(sha)
+            new.write_bytes(adapter)
+            for pin, expected in ((sha, adapter), (sha, adapter), (prev, old)):
+                self.assertEqual(box._component_bytes(pin)["group-adapters"], expected)
+            new.write_bytes(old)
+            with self.assertRaises(box.Deferred):
+                box._component_bytes(sha)
+            self.assertEqual(original.read_bytes(), old)
+
+    def test_system_mounts_match_only_exact_devices(self):
+        import os
+        mounts = ("22 1 179:2 / / rw - ext4 /dev/mmcblk0p2 rw\n"
+                  "23 22 179:1 / /boot/firmware rw - vfat /dev/mmcblk0p1 rw\n")
+        table = "PARTUUID=abcd-02 / ext4 defaults 0 1\nUUID=CAFE-1234 /boot/firmware vfat defaults 0 2\n"
+        devices = {"/dev/disk/by-partuuid/abcd-02": os.makedev(179,2),
+                   "/dev/disk/by-uuid/CAFE-1234": os.makedev(179,1)}
+        self.assertEqual(composer.boot_devices(mounts, table, devices.get)["/"], os.makedev(179,2))
+        for bad in (mounts+mounts, mounts.replace("179:1", "8:1"), mounts.replace("vfat","ext4"),
+                    mounts.replace("/ /boot/", "/bind /boot/")):
+            with self.assertRaises(ValueError):
+                composer.boot_devices(bad, table, devices.get)
+        with self.assertRaises(ValueError):
+            composer.boot_devices(mounts, table.replace("abcd-02","abcd-01"), devices.get)
+
+    def test_boot_snapshot_keeps_base_rewrites_out_of_overlays(self):
+        fw = self.root/"boot/firmware"
+        fw.mkdir(parents=True)
+        for name in ("cmdline.txt", "config.txt", "kernel8.img", "device.dtb"):
+            (fw/name).write_bytes(b"fixture")
+        (self.root/"etc/fstab").write_bytes(b"fixture")
+        (self.root/"etc/debian_version").write_bytes(b"fixture")
+        device = self.root.stat().st_dev
+        # Only the mount lookup is simulated. boot_devices separately
+        # rejects same-device volumes, wrong identities and duplicate mounts.
+        with patch.object(composer, "live_mounts", return_value={"/":device, "/boot/firmware":device}):
+            method, files = composer.system_sources(self.root, "boot-root")
+            self.assertEqual(method, "system-snapshot")
+            self.assertEqual({s["path"] for s in files},
+                             {"/etc/debian_version", "/boot/firmware/device.dtb"})
+            (fw/"alias.dtb").symlink_to(fw/"device.dtb")
+            with self.assertRaises(ValueError):
+                composer.system_sources(self.root, "boot-root")
+
+    def test_identity_metadata_only_no_external_links(self):
+        etc = self.root/"etc"
+        (etc/"hosts").write_text("fixture")
+        for path in ("ssh/host_key", "ssl/private/test.key", "NetworkManager/system-connections/test"):
+            item = etc/path
+            item.parent.mkdir(parents=True)
+            item.write_text("synthetic")
+            item.chmod(0o600)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError), \
+                patch.object(Path, "read_text", side_effect=AssertionError):
+            method, sources = composer.system_sources(self.root, "node-identity")
+        self.assertEqual(method, "system-snapshot")
+        self.assertEqual(len(sources), 6)
+        self.assertNotIn("synthetic", json.dumps(sources))
+        (etc/"ssh/alias").symlink_to(etc/"hostname")
+        with self.assertRaises(ValueError):
+            composer.system_sources(self.root, "node-identity")
 
     def test_effective_plan_no_phantom_destinations_or_approval(self):
         import copy
@@ -524,20 +606,66 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             candidates[key] = dict(method="retain-in-system-base",
                                    sources=[source("/lab/"+key, "directory", i)])
         candidates.update({
-            "boot-root":dict(method="system-base", sources=[source("/", "system-root", 1)]),
+            "boot-root":dict(method="system-snapshot", sources=[source("/boot/firmware/test.dtb", "file", 1)]),
+            "node-identity":dict(method="system-snapshot", sources=[source("/etc/hostname", "file", 8)]),
             "worktrees":dict(method="repository-parent", sources=[source("/repos", "directory", 2)]),
             "kindle-state":dict(method="archive-only", sources=[
                 source("/repos/kindle-postbox/state", "directory", 3),
                 source("/repos/kindle-postbox/devices", "directory", 4)]),
+            "remote-fault-history":dict(method="native-sqlite", sources=[
+                source("/var/lib/private/gway-fault-retention/faults.sqlite3", "sqlite", 6),
+                source("/var/lib/gway-fault-retention", "preserve-link", 7)]),
             "reports-warehouse":dict(method="native-sqlite", sources=[source("/db/warehouse", "sqlite", 5)])})
         local = dict(candidates=candidates, omitted=absent, pending={}, admitted=False,
-                     dispatch_created=False, native_sqlite=("/db/warehouse",),
+                     dispatch_created=False, native_sqlite=("/db/warehouse", "/var/lib/private/gway-fault-retention/faults.sqlite3"),
                      exceptions={"reports-cursors":"continuity-unknown-review-before-forwarding"})
         proposal = composer.dispatch_proposal(draft, local)
         plan = proposal["template"]["plan"]
         self.assertFalse(plan["forwarding_enabled"] or plan["initialize_cursor"])
         self.assertEqual(plan["restore_exceptions"], local["exceptions"])
         self.assertEqual(len(proposal["template"]["selection"]["bindings"]), 21)
+        # Exercise distribution matching independently of installed policy and
+        # custody (this synthetic layout must never be an executable envelope).
+        box = composer.installed
+        selection = copy.deepcopy(proposal["template"]["selection"])
+        mappings = []
+        for row in selection["bindings"]:
+            if row["id"] == "remote-fault-history":
+                row["selectors"] = [s for s in row["selectors"] if s["kind"] == "sqlite"]
+            if row["id"] == "worktrees":
+                row["selectors"] = [dict(id="kindle", path="/repos/kindle-postbox", kind="git-worktree")]
+            if row["id"] in ("worktrees", "kindle-state"):
+                row["basis"] = {"kind":"owner-source"}
+            if row["id"] == "worktrees":
+                row["method"] = "git-worktree"
+            if row["id"] == "kindle-state":
+                row.update(owner="kindle-postbox", method="owner-contract", kindle_disposition="archive-only-v1")
+            for source in row["selectors"]:
+                fw = row["id"] == "boot-root"
+                mappings.append(dict(resource=row["id"], source=source["id"], volume="firmware" if fw else "root",
+                                     destination=Path(source["path"]).name if fw else source["path"].lstrip("/")))
+        bundle = dict(selection=selection, approval=dict(inventory_review_sha256=box.digest(proposal),
+                      selection_sha256=box.digest(selection)), plan=dict(
+                      base_capture=dict(strategy="local-system-v1"), mappings=mappings))
+        self.assertTrue(box._match_distribution(proposal, bundle))
+        for change in ("pin", "remap", "invent", "cursor"):
+            invalid = copy.deepcopy(bundle)
+            if change == "pin":
+                invalid["approval"]["inventory_review_sha256"] = "a"*64
+            elif change == "remap":
+                invalid["plan"]["mappings"][-1]["destination"] = "elsewhere"
+            elif change == "invent":
+                invalid["plan"]["mappings"].append(dict(resource="postgres"))
+            else:
+                invalid["selection"]["bindings"].append(dict(id="reports-cursors"))
+                invalid["approval"]["selection_sha256"] = box.digest(invalid["selection"])
+            with self.assertRaises(ValueError):
+                box._match_distribution(proposal, invalid)
+        with patch.object(box, "_read", return_value=composer.private.encode_private(proposal)), \
+                patch.object(box.os, "getresuid", return_value=(0,0,0)), \
+                patch.object(box, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))):
+            with self.assertRaises((ValueError, KeyError)):
+                box.owner_order()
         self.assertFalse(set(absent) & {m["resource"] for m in plan["source_layout"]})
         self.assertFalse(proposal["approved"] or proposal["dispatch_created"] or proposal["admitted"])
         with patch.object(composer, "owner_material", return_value=draft), patch.object(

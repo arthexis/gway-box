@@ -27,6 +27,7 @@
   vars:
     box_timer_install: true
     box_profile_tools: true
+    box_001_owner_adapter: true
 
 - name: Prepare the local private proposal without admission
   hosts: localhost

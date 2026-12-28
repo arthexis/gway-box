@@ -89,6 +89,8 @@ class SiteTests(unittest.TestCase):
         inst = c.installed
         published = {}
         def read(path, **kwargs):
+            if path == inst.ADAPTER_FILE:
+                return (c.ROOT/"owners/components/group-adapters.py").read_bytes()
             if path == inst.POLICY:
                 return self.f.data["policy"]
             if path in published:
@@ -146,6 +148,8 @@ class SiteTests(unittest.TestCase):
     def test_real_provider_builds_nine_groups_without_entering_scopes(self):
         raw,bundle = self.draft()
         def read(path, **kw):
+            if path == c.installed.ADAPTER_FILE:
+                return (c.ROOT/"owners/components/group-adapters.py").read_bytes()
             if path.stem == "site":
                 return raw
             return (c.ROOT/"owners/components"/path.name).read_bytes()
