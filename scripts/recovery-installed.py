@@ -2059,6 +2059,152 @@ def _match_distribution(proposal, bundle):
     return True
 
 
+def _archive_check(ok):
+    if not ok:
+        raise ValueError("private archive validation failed")
+
+
+def archive_device_inputs(observation):
+    """Return only local writer inputs. The hard-coded independent pilot pins
+    and topology must match before a candidate can enter physical custody.
+    """
+    media = coordinator.card.media
+    rows = {row["path"]: row for row, _, _ in media.flatten(observation)}
+    disk = rows["/dev/sdb"]
+    parts = []
+    for n in (1, 2):
+        part = rows["/dev/sdb" + str(n)]
+        parts.append(dict(number=n, size_bytes=part["size"], fstype=part["fstype"],
+                          uuid=part["uuid"], partuuid=part["partuuid"]))
+    enrollment = media.normalize_enrollment(dict(schema_version=1, box_id="gway-001",
+        model=disk["model"], reader_serial=disk["serial"], size_bytes=disk["size"], partitions=parts))
+    device = media.match(enrollment, observation)
+    _pilot_target(device, observation)
+    boot, root = rows["/dev/mmcblk0p1"], rows["/dev/mmcblk0p2"]
+    source = dict(root_uuid=root["uuid"], boot_uuid=boot["uuid"],
+                  root_partuuid=root["partuuid"], boot_partuuid=boot["partuuid"])
+    _archive_check(all(type(v) is str and v for v in source.values()))
+    return enrollment, source
+
+
+def archive_sources(proposal):
+    """Derive the existing base writer's inputs, never application replay proof."""
+    _archive_check(proposal["schema_version"] == 3 and proposal["kind"] == "owner-dispatch-proposal"
+            and proposal["modes"] == ["manual"] and all(proposal[k] is False for k in
+                ("approved", "admitted", "media_authorized", "dispatch_created")))
+    selection = proposal["template"]["selection"]
+    plan = proposal["template"]["plan"]
+    _archive_check(proposal["plan_sha256"] == digest(plan) and plan["selection_sha256"] == digest(selection)
+            and plan["strategy"] == "local-system-v1" and selection["box_id"] == "gway-001"
+            and selection["scope"] == "full-system-complete-kindle-archive-only"
+            and selection["kindle_disposition"] == "archive-only-v1"
+            and selection["omitted"] == PILOT_ABSENCES
+            and plan["restore_exceptions"] == coordinator.card.REPORTS_WARNING
+            and plan["initialize_cursor"] is False and plan["forwarding_enabled"] is False)
+    by_id = {b["id"]: b for b in selection["bindings"]}
+    _archive_check(len(by_id) == len(selection["bindings"])
+            and by_id.keys() == PILOT_RESOURCES - PILOT_ABSENCES.keys())
+    layout = {(r["resource"], r["source"]):r for r in plan["source_layout"]}
+    _archive_check(len(layout) == len(plan["source_layout"]))
+    native, paths, identities = set(), set(), set()
+    for key, binding in by_id.items():
+        _archive_check(binding["selectors"])
+        for src in binding["selectors"]:
+            path = coordinator.assembly.base_capture.path(src["path"])
+            identity = src["device"], src["inode"]
+            _archive_check(path not in paths and identity not in identities)
+            paths.add(path)
+            identities.add(identity)
+            row = layout.pop((key, src["id"]), None)
+            firmware = key == "boot-root" and path.parent == Path("/boot/firmware")
+            _archive_check(row and row["volume"] == ("firmware" if firmware else "root")
+                    and row["destination"] == (path.name if firmware else str(path.relative_to("/"))))
+            if src["kind"] == "sqlite":
+                native.add(str(path))
+    _archive_check(not layout and sorted(native) == plan["native_sqlite"])
+    trees, = by_id["worktrees"]["selectors"]
+    archive = Path(trees["path"]) / "kindle-postbox"
+    _archive_check(by_id["kindle-state"]["method"] == "archive-only"
+            and {Path(x["path"]) for x in by_id["kindle-state"]["selectors"]} ==
+                {archive/"state", archive/"devices"})
+    return paths, sorted(native)
+
+
+def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
+                      max_bytes, max_inodes, retries):
+    """Use in-place base coverage. No selected overlays, raw DB archives or guesses."""
+    paths, databases = archive_sources(proposal)
+    base = coordinator.assembly.base_capture
+    for name in (*exclusions, *runtime_ipc, *swap):
+        excluded = base.path(str(name))
+        _archive_check(not any(excluded == p or excluded in p.parents or p in excluded.parents for p in paths))
+    for p in paths:
+        _archive_check(not any(Path("/")/d == p or Path("/")/d in p.parents for d in base.RUNTIME_DIRS
+                        if d != "boot/firmware"))
+    return base.validate(dict(schema_version=1, strategy="local-system-v1",
+                              native_sqlite=databases, raw_sqlite_archives=[],
+                              mutable_files=list(mutable_files), runtime_ipc=list(runtime_ipc),
+                              swap=list(swap), max_bytes=max_bytes, max_inodes=max_inodes,
+                              retries=retries))
+
+
+def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadline, enrollment,
+                           source_identity, source_root, source_firmware, exclusions, settings,
+                           progress=None):
+    """Payload only, after sole-use intent and native disposable preparation.
+
+    Does not acquire or erase a target, activate a service, or certify closure.
+    """
+    _archive_check(approved_digest == digest(proposal) and guard() is True)
+    owner = mounted.custodian
+    _archive_check(owner.live and owner.streaming and owner.disposable and mounted.live and mounted.started)
+    media = coordinator.card.media
+    enrolled = media.normalize_enrollment(enrollment)
+    _archive_check(owner.enrollment == enrolled and owner.binding["enrollment_sha256"] == media.digest(enrolled))
+    source = Path(source_root)
+    dest = Path(mounted.target_root)
+    firmware = Path(mounted.target_firmware)
+    _archive_check(source.resolve(strict=True) == source and source != dest and (source == Path("/") or source not in dest.parents)
+            and dest not in source.parents and owner.paths == {"root":dest, "firmware":firmware})
+    if source == Path("/"):
+        _archive_check(Path(source_firmware) == Path("/boot/firmware"))
+        _archive_check(owner.binding["selection_sha256"] == digest(proposal["template"]["selection"]))
+        _archive_check(owner.device["device"] == "/dev/sdb")
+        _archive_check(dest.stat().st_dev != source.stat().st_dev and firmware.stat().st_dev != source.stat().st_dev)
+    spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
+    _archive_check(spec == owner.bundle["plan"]["base_capture"])
+    proof = mounted.recheck()
+    _archive_check(all(proof[k] is True for k in ("owner_media_scope_held", "isolated_mount_namespace_held",
+                "all_namespace_mounts_holders_swap_clear", "disposable_target_authorized",
+                "target_health_verified", "board_power_health_clear")))
+    mounted.require_capacity()
+    def active():
+        return guard() is True and mounted.copy_boundary() is True
+    _archive_check(active())
+    outcome = coordinator.assembly.base_capture.build(spec, root=dest, firmware=firmware,
+        source_root=source, source_firmware=source_firmware, exclusions=exclusions,
+        mappings=[], selected_sqlite=(), enrollment=enrolled, source_identity=source_identity,
+        guard=active, deadline=deadline, capture_pin=approved_digest, on_target=True,
+        archive_only=True, progress=progress)
+    _archive_check(active())
+    result = dict(outcome, restore_verified=False, application_replay=False,
+                  forwarding_enabled=False, initialize_cursor=False,
+                  restore_exceptions=proposal["template"]["plan"]["restore_exceptions"])
+    if outcome["status"] != "base-generated":
+        return result
+    boot = coordinator.card.boot_references(dest, firmware, enrolled)
+    unit = coordinator.assembly.base_capture.ARCHIVE_TARGET
+    _archive_check(coordinator.card._boot_file(dest, "etc/systemd/system/" + unit) ==
+            coordinator.assembly.base_capture.ARCHIVE_UNIT)
+    _archive_check(coordinator.card._boot_file(firmware, "cmdline.txt").decode("ascii").split()[-1] ==
+            "systemd.unit=" + unit)
+    for item in (dest, firmware):
+        _archive_check(active())
+        coordinator.card._syncfs(item)
+    _archive_check(active() and mounted.recheck() == proof)
+    return dict(result, **boot)
+
+
 def owner_order():
     """Return public-to-receiver pins only after validating a separate executable."""
     raw = _read(DISPATCH, uid=0, private=True)

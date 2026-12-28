@@ -748,6 +748,35 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     self.assertEqual(db.execute("SELECT n FROM data").fetchone(), (37,))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+    def test_archive_device_inputs_require_independent_identity(self):
+        import test_recovery_media as fixture
+        case = fixture.MediaTests()
+        case.setUp()
+        root, unlock, disk = case.obs["blockdevices"]
+        root["size"] = 128177930240
+        root["children"][0].update(size=127632670720, uuid="source-root", partuuid="00000001-02")
+        root["children"].append(fixture.device("/dev/mmcblk0p1", "179:1", kind="part",
+            size=536870912, mountpoints=["/boot/firmware"], uuid="source-boot", partuuid="00000001-01"))
+        unlock.update(size=8086618112, serial="unlock")
+        disk["size"] = 125069950976
+        first, second = disk["children"]
+        first["size"], second["size"] = 536870912, 124524691456
+        pins = {disk["serial"]: "ae848fc5b34e3f9b", "unlock": "644a9a1071878326",
+                first["partuuid"]: "01f540d8fb73809d", first["uuid"]: "abc7763ad1cc66b6",
+                second["partuuid"]: "e5dafa9824e96f06", second["uuid"]: "d0aa4c948e2b029d",
+                "00000001-01": "020f0ebc4343f619", "00000001-02": "23ffbfb1f6545740"}
+        receiver = composer.installed
+        with self.assertRaises(ValueError):
+            receiver.archive_device_inputs(case.obs)
+        with patch.object(receiver, "_pilot_hash", side_effect=pins.get):
+            candidate, source = receiver.archive_device_inputs(case.obs)
+            self.assertEqual(source["root_uuid"], "source-root")
+            self.assertEqual(candidate["size_bytes"], 125069950976)
+            with patch.dict(first, mountpoints=["/media/in-use"]), self.assertRaises(ValueError):
+                receiver.archive_device_inputs(case.obs)
+            with patch.dict(second, partuuid="deadbeef-02"), self.assertRaises(ValueError):
+                receiver.archive_device_inputs(case.obs)
+
     def test_effective_plan_no_phantom_destinations_or_approval(self):
         import copy
         self.owner_inputs()
