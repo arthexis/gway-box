@@ -2012,8 +2012,10 @@ def _match_distribution(proposal, bundle):
             row = layout.pop((key, source["id"]))
             path = Path(source["path"])
             if key in ("boot-root", "node-identity"):
-                check(item["method"] == "system-snapshot" and source["kind"] == "file"
-                      and path != Path("/") and bound.get(source["path"], {}).get("kind") == "file")
+                check(item["method"] == "system-snapshot" and path != Path("/")
+                      and (source["kind"] == "file" or
+                           (key == "node-identity" and source["kind"] == "directory"))
+                      and bound.get(source["path"], {}).get("kind") == source["kind"])
             fw = key == "boot-root" and path.parent == Path("/boot/firmware")
             check(row["volume"] == ("firmware" if fw else "root")
                   and row["destination"] == (path.name if fw else str(path.relative_to("/"))))

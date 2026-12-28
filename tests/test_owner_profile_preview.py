@@ -589,6 +589,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertEqual(len(sources), 6)
         self.assertNotIn("synthetic", json.dumps(sources))
         (etc/"ssh/alias").symlink_to(etc/"hostname")
+        (etc/"NetworkManager/system-connections/name with spaces").write_bytes(b"fixture")
+        self.assertEqual(composer.system_sources(self.root, "node-identity")[1], sources)
+        self.assertEqual(sum(x["kind"] == "directory" for x in sources), 3)
+        (etc/"wireguard").symlink_to(etc/"ssh")
         with self.assertRaises(ValueError):
             composer.system_sources(self.root, "node-identity")
 
