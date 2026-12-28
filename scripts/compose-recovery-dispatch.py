@@ -572,7 +572,8 @@ def reconcile_local(root, draft):
         scope = row["scope"].split(";", 1)[0]
         if key == "boot-root":
             probe("/etc/machine-id", "file")
-            return "system-base", [probe("/etc", "directory")]
+            info = os.fstat(base)
+            return "system-base", [dict(path="/", kind="system-root", device=dev, inode=info.st_ino)]
         if key == "node-identity":
             return "identity-partial", [probe("/etc/machine-id", "file"), probe("/etc/hostname", "file")]
         if key == "postgres" and choice(key) != "include" and client_only():
@@ -630,7 +631,14 @@ def reconcile_local(root, draft):
         if "worktrees" not in candidates and "kindle-state" in candidates:
             candidates.pop("kindle-state")
             pending["kindle-state"] = "ambiguous"
-        return dict(candidates=candidates, omitted=omitted, pending=pending)
+        # Static base SQLite inputs only. Selected-provider bindings and exclusions
+        # remain the responsibility of the final capture_filters call at admission.
+        sqlite_rows = {k: dict(id=k, selectors=v["sources"]) for k, v in candidates.items()
+                       if v["method"] == "native-sqlite"}
+        native = runtime.assembly.base_capture.selected_databases(sqlite_rows)
+        require(len(native) == len(set(native)) == len(sqlite_rows))
+        return dict(candidates=candidates, omitted=omitted, pending=pending,
+                    native_sqlite=native, dispatch_created=False, admitted=False)
     finally:
         os.close(base)
 

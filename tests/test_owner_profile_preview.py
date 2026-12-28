@@ -309,7 +309,20 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertNotIn(str(db), json.dumps(plan))
             self.assertNotIn("inode", json.dumps(plan))
             self.assertEqual(first["coverage"]["candidate_selectors"], [])
+            import time
             original = target.read_bytes()
+            private = composer.reconcile_local(self.root, json.loads(original))
+            self.assertEqual(private["native_sqlite"], ("/" + str(db.relative_to(self.root)),))
+            self.assertFalse(private["dispatch_created"] or private["admitted"])
+            self.assertEqual(private["candidates"]["boot-root"]["sources"][0]["path"], "/")
+            restored = self.root / "snapshot.sqlite"
+            composer.runtime.assembly.base_capture._sqlite(
+                self.root / private["native_sqlite"][0].lstrip("/"), restored,
+                lambda: True, time.monotonic() + 20)
+            with contextlib.closing(sqlite3.connect(restored)) as check:
+                self.assertEqual(check.execute("select count(*) from t").fetchone(), (0,))
+                self.assertEqual(check.execute("pragma integrity_check").fetchone(), ("ok",))
+            self.assertTrue(Path(str(db)+"-wal").exists())
             (tree/"devices").rmdir()
             (tree/"devices").symlink_to(tree/"state")
             (self.root/"var/lib/postgresql").mkdir(parents=True)
