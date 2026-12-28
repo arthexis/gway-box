@@ -538,6 +538,45 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertFalse(plan["forwarding_enabled"] or plan["initialize_cursor"])
         self.assertEqual(plan["restore_exceptions"], local["exceptions"])
         self.assertEqual(len(proposal["template"]["selection"]["bindings"]), 21)
+        # Exercise distribution matching independently of installed policy and
+        # custody (this synthetic layout must never be an executable envelope).
+        box = composer.installed
+        selection = copy.deepcopy(proposal["template"]["selection"])
+        mappings = []
+        for row in selection["bindings"]:
+            if row["id"] == "worktrees":
+                row["selectors"] = [dict(id="kindle", path="/repos/kindle-postbox", kind="git-worktree")]
+            if row["id"] in ("worktrees", "kindle-state"):
+                row["basis"] = {"kind":"owner-source"}
+            if row["id"] == "worktrees":
+                row["method"] = "git-worktree"
+            if row["id"] == "kindle-state":
+                row.update(owner="kindle-postbox", method="owner-contract", kindle_disposition="archive-only-v1")
+            for source in row["selectors"]:
+                mappings.append(dict(resource=row["id"], source=source["id"], volume="root",
+                                     destination=source["path"].lstrip("/")))
+        bundle = dict(selection=selection, approval=dict(inventory_review_sha256=box.digest(proposal),
+                      selection_sha256=box.digest(selection)), plan=dict(
+                      base_capture=dict(strategy="local-system-v1"), mappings=mappings))
+        self.assertTrue(box._match_distribution(proposal, bundle))
+        for change in ("pin", "remap", "invent", "cursor"):
+            invalid = copy.deepcopy(bundle)
+            if change == "pin":
+                invalid["approval"]["inventory_review_sha256"] = "a"*64
+            elif change == "remap":
+                invalid["plan"]["mappings"][-1]["destination"] = "elsewhere"
+            elif change == "invent":
+                invalid["plan"]["mappings"].append(dict(resource="postgres"))
+            else:
+                invalid["selection"]["bindings"].append(dict(id="reports-cursors"))
+                invalid["approval"]["selection_sha256"] = box.digest(invalid["selection"])
+            with self.assertRaises(ValueError):
+                box._match_distribution(proposal, invalid)
+        with patch.object(box, "_read", return_value=composer.private.encode_private(proposal)), \
+                patch.object(box.os, "getresuid", return_value=(0,0,0)), \
+                patch.object(box, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))):
+            with self.assertRaises((ValueError, KeyError)):
+                box.owner_order()
         self.assertFalse(set(absent) & {m["resource"] for m in plan["source_layout"]})
         self.assertFalse(proposal["approved"] or proposal["dispatch_created"] or proposal["admitted"])
         with patch.object(composer, "owner_material", return_value=draft), patch.object(

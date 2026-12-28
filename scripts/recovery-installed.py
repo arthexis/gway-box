@@ -1945,6 +1945,102 @@ def _pilot_target(device, observation):
             "target-not-authorized")
 
 
+OWNER_PROPOSAL = Path("/etc/gway-box/owner-dispatch-proposal-v3.json")
+PILOT_ABSENCES = {"postgres": "debian-local-cluster-not-applicable",
+                  "reports-cursors": "disabled-forwarder-no-local-state"}
+
+
+def _match_distribution(proposal, bundle):
+    """Compare two independently validated inputs. Never turn observed paths into approval."""
+    def check(value):
+        require(value, "owner-contract-invalid")
+    check(proposal["schema_version"] == 3 and proposal["kind"] == "owner-dispatch-proposal"
+          and proposal["modes"] == ["manual"] and all(proposal[k] is False for k in
+          ("approved", "admitted", "media_authorized", "dispatch_created")))
+    proposed = proposal["template"]
+    selection, plan = proposed["selection"], proposed["plan"]
+    check(selection["box_id"] == "gway-001"
+          and selection["scope"] == "full-system-complete-kindle-archive-only"
+          and selection["kindle_disposition"] == "archive-only-v1"
+          and selection["omitted"] == PILOT_ABSENCES and plan["strategy"] == "local-system-v1"
+          and plan["selection_sha256"] == digest(selection)
+          and proposal["plan_sha256"] == digest(plan)
+          and plan["forwarding_enabled"] is False and plan["initialize_cursor"] is False
+          and plan["restore_exceptions"] == coordinator.card.REPORTS_WARNING)
+    check(bundle["approval"]["inventory_review_sha256"] == digest(proposal)
+          and bundle["approval"]["selection_sha256"] == digest(bundle["selection"])
+          and bundle["plan"]["base_capture"]["strategy"] == plan["strategy"])
+    def bindings(value):
+        rows = value["bindings"]
+        result = {row["id"]: row for row in rows}
+        check(len(rows) == len(result) and set(result) == PILOT_RESOURCES - PILOT_ABSENCES.keys())
+        return result
+    proposed_by_id, actual = bindings(selection), bindings(bundle["selection"])
+    mappings = bundle["plan"]["mappings"]
+    check(set(row["resource"] for row in mappings) == set(actual))
+    for row in mappings:
+        key = row["resource"]
+        if key == "boot-root":
+            continue
+        options = actual[key]["selectors"]
+        source = [s for s in options if s["id"] == row["source"]
+                  or row["source"] == "." and len(options) == 1]
+        check(len(source) == 1 and row["volume"] == "root"
+              and "/" + row["destination"] == source[0]["path"])
+    layout = {(row["resource"], row["source"]): row for row in plan["source_layout"]}
+    check(len(layout) == len(plan["source_layout"]))
+    databases = []
+    for key, item in proposed_by_id.items():
+        sources = item["selectors"]
+        observed = {s["path"]: s for s in sources}
+        bound = {s["path"]: s for s in actual[key]["selectors"]}
+        check(len(observed) == len(sources) > 0 and len(bound) == len(actual[key]["selectors"]) > 0)
+        for source in sources:
+            if source["kind"] == "system-root":
+                check(key == "boot-root" and source["path"] == "/")
+                continue
+            row = layout.pop((key, source["id"]))
+            check(row["volume"] == "root" and "/" + row["destination"] == source["path"])
+        if item["method"] in ("repository-parent", "discovery-root"):
+            check(len(observed) == 1 and key in {"worktrees", "codex-primary", "codex-agent"})
+            parent = Path(next(iter(observed)))
+            check(all(parent in Path(p).parents for p in bound))
+        elif key != "boot-root":
+            check(set(observed) == set(bound))
+        if key != "boot-root":
+            check({"/" + row["destination"] for row in mappings if row["resource"] == key}
+                  == set(bound))
+        if item["method"] == "native-sqlite":
+            databases.extend(s["path"] for s in sources if s["kind"] == "sqlite")
+        if key == "kindle-state":
+            check(actual[key].get("kindle_disposition") == "archive-only-v1")
+            trees = [s for s in actual["worktrees"]["selectors"] if s["kind"] == "git-worktree"
+                     and Path(s["path"]).name == "kindle-postbox"]
+            check(len(trees) == 1)
+            parent = Path(trees[0]["path"])
+            check(set(observed) == {str(parent / name) for name in ("state", "devices")})
+            check(tuple(selected.selection_module.kindle_delegation(actual, parent)) == ("state", "devices"))
+    check(not layout and sorted(databases) == sorted(plan["native_sqlite"]))
+    # The independent installed review, Git/overlay validation, package and
+    # namespace custody and admission still apply.
+    return True
+
+
+def owner_order():
+    """Return public-to-receiver pins only after validating a separate executable."""
+    raw = _read(DISPATCH, uid=0, private=True)
+    pin = hashlib.sha256(raw).hexdigest()
+    envelope, policy, _ = _installed_inputs(pin, "manual")
+    require(envelope["schema_version"] == 3 and envelope["modes"] == ["manual"],
+            "owner-contract-invalid")
+    proposal = _parse(_read(OWNER_PROPOSAL, uid=0, private=True))
+    bundle = envelope["template"]
+    _match_distribution(proposal, bundle)
+    return dict(dispatch_sha256=pin, selection_sha256=digest(bundle["selection"]),
+                erase_enrollment_sha256=bundle["review"]["enrollment_sha256"],
+                operational_policy_sha256=hashlib.sha256(policy).hexdigest())
+
+
 def _pilot_selection(bundle, record):
     bindings = {row["id"]: row for row in bundle["selection"]["bindings"]}
     require(bundle["review"]["box_id"] == "gway-001"
@@ -1952,7 +2048,9 @@ def _pilot_selection(bundle, record):
             and bundle["custody"]["prior_format"] == "disposable-target-v1"
             and "base_capture" in bundle["plan"]
             and record["selection_sha256"] == digest(bundle["selection"])
-            and PILOT_RESOURCES <= bindings.keys()
+            and (PILOT_RESOURCES <= bindings.keys() or
+                 (set(bindings) == PILOT_RESOURCES - PILOT_ABSENCES.keys()
+                  and _match_distribution(_parse(_read(OWNER_PROPOSAL, uid=0, private=True)), bundle)))
             and bindings["kindle-state"].get("kindle_disposition") == "archive-only-v1",
             "owner-contract-invalid")
 
