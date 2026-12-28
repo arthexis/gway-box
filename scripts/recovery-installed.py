@@ -1414,7 +1414,7 @@ def _run_bound(bundle,policy_raw,provider_raw,pin,mode,resume_from=None,*,pilot=
                 _remember(pin,current,bundle["template"])
                 attempt.check()
                 if pilot is not None:
-                    options["owner_target_check"] = _pilot_recheck
+                    options["owner_target_check"] = _pilot_target
                 return coordinator.execute_recovery(**options, **({"resume_from":resume_from} if resume_from is not None else {}))
 
             result = _dispatch(current,policy_raw,provider_raw,pin,mode,now=datetime.now(timezone.utc),
@@ -1870,7 +1870,7 @@ def _reason(exc):
         if trace.tb_frame.f_globals is globals() and code.co_name in {
                 "_archive_inputs", "_archive_execute", "_archive_layout", "_archive_budget",
                 "_archive_selection", "_archive_absences", "_archive_projection", "_archive_swap",
-                "_archive_pins", "_pilot_recheck", "_pilot_target", "_pilot_idle",
+                "_archive_pins", "_pilot_target",
                 "_archive_transfer", "archive_sources", "archive_base_spec", "write_admitted_archive"}:
             label = code.co_name.strip("_").replace("_", "-")
             stage = trace.tb_frame.f_locals.get("failure_stage")
@@ -2250,24 +2250,6 @@ def _pilot_selection(bundle, record):
             "owner-contract-invalid")
 
 
-def _pilot_idle():
-    # The existing package, state and owner transactions remain authoritative.
-    # systemd 252 accepts --output=json but emits text for list-jobs.
-    # Use its headerless, untruncated four-column interface on all versions.
-    output = subprocess.check_output(
-        ["/usr/bin/systemctl", "list-jobs", "--no-pager", "--no-legend", "--plain", "--full"],
-        timeout=5, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
-    for row in output.splitlines():
-        fields = row.split()
-        require(len(fields) == 4 and fields[0].isdigit()
-                and fields[1:] == [b"gway-box-owner-once.service", b"start", b"running"],
-                "resource-unavailable")
-    processes = subprocess.check_output(["/usr/bin/ps", "-eo", "comm="], timeout=5,
-        stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}).splitlines()
-    require(not {p.strip().lower() for p in processes}.intersection(
-        {b"runner.worker", b"ansible-playboo", b"ansible-playbook", b"rsync", b"rpi-clone"}),
-        "resource-unavailable")
-
 
 def unit_observation(unit, fields):
     """Fixed local systemd metadata. No unit invocation or shell evaluation."""
@@ -2480,7 +2462,6 @@ def archive_grant(request):
     """Bind the authenticated, one-shot owner operation directly to the current plan."""
     require(selected.REQUEST.fullmatch(request) and not os.path.lexists(AUTHORIZATION)
             and not os.path.lexists(PILOT_STATE), "run-evidence-replayed")
-    _pilot_idle()
     require(systemd.verify_legacy_inactive() is True, "resource-unavailable")
     proposal, raw, policy, enrollment, source = _archive_inputs()
     _archive_components()
@@ -2560,7 +2541,7 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
         bundle["plan"]["base_capture"], source_root=Path("/"), source_firmware=Path("/boot/firmware"),
         parent=attempt/"assembly", exclusions=exclusions, guard=check, deadline=deadline)
     with media["hold_custody"](deadline, check) as custody:
-        _pilot_recheck(custody.device, coordinator._observe(deadline))
+        _pilot_target(custody.device, coordinator._observe(deadline))
         pins = dict(custody.recheck(), disposable_target=True, **{k:review[k] for k in
             ("request_id","policy_sha256","selection_sha256","enrollment_sha256","prior_generation_sha256")})
         check()
@@ -2580,7 +2561,6 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
             def prepare():
                 _archive_selection(proposal)
                 _archive_check(_archive_swap() == settings["swap"])
-                _pilot_idle()
                 _archive_check(check(True) and health() and mounted.recheck()["enrollment_sha256"] == pin)
                 mounted.prepare_disposable(pin, check, deadline)
                 mounted.require_capacity()
@@ -2633,7 +2613,6 @@ def _archive_execute(record):
             power(80000, coordinator.supervisor.remaining(deadline))
             last = time.monotonic()+5
         return True
-    _pilot_idle()
     require(systemd.verify_legacy_inactive() is True and check(), "resource-unavailable")
     episode = coordinator.notices.Episode()
     episode.start(review, initial_phase="admission")
@@ -2693,16 +2672,10 @@ def _pilot_execute():
         require(attempt.record == record, "run-authority-changed")
         require(record["valid_until"] - time.time() >= attempt.review["estimated_seconds"],
                 "run-authority-expired")
-        _pilot_idle()
         device_view = coordinator._observe(attempt.deadline)
         _pilot_target(coordinator.card.media.match(attempt.bundle["enrollment"], device_view),
                       device_view)
         return _run_bound(envelope, policy, provider, pin, "manual", pilot=attempt)
-
-
-def _pilot_recheck(device, observation):
-    _pilot_idle()
-    _pilot_target(device, observation)
 
 
 def _pilot_claim(attempt, request):

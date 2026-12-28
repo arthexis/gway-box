@@ -188,7 +188,6 @@ class RecurringTests(unittest.TestCase):
             replace(installed, "_component_bytes")
             replace(installed, "_remember")
             replace(installed, "_pilot_selection")
-            replace(installed, "_pilot_idle")
             target = replace(installed, "_pilot_target")
             replace(c.runtime, "_observe", return_value={})
             replace(c.runtime.card.media, "match", return_value={})
@@ -244,9 +243,6 @@ class RecurringTests(unittest.TestCase):
                                  (root["children"][0], dict(mountpoints=[None]))):
                 with patch.dict(item, change), self.assertRaises(ValueError):
                     installed._pilot_target(matched, view.obs)
-        with patch.object(installed.subprocess, "check_output", side_effect=[b"[]", b"Runner.Worker\n"]), \
-             self.assertRaises(ValueError):
-            installed._pilot_idle()
 
     def test_manual_unit_has_no_schedule_or_argument_channel(self):
         path = Path(__file__).resolve().parents[1] / "packaging/systemd/gway-box-owner-once.service"
@@ -315,7 +311,7 @@ class RecurringTests(unittest.TestCase):
              patch.object(installed, "datetime", wraps=datetime) as clock, \
              patch.object(c.runtime, "execute_recovery", side_effect=lambda **kw: kw["review"]):
             requests = set()
-            for day, mode in enumerate(["manual"]*4):
+            for day, mode in enumerate(["scheduled", "manual", "scheduled", "manual"]):
                 clock.now.return_value = self.now + timedelta(days=day)
                 from contextlib import redirect_stdout
                 import io
@@ -329,6 +325,9 @@ class RecurringTests(unittest.TestCase):
                 requests.add(result["request_id"])
                 with self.assertRaisesRegex(ValueError, "replayed"):
                     seen[-1].check()
+                if mode == "scheduled":
+                    with self.assertRaises(FileExistsError):
+                        installed.run(self.pin, mode)
             self.assertEqual(len(requests), 4)
             self.assertEqual(len(seen), 4)
 

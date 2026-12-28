@@ -54,7 +54,7 @@ class OwnerPreview(unittest.TestCase):
             with patch.object(r,"datetime", wraps=dt.datetime) as clock, \
                  patch.object(r,"_archive_inputs",return_value=({},b"{}",data,{},{})), \
                  patch.object(r,"_archive_components"), patch.object(r,"_archive_pins",return_value={}), \
-                 patch.object(r,"_pilot_idle"), patch.object(r.systemd,"verify_legacy_inactive",return_value=True), \
+                 patch.object(r.systemd,"verify_legacy_inactive",return_value=True), \
                  patch.object(r.os.path,"lexists",return_value=False):
                 clock.now.return_value = instant
                 token = r.archive_grant("a"*32)
@@ -121,27 +121,17 @@ class OwnerPreview(unittest.TestCase):
                 with patch.dict(files, {path:raw + b"# drift"}), self.assertRaises(ValueError):
                     r._archive_components()
 
-    def test_admission_systemd_252(self):
+    def test_archive_admission_ignores_unrelated_activity(self):
         receiver = composer.installed
-        own = b"  123 gway-box-owner-once.service start running\n"
-        for jobs in (b"", own):
-            with patch.object(receiver.subprocess, "check_output", side_effect=[jobs, b"python3\n"]) as run:
-                receiver._pilot_idle()
-                args = run.call_args_list[0].args[0]
-                for flag in ("--no-legend", "--plain", "--full"):
-                    self.assertIn(flag, args)
-                self.assertNotIn("--output=json", args)
-        for jobs in (own + b"7989108 gway-001-service-health.service start running\n",
-                     own.replace(b"start", b"stop"), b"truncated", b"[]"):
-            with patch.object(receiver.subprocess, "check_output", return_value=jobs):
-                with self.assertRaises(receiver.Refused):
-                    receiver._pilot_idle()
-        with patch.object(receiver.subprocess, "check_output", side_effect=[b"", b"rsync\n"]):
-            with self.assertRaises(receiver.Refused):
-                receiver._pilot_idle()
-        with patch.object(receiver.subprocess, "check_output", side_effect=subprocess.TimeoutExpired("systemctl", 5)):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                receiver._pilot_idle()
+        with patch.object(receiver.subprocess, "check_output", side_effect=AssertionError) as commands, \
+             patch.object(receiver.systemd, "verify_legacy_inactive", return_value=True), \
+             patch.object(receiver, "_archive_inputs", return_value=({}, b"{}", {}, {}, {})), \
+             patch.object(receiver, "_archive_components"), \
+             patch.object(receiver, "_archive_window", return_value=({}, 4102444800)), \
+             patch.object(receiver, "_archive_pins", return_value={}), \
+             patch.object(receiver.os.path, "lexists", return_value=False):
+            self.assertEqual(receiver.archive_grant("a"*32)["request_id"], "a"*32)
+        commands.assert_not_called()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=Path.home())
@@ -995,8 +985,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 return stack.enter_context(patch.object(obj, name, **kwargs))
             mock(receiver, "PILOT_STATE", new=state)
             mock(receiver, "AUTHORIZATION", new=self.root/"grant")
-            mock(receiver, "_pilot_idle")
-            mock(receiver, "_pilot_recheck")
+            mock(receiver, "_pilot_target")
             mock(receiver, "_archive_selection")
             mock(receiver, "_archive_swap", return_value=[])
             mock(receiver, "_archive_layout", side_effect=layout)
