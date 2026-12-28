@@ -51,18 +51,24 @@
       when:
         - not ansible_check_mode
         - (owner_proposal.stdout | from_json).status in ['unchanged', 'private-proposal-created']
-    - name: Provision the reviewed static unit without enabling it
+    - name: Inspect existing writer independent of proposal state
+      ansible.builtin.stat:
+        path: /etc/systemd/system/gway-box-owner-once.service
+        follow: false
+        get_checksum: false
+      register: existing_writer
+      when: not ansible_check_mode
+    - name: Publish or migrate the reviewed inactive writer
       when:
         - not ansible_check_mode
-        - (owner_proposal.stdout | from_json).status in ['unchanged', 'private-proposal-created']
-        - (owner_proposal.stdout | from_json).coverage.dispatch_proposal is defined
+        - existing_writer.stat.exists or (owner_proposal.stdout | from_json).coverage.dispatch_proposal is defined
       vars:
         fixed_sha: "a788c15dbc49e26751589e52791906eaf328635e67fa7902793ff1c131712c51"
         slave_sha: "66b02563ddf1220a83b13bde4ab108467135ab4206e03ec9e21d9ac5ae4d239e"
         isolated_sha: "0bb1940683f4b01de47fe8e0aaa616f553695c8ea848c2635abccb0757e0dd1f"
         fixed_path: /etc/systemd/system/gway-box-owner-once.service
       block:
-        - name: Refuse revoked or active authority
+        - name: Refuse to introduce a writer when authority or history is present
           ansible.builtin.stat:
             path: "{{ item }}"
             follow: false
@@ -74,6 +80,7 @@
             - /var/lib/gway-box-opportunities/owner-001-start.json
           register: box_inhibit
           failed_when: box_inhibit.stat.exists
+          when: not existing_writer.stat.exists
           no_log: true
         - name: Inspect the fixed unit and its packaged bytes
           ansible.builtin.stat:
