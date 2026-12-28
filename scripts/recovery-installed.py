@@ -267,6 +267,10 @@ def _validate(bundle,policy_raw,provider_raw,mode):
             raise Deferred("exact private recovery paths required")
     inventory,dependencies,selection,approval=(bundle[k] for k in ("inventory","dependencies","selection","approval"))
     bindings=selected._review(inventory,dependencies,selection,approval,review["approval_sha256"])
+    if ("fleet" not in bundle and "reports-warehouse" in bindings
+            and "reports-cursors" not in bindings):
+        require(mode == "manual" and disposable, "owner-contract-invalid")
+        _match_distribution(_parse(_read(OWNER_PROPOSAL, uid=0, private=True)), bundle)
     selected.git_owner(bindings,review["selected_user"])
     if bundle["schema_version"]==2:
         _component_pins(bundle)

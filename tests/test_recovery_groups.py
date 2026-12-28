@@ -544,9 +544,15 @@ class GroupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
 
-    def set_client_only_charging(self):
+    def set_client_only_charging(self, *, absent_forwarder=False):
         inv, selection, approval = (self.bundle[k] for k in
                                     ("inventory", "selection", "approval"))
+        if absent_forwarder:
+            reports = next(row for row in inv["groups"] if row["id"] == "reports-replay")
+            reports["members"].remove("reports-cursors")
+            for rows, key in ((inv["resources"], "id"), (selection["bindings"], "id"),
+                              (approval["resources"], "id"), (self.bundle["plan"]["mappings"], "resource")):
+                rows[:] = [row for row in rows if row[key] != "reports-cursors"]
         group = next(row for row in inv["groups"] if row["id"] == "charging-recovery")
         group["members"].remove("postgres")
         inv["resources"] = [row for row in inv["resources"] if row["id"] != "postgres"]
@@ -591,6 +597,20 @@ class GroupTests(unittest.TestCase):
         self.set_client_only_charging()
         self.add_system_sqlite()
         self.canonical_direct_candidate(tamper=False)
+
+    def test_direct_candidate_without_forwarder_preserves_ingestion(self):
+        self.set_client_only_charging(absent_forwarder=True)
+        self.add_system_sqlite()
+        self.canonical_direct_candidate(tamper=False)
+        self.assertTrue((self.target_root/"reports-warehouse").exists())
+        self.assertFalse((self.target_root/"reports-cursors").exists())
+
+    def test_absent_forwarder_cannot_hide_incomplete_warehouse_replay(self):
+        self.set_client_only_charging(absent_forwarder=True)
+        self.add_system_sqlite()
+        self.restore_rows["reports-replay"]["replayed"] = {SOURCE: 6}
+        with self.assertRaises(ValueError):
+            self.canonical_direct_candidate(tamper=False)
 
     def test_client_only_disposition_owner_denial_blocks_candidate(self):
         self.set_client_only_charging()

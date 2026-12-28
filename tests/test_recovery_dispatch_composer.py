@@ -22,6 +22,24 @@ A, B = "a"*64, "b"*64
 
 
 class ComposeTests(unittest.TestCase):
+    def test_absences_project_only_exact_reviewed_inventory(self):
+        inventory, _, _, pins = c.source_inputs()
+        expected = copy.deepcopy(inventory)
+        omitted = c.installed.PILOT_ABSENCES
+        for key in omitted:
+            expected["resources"].remove(next(x for x in expected["resources"] if x["id"] == key))
+            next(g for g in expected["groups"] if key in g["members"])["members"].remove(key)
+        selection = dict(bindings=expected["resources"], inventory_sha256=c.digest(expected))
+        proposal = dict(template=dict(selection=dict(omitted=omitted)))
+        approval = dict(inventory_review_sha256=c.digest(proposal))
+        self.assertEqual(c.reviewed_inventory(inventory, selection, approval, proposal), expected)
+        self.assertEqual(c.digest(inventory), pins["inventory_sha256"])
+        for change in (dict(bindings=selection["bindings"][:-1]), dict(inventory_sha256=A)):
+            with self.assertRaises(ValueError):
+                c.reviewed_inventory(inventory, {**selection, **change}, approval, proposal)
+        with self.assertRaises(ValueError):
+            c.reviewed_inventory(inventory, selection, approval, dict(proposal, modified=True))
+
     def setUp(self):
         g = groups.GroupTests("test_nine_groups_real_selected_stage_and_assembly_checks")
         g.setUp()

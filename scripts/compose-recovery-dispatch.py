@@ -295,6 +295,24 @@ def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, s
     return envelope
 
 
+def reviewed_inventory(inventory, selection, approval, proposal):
+    """Project only the two reviewed absences onto the pinned writer inventory."""
+    import copy
+    absent = installed.PILOT_ABSENCES
+    expected = installed.PILOT_RESOURCES - absent.keys()
+    rows = selection["bindings"]
+    require(len(rows) == len(expected) and {row["id"] for row in rows} == expected)
+    require(approval["inventory_review_sha256"] == digest(proposal)
+            and proposal["template"]["selection"]["omitted"] == absent)
+    result = copy.deepcopy(inventory)
+    require({r["id"] for r in result["resources"]} == installed.PILOT_RESOURCES)
+    result["resources"] = [r for r in result["resources"] if r["id"] not in absent]
+    for group in result["groups"]:
+        group["members"] = [r for r in group["members"] if r not in absent]
+    require(selection["inventory_sha256"] == digest(result))
+    return result
+
+
 def compose(review, data, now):
     version=review.get("schema_version")
     require(type(version) is int and version in (1,2) and review["box_id"] == BOX)
@@ -327,6 +345,12 @@ def compose(review, data, now):
     else:
         require(prior_fields.issubset(custody))
     selection, approval = (installed._parse(data[key]) for key in ("selection", "approval"))
+    if not any(row["id"] == "reports-cursors" for row in selection["bindings"]):
+        require(version == 2 and run["mode"] == "manual" and "base_capture" in review
+                and review["custody"]["prior_format"] == "disposable-target-v1")
+        proposal = installed._parse(installed._read(installed.OWNER_PROPOSAL, uid=0, private=True))
+        inventory = reviewed_inventory(inventory, selection, approval, proposal)
+        pins = dict(pins, inventory_sha256=digest(inventory))
     bundle = dict(schema_version=2, inventory=inventory, dependencies=graph, selection=selection,
                   approval=approval, **review["paths"], owner_import_paths=review["owner_import_paths"],
                   provider_sha256=pins["provider_sha256"], system_reviews=review["system_reviews"],
