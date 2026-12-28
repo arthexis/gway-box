@@ -2412,7 +2412,7 @@ def _archive_components():
     components = {}
     for name, pin in (("media", "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1"),
                       ("root", "c6e710e1340c6a31f1bfc84bfac98327bec0f8fc66b2098474a32d7be947853c")):
-        path = COMPONENTS/(name+".py")
+        path = Path(__file__).parent / ("archive-" + name + "-" + pin + ".py")
         raw = _read(path, uid=0, private=False)
         require(hashlib.sha256(raw).hexdigest() == pin, "owner-contract-invalid")
         components[name] = _compile_builder(raw, path)

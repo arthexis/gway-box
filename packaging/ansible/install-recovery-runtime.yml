@@ -89,6 +89,38 @@
           ansible.builtin.assert:
             that:
               - adapter_after.stat.isreg and adapter_after.stat.nlink == 1 and adapter_after.stat.uid == 0 and adapter_after.stat.gid == 0 and adapter_after.stat.mode == '0644' and adapter_after.stat.checksum == adapter_sha
+        - name: Inspect immutable archive modules outside the private provider
+          ansible.builtin.stat:
+            path: "/opt/gway-box/scripts/archive-{{ item.name }}-{{ item.sha }}.py"
+            follow: false
+            checksum_algorithm: sha256
+          loop: &archive_modules
+              - {name: root, sha: "c6e710e1340c6a31f1bfc84bfac98327bec0f8fc66b2098474a32d7be947853c"}
+              - {name: media, sha: "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1"}
+          register: archive_before
+        - name: Reject linked or altered archive modules
+          ansible.builtin.assert:
+            that:
+              - not item.stat.exists or (item.stat.isreg and item.stat.nlink == 1 and item.stat.uid == 0 and item.stat.gid == 0 and item.stat.mode == '0644' and item.stat.checksum == item.item.sha)
+          loop: "{{ archive_before.results }}"
+        - name: Publish only the two public modules used by the current archive writer
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../../owners/components/{{ item.name }}.py"
+            dest: "/opt/gway-box/scripts/archive-{{ item.name }}-{{ item.sha }}.py"
+            owner: root
+            group: root
+            mode: '0644'
+            follow: false
+            force: false
+          loop: *archive_modules
+        - name: Verify archive bytes before publishing the writer
+          ansible.builtin.stat:
+            path: "/opt/gway-box/scripts/archive-{{ item.name }}-{{ item.sha }}.py"
+            follow: false
+            checksum_algorithm: sha256
+          loop: *archive_modules
+          register: archive_after
+          failed_when: not archive_after.stat.isreg or archive_after.stat.nlink != 1 or archive_after.stat.uid != 0 or archive_after.stat.gid != 0 or archive_after.stat.mode != '0644' or archive_after.stat.checksum != item.sha
     - name: Copy the enumerated inactive source closure
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../../{{ item }}"

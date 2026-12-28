@@ -61,6 +61,28 @@ class OwnerPreview(unittest.TestCase):
                 with patch.object(r.time,"time",return_value=token["valid_until"]), self.assertRaises(ValueError):
                     r._archive_execute(token)
 
+    def test_archive_modules_match_installer_without_using_legacy_provider(self):
+        r = composer.installed
+        play = (ROOT/"packaging/ansible/install-recovery-runtime.yml").read_text()
+        files = {}
+        for name in ("media", "root"):
+            raw = (ROOT/"owners/components"/(name+".py")).read_bytes()
+            pin = hashlib.sha256(raw).hexdigest()
+            self.assertIn(pin, play)
+            files[ROOT/"scripts"/("archive-"+name+"-"+pin+".py")] = raw
+
+        def read(path, *, uid, private):
+            self.assertEqual((uid, private), (0, False))
+            return files[path]
+
+        with patch.object(r, "_read", side_effect=read):
+            media, power = r._archive_components()
+            self.assertTrue(callable(power))
+            self.assertTrue(callable(media.__globals__["_require_clean"]))
+            for path, raw in files.items():
+                with patch.dict(files, {path:raw + b"# drift"}), self.assertRaises(ValueError):
+                    r._archive_components()
+
     def test_admission_systemd_252(self):
         receiver = composer.installed
         own = b"  123 gway-box-owner-once.service start running\n"
