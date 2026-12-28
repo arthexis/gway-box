@@ -759,6 +759,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertIn(hashlib.sha256(slave).hexdigest(), play)
         self.assertIn("box_unit.results[1].stat.checksum in [isolated_sha, slave_sha]", play)
         self.assertIn("'PrivateMounts=no'", play)
+        self.assertIn("existing_writer.stat.exists or (owner_proposal.stdout | from_json).coverage.dispatch_proposal is defined", play)
+        self.assertIn("when: not existing_writer.stat.exists", play)
         self.assertIn("BOX_OWNER_UNIT static-inactive", play)
         self.assertIn("force: false", play)
         self.assertNotIn("[Install]", unit.decode())
