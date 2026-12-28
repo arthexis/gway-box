@@ -1,13 +1,18 @@
 # Single-use manual owner operation for gway-001
 
 This static owner unit has no timer, install target, user command, environment
-input or Remote grant. It is deliberately outside the inactive 37-file
-installation. GitHub's existing installer may deliver the reviewed runtime
-only. It cannot enroll this unit, write its approval or start a copy.
-Never run privileged code from the Actions checkout. Only the authenticated
-system owner through the existing managed root channel on 001 can provision
-the reviewed unit and local policy. Do not delegate general systemctl,
-Python, sudo or Ansible access. Do not route through an unresolved broker.
+input or Remote grant. The reviewed 001 owner play can publish only the exact
+packaged unit beside the 38-file inactive runtime. It checks for revocation,
+a pending run, conflicting units and overrides, then verifies a static
+inactive service. No timer or execution is enabled.
+
+On first install the owner composer reads existing protected review.json,
+selection.json, approval.json, recovery-policy.json and the group contracts
+named by the pinned inventory in /etc/gway-box. It uses the installed site
+and linked proposal. No previous dispatch is needed. Missing inputs are
+reported by logical name only. An existing recurring pair is never replaced.
+The manual receiver remains responsible for validating the authenticated
+order and live media before publishing a dispatch.
 
 ## Before provisioning
 
@@ -15,7 +20,7 @@ Python, sudo or Ansible access. Do not route through an unresolved broker.
    other device users and pending work for the duration. The job and process
    observations are additional checks, not mutual exclusion. The existing
    Box transfer transaction, package protection and held owner scopes apply.
-2. Verify the exact approved inactive runtime receipt and its 37 files.
+2. Verify the exact approved inactive runtime receipt and its 38 files.
    In the private owner context compare local decisions via the owner
    preview. Keep a legacy site only when the approved dispatch still uses
    that site and there is no conflicting local profile. A local profile
