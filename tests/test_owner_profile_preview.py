@@ -339,6 +339,74 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual(conn.execute("pragma integrity_check").fetchone(), ("ok",))
             self.assertFalse(self.grant.exists())
 
+    def test_system_directories_and_residual_configuration(self):
+        self.owner_inputs()
+        client = self.root/"usr/lib/postgresql/16/bin/psql"
+        client.parent.mkdir(parents=True)
+        client.write_bytes(b"client")
+        config = self.root/"etc/postgresql/16/main/conf.d/unused.conf"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b"# residual")
+        objects = self.root/"var/lib/gway-desktop-artifacts/objects"
+        objects.mkdir(parents=True)
+        (objects/"opaque").write_bytes(b"keep")
+        for name in ("var/lib/gway-mcp-deploy", "etc/gway-mcp-providers",
+                     ".local/share/gway-agent-ops", ".config/gway-agent-ops",
+                     "etc/gway-agent-ops", "etc/gway-ap-kiosk",
+                     ".local/share/gway-rfid", ".config/gway-rfid",
+                     ".local/share/gway-lcd-sound", ".config/gway-lcd-sound"):
+            path = self.root/"home/arthe"/name if name.startswith(".") else self.root/name
+            path.mkdir(parents=True)
+        draft = composer.owner_material(self.root)
+        before = self.snapshot()
+        plan = composer.public_plan(self.root, draft)
+        for key in ("agent-state", "desktop-blobs", "remote-receipts", "peripheral-config"):
+            self.assertEqual(plan["candidates"][key], "retain-in-system-base")
+        self.assertIn("postgres", plan["omitted"])
+        self.assertEqual(self.snapshot(), before)
+        (config.parent.parent/"postgresql.conf").touch()
+        self.assertIn("postgres", composer.public_plan(self.root, draft)["pending"])
+        objects.rename(objects.with_name("old"))
+        objects.symlink_to(objects.with_name("old"))
+        self.assertIn("desktop-blobs", composer.public_plan(self.root, draft)["pending"])
+
+    def test_dynamic_user_alias_is_not_followed_as_a_generic_path(self):
+        import sqlite3
+        self.owner_inputs()
+        draft = composer.owner_material(self.root)
+        alias = self.root/"var/lib/gway-fault-retention"
+        store = alias.parent/"private"/alias.name
+        store.mkdir(parents=True)
+        (alias.parent/"private").chmod(0o700)
+        (self.root/"proc/42").mkdir(parents=True)
+        alias.symlink_to("private/" + alias.name)
+        db = store/"faults.sqlite3"
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("create table test(i integer)")
+        db.chmod(0o600)
+        store.chmod(0o700)
+        state = dict(MainPID="42", ActiveState="active", StateDirectory=alias.name, DynamicUser="yes")
+        with patch.object(composer, "unit_observation", return_value=state):
+            plan = composer.reconcile_local(self.root, draft)
+            row = plan["candidates"]["remote-fault-history"]
+            self.assertEqual([s["kind"] for s in row["sources"]], ["sqlite", "preserve-link"])
+            self.assertEqual(plan["native_sqlite"], ("/var/lib/private/gway-fault-retention/faults.sqlite3",))
+            state["DynamicUser"] = "no"
+            self.assertIn("remote-fault-history", composer.public_plan(self.root, draft)["pending"])
+            state["DynamicUser"] = "yes"
+            alias.unlink()
+            alias.symlink_to("../other")
+            self.assertIn("remote-fault-history", composer.public_plan(self.root, draft)["pending"])
+
+    def test_reports_literal_scope_and_no_remote_cursor_inference(self):
+        with patch.object(composer, "unit_observation", return_value={
+                "ExecStart": "forward --state /var/lib/ocpp-reports/forward.sqlite ;"}):
+            self.assertEqual(composer.reports_state(), "/var/lib/ocpp-reports/forward.sqlite")
+        for command in ("--state /tmp/x.sqlite", "--state $PRIVATE", "--state /var/lib/ocpp-reports/a.sqlite --state /other"):
+            with patch.object(composer, "unit_observation", return_value={"ExecStart": command}):
+                with self.assertRaises(ValueError):
+                    composer.reports_state()
+
     def test_no_staging_when_preview_requested(self):
         with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()):
