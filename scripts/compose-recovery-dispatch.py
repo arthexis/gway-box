@@ -996,18 +996,38 @@ PRIOR_RUNTIME = {
 }
 
 
+# Reconstruct the pre-upgrade runtime digest only for byte-exact comparisons.
+# No policy, selector or approval field is changed by migration.
+RUNTIME_191 = {
+    "docs/recovery/policy-v1.schema.json": "153c4efdbd98ff987b9e94a37de2fa6bc0526b7444d473b03f59f4a2222d4c22",
+    "scripts/recovery-policy.py": "2ffff4cfce5cbbd0af289b727616f916d4112004a50bdf87e0d406286595aa25",
+    "scripts/gway-box.py": "d02ee54563bc4e2c180cd6ca4f87980fa0e1d40b0c7a74c7635b09b7146c6dc8",
+    "scripts/recovery-coordinator.py": "8efefb6cb4c9ffae587cf955471b86073b51755b7b0d0c413b63c70fcb13f111",
+    "scripts/recovery-selected-stage.py": "3eeba935614879e4a0d0ece6ad55fbb3ef2a9032b3c5a17bc6817595a9271996",
+    "scripts/recovery-timer.py": "35f2a70c80f516c51b323a6ba0ec7b9f72ba7ca4d006a4a67c25d72c3433678f",
+    "scripts/recovery-opportunity.py": "2f4ac2487f58c136023604248c470a6a8f8f63aeb96821933765726f4bdffab1",
+    "scripts/recovery-schedule.py": "fb29353549543a49cc77491cbdb39926b388080a93f4b9afb9c5b28b3e383c8a",
+    "scripts/recovery-installed.py": "9db4261fa8993788c196d7f3cfb55a4444db024af2cd6463465a3955d5702926",
+    "scripts/recovery-base.py": "7533f998cf78336909c105be6aa1a901aea8e307582ac75e972e988c924ad8c7"
+}
+
 RUNTIME_189 = {
     "scripts/recovery-base.py": "b769724b0efd12d75a4ebd49a6e5628b1d3c09797de37a60d0bbb84976f532e9",
     "scripts/recovery-installed.py": "59f54ed4e294d2dfb7f6d645bcba60e29ee9ffab076aac7831790e7202752ed1",
 }
 
 
-def prior_review(draft, *, proposal_release=False, system_release=False):
+def prior_review(draft, *, proposal_release=False, system_release=False, on_demand_upgrade=False):
     inventory, _, _, pins = source_inputs()
     order = [row["id"] for row in inventory["groups"]]
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
     require(not (proposal_release and system_release))
+    manifest.update(RUNTIME_191)
+    if on_demand_upgrade:
+        require(not proposal_release and not system_release)
+        previous = dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))
+        return dict(draft, source_sha256=digest(previous))
     manifest.update(RUNTIME_189)
     if system_release:
         previous = dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))
@@ -1147,6 +1167,8 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
         # Compare the complete canonical proposal including selectors, private
         # decisions, plan and previous link. Only the known runtime pin may differ.
         old = dict(proposal, inputs_sha256=digest(prior_review(draft, system_release=True)))
+        if stored != private.encode_private(old):
+            old = dict(proposal, inputs_sha256=digest(prior_review(draft, on_demand_upgrade=True)))
         require(stored == private.encode_private(old))
         archive_sources(old)
     else:
@@ -1318,7 +1340,8 @@ def stage_owner_review(root):
     target = folder / "owner-proposal.json"
     if os.path.lexists(target):
         before = installed._read(target, uid=os.geteuid(), private=True)
-        if before != private.encode_private(draft) and before != private.encode_private(prior_review(draft)):
+        if before not in (private.encode_private(draft), private.encode_private(prior_review(draft)),
+                          private.encode_private(prior_review(draft, on_demand_upgrade=True))):
             return status("owner-review-drift")
         require(not existing())
         return receipt("unchanged", draft, before)

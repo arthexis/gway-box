@@ -552,6 +552,13 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
     def test_exact_previous_runtime_only_preserves_review(self):
         target = self.owner_inputs()
         draft = composer.owner_material(self.root)
+        upgrade = composer.prior_review(draft, on_demand_upgrade=True)
+        self.assertNotEqual(upgrade["source_sha256"], draft["source_sha256"])
+        target.write_bytes(composer.private.encode_private(upgrade))
+        target.chmod(0o600)
+        before = self.snapshot()
+        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        self.assertEqual(before, self.snapshot())
         old = composer.prior_review(draft)
         self.assertNotEqual(old["source_sha256"], draft["source_sha256"])
         target.write_bytes(composer.private.encode_private(old))

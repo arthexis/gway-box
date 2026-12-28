@@ -70,7 +70,7 @@ class SelectedStageTests(unittest.TestCase):
             "groups": [{"id": row["id"], "owner_restore_evidence_sha256": "c"*64} for row in self.graph["groups"]]}
         self.policy = json.loads((ROOT / "docs/recovery/gway-001.example.json").read_text())
         self.policy["storage"].update(generation_strategy="independent-media", preserve_last_good=True)
-        self.policy.update(box_id=self.selection["box_id"], enabled=True)
+        self.policy.update(box_id=self.selection["box_id"])
         self.policy["content"]["include"] = [str(self.source)]
         self.clock = patch.object(selected, "datetime", wraps=datetime)
         self.clock.start().now.return_value = datetime(2026, 12, 20, 18, 5, tzinfo=timezone.utc)

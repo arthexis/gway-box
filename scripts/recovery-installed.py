@@ -705,12 +705,16 @@ class Attempt:
         try:
             raw = _read(AUTHORIZATION, uid=0, private=True)
             record = _parse(raw)
-            selected.inv.fields(record, ("schema_version", "dispatch_sha256", "enabled",
+            legacy = record.get("schema_version") == 1
+            selected.inv.fields(record, ("schema_version", "dispatch_sha256",
                 "erase_enrollment_sha256", "modes", "valid_from", "valid_until")
+                + (("enabled",) if legacy else ())
                 + (("single_use", "selection_sha256") if self.pilot else ())
                 + (("revisions",) if "revisions" in record else ()))
-            require(record["enabled"] is True, "owner-policy-revoked")
-            require(type(record["schema_version"]) is int and record["schema_version"] == 1
+            # A revoked legacy credential is distinct from an idle policy.
+            if legacy:
+                require(record["enabled"] is True, "owner-policy-revoked")
+            require(type(record["schema_version"]) is int and record["schema_version"] in (1, 2)
                     and record["dispatch_sha256"] == self.pin and type(record["modes"]) is list
                     and self.mode in record["modes"] and set(record["modes"]) <= set(self.modes)
                     and len(record["modes"]) == len(set(record["modes"])), "run-authority-invalid")
