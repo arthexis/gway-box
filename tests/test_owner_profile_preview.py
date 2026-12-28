@@ -707,7 +707,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mounted.copy_boundary.return_value = True
             def copy_archive(target=enrollment):
                 return composer.write_admitted_archive(proposal, approved_digest=composer.digest(proposal),
-                    mounted=mounted, source_root=source, source_firmware=boot, exclusions=[], settings=settings,
+                    mounted=mounted, source_root=source, source_firmware=boot, exclusions=[], settings={k:v for k,v in settings.items() if k != "exclusions"},
                     enrollment=target, source_identity=dict(root_uuid="old-r", boot_uuid="old-b",
                     root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60)
             with self.assertRaises(ValueError):
