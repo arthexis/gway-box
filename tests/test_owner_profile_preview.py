@@ -762,6 +762,85 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     self.assertEqual(db.execute("SELECT n FROM data").fetchone(), (37,))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+            # Drive the installed service entrypoint with disposable directories.
+            # Only hardware, live credentials, clock window and source locations
+            # are substituted. Exercise the real grant, intent and terminal receipt.
+            receiver = composer.installed
+            state = self.root/"pilot"
+            trial = self.root/"second"/"assembly"
+            trial.mkdir(parents=True)
+            for part in ("root", "firmware"):
+                (trial/part).mkdir()
+            mounted.started = False
+            mounted.target_root, mounted.target_firmware = trial/"root", trial/"firmware"
+            owner.paths = {"root":mounted.target_root, "firmware":mounted.target_firmware}
+            owner.device = {"device":"/dev/sdb"}
+            owner.recheck = lambda: {"target_device_number":"8:16"}
+            flags["enrollment_sha256"] = owner.binding["enrollment_sha256"]
+            mounted.copy_health.return_value = True
+            def activate(pin, check, deadline):
+                self.assertFalse(mounted.started)
+                self.assertTrue(check())
+                self.assertTrue((state/"consumed.json").is_file())
+                self.assertEqual(pin, flags["enrollment_sha256"])
+                mounted.started = True
+            mounted.prepare_disposable.side_effect = activate
+            def authorities(bundle, runtime):
+                owner.bundle = bundle
+                return {"hold_custody":lambda *args: contextlib.nullcontext(owner),
+                        "media_scope":lambda *args, **kw: contextlib.nullcontext(mounted)}
+            real_writer = receiver.write_admitted_archive
+            def local_writer(*args, **kw):
+                self.assertEqual(kw["source_root"],Path("/"))
+                kw.update(source_root=source, source_firmware=boot)
+                return real_writer(*args, **kw)
+            def layout(proposal, policy, target, review):
+                return (dict(review=review, enrollment=target, plan={"base_capture":spec}), [],
+                        {k:v for k,v in settings.items() if k!="exclusions"})
+            def mock(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, **kwargs))
+            mock(receiver, "PILOT_STATE", new=state)
+            mock(receiver, "AUTHORIZATION", new=self.root/"grant")
+            mock(receiver, "_pilot_idle")
+            mock(receiver, "_pilot_recheck")
+            mock(receiver, "_archive_selection")
+            mock(receiver, "_archive_layout", side_effect=layout)
+            mock(receiver, "_archive_components", return_value=(authorities, lambda *a:None))
+            mock(receiver, "write_admitted_archive", side_effect=local_writer)
+            mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
+            mock(receiver.coordinator.notices, "Episode")
+            mock(receiver.coordinator, "_initial_budget", return_value=dict(initial_budget_verified=True,
+                 resource_pressure_clear=True, private_staging_storage_verified=True, staging_binding=(1,2)))
+            mock(receiver.coordinator, "_paced_sample")
+            identity = dict(root_uuid="old-r",boot_uuid="old-b",root_partuuid="r",boot_partuuid="b")
+            mock(receiver, "_archive_inputs", return_value=(proposal,b"policy",{},enrollment,identity))
+            close = int(time.time())+20000
+            mock(receiver, "_archive_window", side_effect=lambda raw, pol, now, request:
+                 (dict(request_id=request,box_id="gway-001"), close))
+            token = receiver.archive_grant("b"*32)
+            state.mkdir(mode=0o700)
+            mock(receiver, "sys", new=SimpleNamespace(flags=SimpleNamespace(isolated=True), dont_write_bytecode=True))
+            mock(receiver.socket, "gethostname", return_value="gway-001")
+            mock(receiver.os, "getresuid", return_value=(0,0,0))
+            def read_private(path, **opts):
+                return {receiver.AUTHORIZATION:json.dumps(token).encode(), receiver.POLICY:b"policy",
+                        receiver.OWNER_PROPOSAL:json.dumps(proposal).encode()}[path]
+            mock(receiver, "_read", side_effect=read_private)
+            for bad in ({"enabled":False}, {"valid_until":0}, {"selection_sha256":"a"*64},
+                        {"erase_enrollment_sha256":"0"*64}, {"dispatch_sha256":"0"*64}):
+                with patch.dict(token,bad), self.assertRaises(ValueError):
+                    receiver._pilot_execute()
+            mounted.prepare_disposable.assert_not_called()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(receiver.pilot_main(),0)
+            terminal=json.loads((state/"terminal.json").read_bytes())
+            self.assertEqual(terminal["status"],"pending-boot")
+            self.assertEqual(terminal["restore_exceptions"],card.REPORTS_WARNING)
+            self.assertFalse(terminal["restore_verified"])
+            with self.assertRaises(ValueError):
+                receiver._pilot_execute()
+            mounted.prepare_disposable.assert_called_once()
+
     def test_archive_device_inputs_require_independent_identity(self):
         import test_recovery_media as fixture
         case = fixture.MediaTests()
