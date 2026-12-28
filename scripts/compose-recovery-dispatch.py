@@ -1149,6 +1149,67 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
                 restore_exceptions=plan["restore_exceptions"], approved=False, dispatch_created=False)
 
 
+def archive_sources(proposal):
+    """Derive the existing base writer's inputs, never application replay proof."""
+    require(proposal["schema_version"] == 3 and proposal["kind"] == "owner-dispatch-proposal"
+            and proposal["modes"] == ["manual"] and all(proposal[k] is False for k in
+                ("approved", "admitted", "media_authorized", "dispatch_created")))
+    selection = proposal["template"]["selection"]
+    plan = proposal["template"]["plan"]
+    require(proposal["plan_sha256"] == digest(plan) and plan["selection_sha256"] == digest(selection)
+            and plan["strategy"] == "local-system-v1" and selection["box_id"] == BOX
+            and selection["scope"] == "full-system-complete-kindle-archive-only"
+            and selection["kindle_disposition"] == "archive-only-v1"
+            and selection["omitted"] == installed.PILOT_ABSENCES
+            and plan["restore_exceptions"] == runtime.card.REPORTS_WARNING
+            and plan["initialize_cursor"] is False and plan["forwarding_enabled"] is False)
+    by_id = {b["id"]: b for b in selection["bindings"]}
+    require(len(by_id) == len(selection["bindings"])
+            and by_id.keys() == installed.PILOT_RESOURCES - installed.PILOT_ABSENCES.keys())
+    layout = {(r["resource"], r["source"]):r for r in plan["source_layout"]}
+    require(len(layout) == len(plan["source_layout"]))
+    native, paths, identities = set(), set(), set()
+    for key, binding in by_id.items():
+        require(binding["selectors"])
+        for src in binding["selectors"]:
+            path = runtime.assembly.base_capture.path(src["path"])
+            identity = src["device"], src["inode"]
+            require(path not in paths and identity not in identities)
+            paths.add(path)
+            identities.add(identity)
+            row = layout.pop((key, src["id"]), None)
+            firmware = key == "boot-root" and path.parent == Path("/boot/firmware")
+            require(row and row["volume"] == ("firmware" if firmware else "root")
+                    and row["destination"] == (path.name if firmware else str(path.relative_to("/"))))
+            if src["kind"] == "sqlite":
+                native.add(str(path))
+    require(not layout and sorted(native) == plan["native_sqlite"])
+    trees, = by_id["worktrees"]["selectors"]
+    archive = Path(trees["path"]) / "kindle-postbox"
+    require(by_id["kindle-state"]["method"] == "archive-only"
+            and {Path(x["path"]) for x in by_id["kindle-state"]["selectors"]} ==
+                {archive/"state", archive/"devices"})
+    return paths, sorted(native)
+
+
+def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
+                      max_bytes, max_inodes, retries):
+    """Use in-place base coverage. No selected overlays, raw DB archives or guesses."""
+    paths, databases = archive_sources(proposal)
+    base = runtime.assembly.base_capture
+    for name in (*exclusions, *runtime_ipc, *swap):
+        excluded = base.path(str(name))
+        require(not any(excluded == p or excluded in p.parents or p in excluded.parents for p in paths))
+    for p in paths:
+        require(not any(Path("/")/d == p or Path("/")/d in p.parents for d in base.RUNTIME_DIRS
+                        if d != "boot/firmware"))
+    return base.validate(dict(schema_version=1, strategy="local-system-v1",
+                              native_sqlite=databases, raw_sqlite_archives=[],
+                              mutable_files=list(mutable_files), runtime_ipc=list(runtime_ipc),
+                              swap=list(swap), max_bytes=max_bytes, max_inodes=max_inodes,
+                              retries=retries))
+
+
 def initial_distribution(root, proposal, changed, now):
     """First install uses the native private inputs, never a historical dispatch."""
     folder = root / "etc/gway-box"
@@ -1169,6 +1230,12 @@ def initial_distribution(root, proposal, changed, now):
              "policy":"recovery-policy.json", **{g:g+".json" for g in groups}}
     missing = sorted(k for k, v in files.items() if not os.path.lexists(folder/v))
     if missing:
+        if proposal and proposal["template"]["selection"]["omitted"] == installed.PILOT_ABSENCES:
+            paths, databases = archive_sources(proposal)
+            return receipt("archive-sources-resolved", source_count=len(paths),
+                           native_sqlite=len(databases), restore_verified=False,
+                           restore_exceptions=proposal["template"]["plan"]["restore_exceptions"],
+                           application_replay=False, legacy_missing=missing)
         return receipt("private-inputs-incomplete", missing=missing)
     def snapshot():
         require(not changed() and installed._parse(read(folder / installed.OWNER_PROPOSAL.name)) == proposal)

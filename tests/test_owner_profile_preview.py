@@ -638,6 +638,69 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         for token in ("state: started", "state: restarted", "enabled: true", "ansible.builtin.shell"):
             self.assertNotIn(token, play)
 
+    def exercise_archive_copy(self, proposal):
+        import copy
+        import sqlite3
+        import time
+        settings = dict(exclusions=[], mutable_files=[], runtime_ipc=[], swap=[],
+                        max_bytes=32*1024**2, max_inodes=2000, retries=2)
+        spec = composer.archive_base_spec(proposal, **settings)
+        self.assertEqual(len(spec["native_sqlite"]), 2)
+        for excluded in ("/db", "/repos/kindle-postbox", "/var/lib/private"):
+            with self.assertRaises(ValueError):
+                composer.archive_base_spec(proposal, **dict(settings, exclusions=[excluded]))
+        corrupt = copy.deepcopy(proposal)
+        corrupt["template"]["plan"]["source_layout"][0]["destination"] = "etc/shadow"
+        corrupt["plan_sha256"] = composer.digest(corrupt["template"]["plan"])
+        with self.assertRaises(ValueError):
+            composer.archive_base_spec(corrupt, **settings)
+        if not Path("/usr/bin/rsync").is_file():
+            return
+        source, boot, dest = self.root/"fixture", self.root/"firmware", self.root/"assembly"
+        for path in (source/"etc", boot, dest/"root", dest/"firmware"):
+            path.mkdir(parents=True)
+        (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\\nPARTUUID=b /boot/firmware vfat defaults 0 2\\n")
+        (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\\n")
+        (boot/"config.txt").write_text("arm_64bit=1\\n")
+        with contextlib.ExitStack() as stack:
+            for row in proposal["template"]["selection"]["bindings"]:
+                for item in row["selectors"]:
+                    path = source/item["path"][1:]
+                    if row["id"] == "boot-root":
+                        path = boot/path.name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if item["kind"] == "sqlite":
+                        db = stack.enter_context(contextlib.closing(sqlite3.connect(path)))
+                        db.execute("PRAGMA journal_mode=WAL")
+                        db.execute("CREATE TABLE data(n)")
+                        db.execute("INSERT INTO data VALUES(37)")
+                        db.commit()
+                    elif item["kind"] == "preserve-link":
+                        path.symlink_to("private/gway-fault-retention")
+                    elif item["kind"] == "directory":
+                        path.mkdir(exist_ok=True)
+                        (path/"file").write_bytes(b"archive")
+                    else:
+                        path.write_bytes(b"fixture")
+            result = composer.runtime.assembly.base_capture.build(
+                spec, root=dest/"root", firmware=dest/"firmware", source_root=source,
+                source_firmware=boot, exclusions=[], mappings=[], selected_sqlite=(),
+                enrollment={"partitions":[{"partuuid":"new-b"},{"partuuid":"new-r"}]},
+                source_identity=dict(root_uuid="old-r", boot_uuid="old-b",root_partuuid="r",boot_partuuid="b"),
+                guard=lambda: True, deadline=time.monotonic()+60, capture_pin=composer.digest(spec), on_target=True)
+            self.assertEqual(result["status"], "base-generated")
+            self.assertNotIn("new-r", (source/"etc/fstab").read_text())
+            self.assertIn("new-r", (dest/"root/etc/fstab").read_text())
+            self.assertTrue((dest/"root/var/lib/gway-fault-retention").is_symlink())
+            for name in ("state", "devices"):
+                self.assertEqual((dest/"root/repos/kindle-postbox"/name/"file").read_bytes(), b"archive")
+            for name in spec["native_sqlite"]:
+                target = dest/"root"/name[1:]
+                self.assertFalse(Path(str(target)+"-wal").exists())
+                with contextlib.closing(sqlite3.connect(target.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+                    self.assertEqual(db.execute("SELECT n FROM data").fetchone(), (37,))
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
     def test_effective_plan_no_phantom_destinations_or_approval(self):
         import copy
         self.owner_inputs()
@@ -666,6 +729,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                      dispatch_created=False, native_sqlite=("/db/warehouse", "/var/lib/private/gway-fault-retention/faults.sqlite3"),
                      exceptions={"reports-cursors":"continuity-unknown-review-before-forwarding"})
         proposal = composer.dispatch_proposal(draft, local)
+        self.exercise_archive_copy(proposal)
         plan = proposal["template"]["plan"]
         self.assertFalse(plan["forwarding_enabled"] or plan["initialize_cursor"])
         self.assertEqual(plan["restore_exceptions"], local["exceptions"])
