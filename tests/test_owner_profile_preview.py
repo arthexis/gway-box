@@ -602,9 +602,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         group = dict(id="reports-replay", members=["reports-warehouse"])
         expected = {"sha256":"a"*64}
         record = {"binding":"b"*64}
-        row = dict(group=group["id"], selection="c"*64, valid_from=1, valid_until=100,
+        row = dict(group=group["id"], selection=digest({}), valid_from=1, valid_until=100,
                    resources={"reports-warehouse":record}, services={"reports.service":expected})
-        bundle = dict(inventory=dict(groups=[group]), selection={}, review={"selection_sha256":"c"*64},
+        bundle = dict(inventory=dict(groups=[group]), selection={}, review={"selection_sha256":digest({})},
                       approval=dict(groups=[dict(id=group["id"], owner_restore_evidence_sha256=digest(row))],
                           resources=[dict(id="reports-warehouse", binding_sha256=record["binding"],
                                           owner_evidence_sha256=digest(record))]))
