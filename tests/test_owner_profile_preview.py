@@ -407,6 +407,95 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 with self.assertRaises(ValueError):
                     composer.reports_state()
 
+    def test_optional_cursor_absence_is_not_a_first_ack_or_a_grant(self):
+        path = "/var/lib/ocpp-reports/forward.sqlite"
+        directory = self.root / "var/lib/ocpp-reports"
+        directory.mkdir(parents=True)
+        (directory/"warehouse.sqlite").write_bytes(b"preserve")
+        def names(relative):
+            return [p.name for p in (self.root/relative).iterdir()]
+        def idle():
+            return True
+        before = self.snapshot()
+        self.assertTrue(composer.optional_sqlite_absent(names, path, idle=idle))
+        self.assertEqual(before, self.snapshot())
+        for extra in ("", "-wal", "-shm", "-journal", ".old"):
+            side = directory/("forward.sqlite" + extra)
+            side.touch()
+            self.assertFalse(composer.optional_sqlite_absent(names, path, idle=idle))
+            side.unlink()
+        guards = iter((True, False))
+        self.assertFalse(composer.optional_sqlite_absent(names, path, idle=lambda: next(guards)))
+        changes = iter(([], ["forward.sqlite"]))
+        self.assertFalse(composer.optional_sqlite_absent(lambda _: next(changes), path, idle=idle))
+        with self.assertRaises(FileNotFoundError):
+            composer.optional_sqlite_absent(names, "/missing/state.sqlite", idle=idle)
+
+    def test_disabled_forwarder_requires_same_path_and_no_timer(self):
+        path = "/var/lib/ocpp-reports/forward.sqlite"
+        service = dict(LoadState="loaded", ActiveState="inactive",
+                       UnitFileState="disabled", MainPID="0")
+        timer = dict(LoadState="not-found", ActiveState="inactive")
+        def show(unit, fields):
+            if fields == ("ExecStart",):
+                return dict(ExecStart="forward --state " + path)
+            return timer if unit.endswith(".timer") else service
+        with patch.object(composer, "unit_observation", side_effect=show):
+            self.assertTrue(composer.forwarder_idle(path))
+            def missing(*args):
+                raise FileNotFoundError()
+            omitted, pending, exceptions = {}, {}, {}
+            self.assertIsNone(composer.cursor_disposition(
+                path, lambda _: ["warehouse.sqlite"], missing, omitted, pending, exceptions))
+            self.assertEqual(omitted, {"reports-cursors":"disabled-forwarder-no-local-state"})
+            self.assertFalse(pending)
+            self.assertEqual(exceptions, {"reports-cursors":"continuity-unknown-review-before-forwarding"})
+            self.assertEqual(composer.cursor_disposition(
+                path, lambda _: [], lambda *_: "real", {}, {}, {}), ("paired-cursor-review", ["real"]))
+            self.assertFalse(composer.forwarder_idle(path+".other"))
+            timer["LoadState"] = "loaded"
+            self.assertFalse(composer.forwarder_idle(path))
+            timer["LoadState"] = "not-found"
+            service["ActiveState"] = "active"
+            self.assertFalse(composer.forwarder_idle(path))
+
+    def test_warehouse_restore_and_closed_receipt_preserve_forwarding_limit(self):
+        import sqlite3
+        import time
+        runtime = composer.runtime
+        card = runtime.card
+        source = self.root/"warehouse.sqlite"
+        cursor = self.root/"forward.sqlite"
+        restored = self.root/"restored.sqlite"
+        with contextlib.closing(sqlite3.connect(source)) as db:
+            db.execute("pragma journal_mode=wal")
+            db.execute("create table sources(source_id text, cursor integer)")
+            db.execute("insert into sources values ('fixture', 17)")
+            db.commit()
+            runtime.assembly.base_capture._sqlite(source, restored, lambda: True, time.monotonic()+20)
+        with contextlib.closing(sqlite3.connect(restored.as_uri()+"?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("select cursor from sources").fetchall(), [(17,)])
+            self.assertEqual(db.execute("select name from sqlite_master where name='forward_cursors'").fetchall(), [])
+        limits = card.recovery_limits({"bindings":[{"id":"reports-warehouse"}]})
+        expected = {"restore_exceptions":{"reports-cursors":"continuity-unknown-review-before-forwarding"}}
+        self.assertEqual(limits, expected)
+        self.assertEqual(card.recovery_limits({"bindings":[]}), {})
+        request = "a"*32
+        attempt = self.root/("attempt-"+request)
+        attempt.mkdir(mode=0o700)
+        outcome = dict(schema_version=2, request_id=request, restore_verified=False, **limits)
+        prepared = "closed-"+runtime.digest(outcome)+".json"
+        runtime.supervisor.write_receipt(attempt, prepared, outcome)
+        result = runtime.publish_closed(attempt, outcome)
+        self.assertEqual(card.read_limits(result), expected)
+        saved = json.loads(card._boot_file(attempt, "copy-status.json"))
+        self.assertEqual(card.read_limits(saved), expected)
+        self.assertEqual(runtime.publish_closed(attempt, outcome), result)
+        with self.assertRaises(card.Deferred):
+            card.read_limits({"restore_exceptions":{"reports-cursors":"cleared"}})
+        self.assertFalse(cursor.exists())
+        self.assertFalse((self.root/"etc/systemd/system").exists())
+
     def test_no_staging_when_preview_requested(self):
         with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()):

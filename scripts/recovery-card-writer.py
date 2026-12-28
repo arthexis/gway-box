@@ -436,6 +436,25 @@ def assembly(root, firmware, enrollment, deadline):
             "enrollment_sha256": media.digest(media.normalize_enrollment(enrollment))}
 
 
+REPORTS_WARNING = {"reports-cursors": "continuity-unknown-review-before-forwarding"}
+
+
+def recovery_limits(selection):
+    # A local warehouse proves neither Collector acknowledgement nor delivery.
+    # Preserve this limit even if an acknowledgement file later reappears.
+    if any(row.get("id") == "reports-warehouse" for row in selection.get("bindings", ())):
+        return {"restore_exceptions": dict(REPORTS_WARNING)}
+    return {}
+
+
+def read_limits(receipt):
+    if "restore_exceptions" not in receipt:
+        return {}
+    if receipt["restore_exceptions"] != REPORTS_WARNING:
+        raise Deferred("unexpected restore exception")
+    return {"restore_exceptions": dict(REPORTS_WARNING)}
+
+
 def compare_copy(device, reference_root, reference_firmware, status_file, cancelled):
     """A fresh read-only session. Never promote or change the completed copy."""
     import json
@@ -450,6 +469,7 @@ def compare_copy(device, reference_root, reference_firmware, status_file, cancel
             or parent.name != "attempt-" + str(status.get("request_id"))
             or not REQUEST.fullmatch(str(status.get("request_id")))):
         raise Deferred("completed copy required")
+    limits = read_limits(status)
     class Review:
         def advance(self, count):
             if cancelled():
@@ -499,7 +519,7 @@ def compare_copy(device, reference_root, reference_firmware, status_file, cancel
                 raise Deferred("comparison root changed")
     progress.advance(0)
     matched = reference_root is not None
-    return {"status":"matches-supplied-reference" if matched else "readable-without-reference",
+    return {**limits, "status":"matches-supplied-reference" if matched else "readable-without-reference",
             "exhaustive_verified":matched, "scope":"root-and-firmware-manifests",
             "boot_tested":False, "production_last_good":False}
 

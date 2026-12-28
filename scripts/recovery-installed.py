@@ -1547,6 +1547,7 @@ def _resume_publication(bundle, pin, request, review, attempt, ledger):
         exhaustive_verified=False,offline_fs_check_verified=False,production_last_good=False,
         enrollment_sha256=review["enrollment_sha256"],candidate_identity=generation["candidate_identity"],
         marker_sha256=outcome["marker_sha256"])
+    expected.update(coordinator.card.recovery_limits(bundle.get("selection", {})))
     if "closure_sha256" in outcome:
         selected._sha(outcome["closure_sha256"])
         expected["closure_sha256"] = outcome["closure_sha256"]
@@ -2017,6 +2018,7 @@ def pilot_main():
                     and result.get("boot_tested") is False and result.get("restore_verified") is False)
         summary = dict(status="pending-boot" if complete else "incomplete",
                        request_id=result["request_id"], restore_verified=False)
+        summary.update(coordinator.card.read_limits(result))
         selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", summary)
         print(json.dumps(summary))
         return 0 if complete else 3
