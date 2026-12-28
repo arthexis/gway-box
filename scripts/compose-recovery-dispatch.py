@@ -318,7 +318,8 @@ def writer_layout(inventory, selection, supplied):
                 and not any(s["kind"] in ("repository-parent", "discovery-root") for s in sources))
         rows = pending.get(key, [])
         archive = key == "kindle-state" and binding.get("kindle_disposition") == "archive-only-v1"
-        system = key in ("boot-root", "node-identity") and all(s["kind"] == "file" for s in sources)
+        system = (key == "boot-root" and all(s["kind"] == "file" for s in sources)
+                  or key == "node-identity" and all(s["kind"] in ("directory", "file") for s in sources))
         if system or (key != "boot-root" and (selected._native(binding) or archive)):
             expected = []
             for source in sources:
@@ -724,7 +725,12 @@ def system_sources(root, key):
                 path.lstat()
             except FileNotFoundError:
                 continue
-            scan(path, rootdev)
+            # A fixed directory is a single owner output. The existing
+            # SystemSnapshot tree copier preserves literal member names,
+            # symlinks, ownership and xattrs without following child links.
+            meta = trusted(path, rootdev, True)
+            found.append(dict(path="/etc/" + name, kind="directory",
+                              device=meta.st_dev, inode=meta.st_ino))
         return "system-snapshot", found
 
     require(key == "boot-root")
@@ -1053,7 +1059,8 @@ def dispatch_proposal(draft, local):
             seen.add(ident)
             path = runtime.assembly.base_capture.path(name)
             if key in ("boot-root", "node-identity"):
-                require(source["kind"] == "file")
+                require(source["kind"] == "file" or
+                        (key == "node-identity" and source["kind"] == "directory"))
                 selected.selection_module.absolute_selector(name)
             part = path.name if key == "kindle-state" else "part-" + str(len(selectors))
             selectors.append(dict(source, id=part))
@@ -1105,8 +1112,10 @@ def public_plan(root, draft, plan=None):
                   pending=plan["pending"], omitted=plan["omitted"])
     result["counts"] = {k: len(v) for k, v in result.items()}
     result["restore_exceptions"] = plan["exceptions"]
-    result["system_files"] = {k: len(plan["candidates"][k]["sources"])
+    result["system_files"] = {k: sum(s["kind"] == "file" for s in plan["candidates"][k]["sources"])
                               for k in ("boot-root", "node-identity") if k in plan["candidates"]}
+    result["identity_directories"] = sum(s["kind"] == "directory" for s in
+                                         plan["candidates"].get("node-identity", {}).get("sources", []))
     return result
 
 
