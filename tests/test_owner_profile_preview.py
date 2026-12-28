@@ -85,7 +85,7 @@ class OwnerPreview(unittest.TestCase):
             scope = media.__globals__
             directory = self.root / "private-fixture"
             directory.mkdir()
-            owner = Mock(opened={"8:17":(123,)})
+            owner = Mock(opened={"8:17":(123,)}, isolated=True)
             for propagation in ("shared:7 master:3", "master:3"):
                 mountinfo = "29 22 179:2 / / rw " + propagation + " - ext4 /dev/root rw"
                 mount = Mock(side_effect=OSError(13, "sensitive-fixture"))
@@ -104,6 +104,18 @@ class OwnerPreview(unittest.TestCase):
                             self.assertRegex(reason, r"media-partition-line-\d+-os-errno-13")
                             mount.assert_called_once()
 
+            owner.isolated = False
+            shared = "29 22 179:2 / / rw shared:7 - ext4 /dev/root rw"
+            with patch.dict(scope, _text=lambda path:shared, _mount=mount), self.assertRaises(OSError):
+                with scope["ArchiveCustody"]._partition(owner, "8:17", "vfat", "ro", directory):
+                    self.fail("fixture must never mount")
+            foreign = "50 29 8:17 / /already-mounted rw - vfat /dev/sdb1 rw"
+            try:
+                scope["_check_mounts"](scope["_mountinfo"](foreign), ("8:17",), {}, allow_shared=True)
+            except ValueError as refusal:
+                self.assertRegex(r.public_reason(refusal), r"media-check-mounts-line-")
+            else:
+                self.fail("foreign target mount must block the archive")
             for path, raw in files.items():
                 with patch.dict(files, {path:raw + b"# drift"}), self.assertRaises(ValueError):
                     r._archive_components()
@@ -739,14 +751,14 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         unit = (ROOT/"packaging/systemd/gway-box-owner-once.service").read_bytes()
         play = (ROOT/"packaging/ansible/install-owner-review-001.yml").read_text()
         self.assertIn(hashlib.sha256(unit).hexdigest(), play)
-        self.assertIn(b"PrivateMounts=yes\n", unit)
-        self.assertIn(b"MountFlags=slave\n", unit)
-        old = unit.replace(b"MountFlags=slave\n", b"")
-        self.assertIn(hashlib.sha256(old).hexdigest(), play)
-        self.assertIn(hashlib.sha256(old.replace(b"PrivateMounts=yes\n", b"")).hexdigest(), play)
-        self.assertIn("'MountFlags=slave'", play)
-        self.assertIn("box_unit.results[1].stat.checksum in [previous_sha, isolated_sha]", play)
-        self.assertIn("'PrivateMounts=yes'", play)
+        self.assertNotIn(b"PrivateMounts=", unit)
+        self.assertNotIn(b"MountFlags=", unit)
+        isolated = unit.replace(b"UMask=0077\n", b"UMask=0077\nPrivateMounts=yes\n")
+        self.assertIn(hashlib.sha256(isolated).hexdigest(), play)
+        slave = isolated.replace(b"PrivateMounts=yes\n", b"PrivateMounts=yes\nMountFlags=slave\n")
+        self.assertIn(hashlib.sha256(slave).hexdigest(), play)
+        self.assertIn("box_unit.results[1].stat.checksum in [isolated_sha, slave_sha]", play)
+        self.assertIn("'PrivateMounts=no'", play)
         self.assertIn("BOX_OWNER_UNIT static-inactive", play)
         self.assertIn("force: false", play)
         self.assertNotIn("[Install]", unit.decode())
@@ -835,7 +847,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                     root_partuuid="r",boot_partuuid="b"),guard=lambda:True, deadline=time.monotonic()+60, prepare=prepare)
             with self.assertRaises(ValueError):
                 copy_archive(dict(enrollment, reader_serial="other"))
-            with patch.dict(flags, all_namespace_mounts_holders_swap_clear=False), self.assertRaises(ValueError):
+            flags.update(all_namespace_mounts_holders_swap_clear=False, isolated_mount_namespace_held=False)
+            with patch.dict(flags, target_health_verified=False), self.assertRaises(ValueError):
                 copy_archive()
             mounted.require_capacity.side_effect = ValueError("full")
             with self.assertRaises(ValueError):

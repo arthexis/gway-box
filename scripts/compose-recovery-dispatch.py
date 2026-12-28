@@ -1017,12 +1017,16 @@ RUNTIME_189 = {
 }
 
 
-def prior_review(draft, *, isolated_upgrade=False, archive_upgrade=False, proposal_release=False, system_release=False, on_demand_upgrade=False):
+def prior_review(draft, *, dedicated_upgrade=False, isolated_upgrade=False, archive_upgrade=False, proposal_release=False, system_release=False, on_demand_upgrade=False):
     inventory, _, _, pins = source_inputs()
     order = [row["id"] for row in inventory["groups"]]
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
     require(not (proposal_release and system_release))
+    pins["public_components"]["media"] = "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1"
+    if dedicated_upgrade:
+        manifest["scripts/recovery-installed.py"] = "62b0207eb6a6ef39517e5d6e15a128ceffca8bd826f5a2b59d7d90973ed87a5f"
+        return dict(draft, source_sha256=digest(dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))))
     if isolated_upgrade:
         require(not proposal_release and not system_release and not on_demand_upgrade and not archive_upgrade)
         manifest["scripts/recovery-installed.py"] = "b053ec535457ec23e7c09026fa610ddc0af1f0771a052b66245d8d8ef21117d4"
@@ -1181,6 +1185,8 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
             old = dict(proposal, inputs_sha256=digest(prior_review(draft, archive_upgrade=True)))
         if stored != private.encode_private(old):
             old = dict(proposal, inputs_sha256=digest(prior_review(draft, isolated_upgrade=True)))
+        if stored != private.encode_private(old):
+            old = dict(proposal, inputs_sha256=digest(prior_review(draft, dedicated_upgrade=True)))
         require(stored == private.encode_private(old))
         archive_sources(old)
     else:
@@ -1355,7 +1361,8 @@ def stage_owner_review(root):
         if before not in (private.encode_private(draft), private.encode_private(prior_review(draft)),
                           private.encode_private(prior_review(draft, on_demand_upgrade=True)),
                           private.encode_private(prior_review(draft, archive_upgrade=True)),
-                          private.encode_private(prior_review(draft, isolated_upgrade=True))):
+                          private.encode_private(prior_review(draft, isolated_upgrade=True)),
+                          private.encode_private(prior_review(draft, dedicated_upgrade=True))):
             return status("owner-review-drift")
         require(not existing())
         return receipt("unchanged", draft, before)
