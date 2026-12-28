@@ -869,6 +869,19 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 self.assertEqual(data.pop("previous_proposal_sha256"), composer.raw_hash(raw))
                 self.assertEqual(data, proposal)
                 self.assertFalse(self.grant.exists())
+            material = json.loads(target.read_bytes())
+            material["inputs_sha256"] = composer.digest(composer.prior_review(draft, system_release=True))
+            frozen = composer.private.encode_private(material)
+            target.write_bytes(frozen)
+            result = composer.stage_dispatch_proposal(self.root, draft, local, lambda: False, upgrading=True)
+            self.assertEqual(result["status"], "unchanged")
+            self.assertEqual(target.read_bytes(), frozen)
+            self.assertFalse(self.grant.exists())
+            for change in (dict(inputs_sha256="0"*64), dict(approved=True), dict(previous_proposal_sha256="0"*64)):
+                target.write_bytes(composer.private.encode_private(dict(material, **change)))
+                with self.assertRaises(ValueError):
+                    composer.stage_dispatch_proposal(self.root, draft, local, lambda: False, upgrading=True)
+            target.write_bytes(frozen)
             for changes in (dict(approved=True), dict(plan_sha256="0"*64), dict(media_authorized=True)):
                 with self.assertRaises(ValueError):
                     composer.link_previous(proposal, draft, composer.private.encode_private(dict(old, **changes)))

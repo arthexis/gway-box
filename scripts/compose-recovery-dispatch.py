@@ -1007,11 +1007,22 @@ PRIOR_RUNTIME = {
 }
 
 
-def prior_review(draft, *, proposal_release=False):
+RUNTIME_189 = {
+    "scripts/recovery-base.py": "b769724b0efd12d75a4ebd49a6e5628b1d3c09797de37a60d0bbb84976f532e9",
+    "scripts/recovery-installed.py": "59f54ed4e294d2dfb7f6d645bcba60e29ee9ffab076aac7831790e7202752ed1",
+}
+
+
+def prior_review(draft, *, proposal_release=False, system_release=False):
     inventory, _, _, pins = source_inputs()
     order = [row["id"] for row in inventory["groups"]]
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
+    require(not (proposal_release and system_release))
+    manifest.update(RUNTIME_189)
+    if system_release:
+        previous = dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))
+        return dict(draft, source_sha256=digest(previous))
     if proposal_release:
         manifest["scripts/recovery-installed.py"] = "7e266a6d6b2ed1ec2e7725138a805818435b2d8f6b1270761d09b40b37693210"
     else:
@@ -1142,7 +1153,16 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
     created = not os.path.lexists(target)
     if created:
         private.write_private_bytes(target, encoded, expected_parent=stamp)
-    require(installed._read(target, uid=os.geteuid(), private=True) == encoded and not existing())
+    stored = installed._read(target, uid=os.geteuid(), private=True)
+    if upgrading and not created and stored != encoded:
+        # Compare the complete canonical proposal including selectors, private
+        # decisions, plan and previous link. Only the known runtime pin may differ.
+        old = dict(proposal, inputs_sha256=digest(prior_review(draft, system_release=True)))
+        require(stored == private.encode_private(old))
+        archive_sources(old)
+    else:
+        require(stored == encoded)
+    require(not existing())
     plan = proposal["template"]["plan"]
     return dict(status="created" if created else "unchanged", selected=len(local["candidates"]),
                 omitted=len(local["omitted"]), native_sqlite=len(plan["native_sqlite"]),
