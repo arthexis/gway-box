@@ -30,6 +30,28 @@ composer = load("composer", "scripts/compose-recovery-dispatch.py")
 
 
 class OwnerPreview(unittest.TestCase):
+    def test_admission_systemd_252(self):
+        receiver = composer.installed
+        own = b"  123 gway-box-owner-once.service start running\n"
+        for jobs in (b"", own):
+            with patch.object(receiver.subprocess, "check_output", side_effect=[jobs, b"python3\n"]) as run:
+                receiver._pilot_idle()
+                args = run.call_args_list[0].args[0]
+                for flag in ("--no-legend", "--plain", "--full"):
+                    self.assertIn(flag, args)
+                self.assertNotIn("--output=json", args)
+        for jobs in (own + b"7989108 gway-001-service-health.service start running\n",
+                     own.replace(b"start", b"stop"), b"truncated", b"[]"):
+            with patch.object(receiver.subprocess, "check_output", return_value=jobs):
+                with self.assertRaises(receiver.Refused):
+                    receiver._pilot_idle()
+        with patch.object(receiver.subprocess, "check_output", side_effect=[b"", b"rsync\n"]):
+            with self.assertRaises(receiver.Refused):
+                receiver._pilot_idle()
+        with patch.object(receiver.subprocess, "check_output", side_effect=subprocess.TimeoutExpired("systemctl", 5)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                receiver._pilot_idle()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(tmp.cleanup)
