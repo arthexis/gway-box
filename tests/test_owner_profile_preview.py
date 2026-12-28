@@ -123,7 +123,10 @@ class OwnerPreview(unittest.TestCase):
 
     def test_archive_admission_ignores_unrelated_activity(self):
         receiver = composer.installed
-        with patch.object(receiver.subprocess, "check_output", side_effect=AssertionError) as commands, \
+        jobs = (b"51 gway-box-owner-once.service start running\n"
+                b"52 gway-remote-health.service start running\n")
+        processes = b"python3\nrsync\nRunner.Worker\n"
+        with patch.object(receiver.subprocess, "check_output", side_effect=[jobs, processes]) as commands, \
              patch.object(receiver.systemd, "verify_legacy_inactive", return_value=True), \
              patch.object(receiver, "_archive_inputs", return_value=({}, b"{}", {}, {}, {})), \
              patch.object(receiver, "_archive_components"), \
