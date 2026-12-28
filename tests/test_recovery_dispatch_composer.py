@@ -22,6 +22,73 @@ A, B = "a"*64, "b"*64
 
 
 class ComposeTests(unittest.TestCase):
+    def test_writer_layout_restores_only_concrete_outputs(self):
+        import sqlite3
+        from contextlib import closing
+        inventory, _, _, _ = c.source_inputs()
+        paths, bindings = {}, []
+        work = "/home/operator/repos/kindle-postbox"
+        resources = {
+            "worktrees": ("git-worktree", [("postbox", "git-worktree", work)]),
+            "reports-warehouse": ("sqlite", [("db", "sqlite", "/var/lib/reports/warehouse.db")]),
+            "kindle-state": ("owner-contract", [(k, "directory", work + "/" + k)
+                                                  for k in ("state", "devices")]),
+            "boot-root": ("stable-tree", [("boot", "file", "/boot/firmware/local.conf")]),
+        }
+        for group in inventory["groups"]:
+            group["members"] = [k for k in group["members"] if k in resources]
+            for key in group["members"]:
+                method, entries = resources[key]
+                owner = next(x["owner"] for x in inventory["resources"] if x["id"] == key)
+                binding = dict(id=key, owner=owner, method=method, basis=dict(kind="owner-source"),
+                               selectors=[dict(id=i, kind=k, path=p) for i,k,p in entries])
+                if key == "kindle-state":
+                    binding.update(kindle_disposition="archive-only-v1")
+                if key == "worktrees":
+                    binding.update(git_layout=dict(inactive=[], transfer="direct-v1"))
+                bindings.append(binding)
+                restored = self.directory / key
+                paths[group["id"], key] = restored
+                restored.mkdir()
+                for label, kind, _ in entries:
+                    target = restored / label
+                    if kind == "sqlite":
+                        with closing(sqlite3.connect(target)) as db, db:
+                            db.execute("CREATE TABLE events(n)")
+                            db.execute("INSERT INTO events VALUES (17)")
+                    elif kind == "git-worktree":
+                        subprocess.run(["git", "init", "-q", str(target)], check=True)
+                    elif kind == "directory":
+                        target.mkdir()
+                        (target/"book").write_bytes(b"archive")
+                    else:
+                        target.write_bytes(b"boot")
+        selection = dict(bindings=bindings)
+        boot = [dict(group="system-rebuild", resource="boot-root", source="boot",
+                     volume="firmware", destination="local.conf")]
+        rows = c.writer_layout(inventory, selection, boot)
+        self.assertEqual(rows, c.writer_layout(inventory, selection, rows))
+        image = self.directory / "image"
+        import shutil
+        for src, volume, dst in c.runtime.assembly._mapping(dict(mappings=rows), paths):
+            out = image / volume / dst
+            out.parent.mkdir(parents=True, exist_ok=True)
+            (shutil.copytree if src.is_dir() else shutil.copyfile)(src, out)
+        self.assertEqual((image/"firmware/local.conf").read_bytes(), b"boot")
+        self.assertEqual((image/"root"/work[1:]/"devices/book").read_bytes(), b"archive")
+        with closing(sqlite3.connect((image/"root/var/lib/reports/warehouse.db").as_uri()+"?mode=ro",
+                                     uri=True)) as db:
+            self.assertEqual(db.execute("SELECT n FROM events").fetchone(), (17,))
+        with self.assertRaises(ValueError):
+            c.writer_layout(inventory, selection, [])
+        wrong = copy.deepcopy(rows)
+        wrong[-1]["destination"] = "etc/shadow"
+        with self.assertRaises(ValueError):
+            c.writer_layout(inventory, selection, wrong)
+        next(x for x in bindings if x["id"] == "worktrees")["selectors"][0]["kind"] = "repository-parent"
+        with self.assertRaises(ValueError):
+            c.writer_layout(inventory, selection, boot)
+
     def test_absences_project_only_exact_reviewed_inventory(self):
         inventory, _, _, pins = c.source_inputs()
         expected = copy.deepcopy(inventory)

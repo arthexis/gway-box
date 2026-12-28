@@ -295,6 +295,45 @@ def compose_node(template, *, profile_bytes, profile_pin, choices, release_fd, s
     return envelope
 
 
+def writer_layout(inventory, selection, supplied):
+    """Expand label-addressed restore outputs in the existing writer format.
+
+    Private owner outputs and firmware have no implicit on-disk layout.
+    Require those rows from the owner and preserve their exact labels.
+    """
+    groups = {key: group["id"] for group in inventory["groups"] for key in group["members"]}
+    bindings = {b["id"]: b for b in selection["bindings"]}
+    require(len(bindings) == len(selection["bindings"]) and bindings.keys() == groups.keys())
+    require(type(supplied) is list and len(supplied) <= 4096)
+    pending = {}
+    for row in supplied:
+        key = row["resource"]
+        require(key in bindings)
+        pending.setdefault(key, []).append(row)
+    result = []
+    for key in sorted(bindings, key=lambda k: (k == "kindle-state", k)):
+        binding = bindings[key]
+        sources = binding["selectors"]
+        require(binding["basis"]["kind"] == "owner-source" and sources
+                and not any(s["kind"] in ("repository-parent", "discovery-root") for s in sources))
+        rows = pending.get(key, [])
+        archive = key == "kindle-state" and binding.get("kindle_disposition") == "archive-only-v1"
+        if key != "boot-root" and (selected._native(binding) or archive):
+            expected = []
+            for source in sources:
+                path = selected.selection_module.absolute_selector(source["path"])
+                if archive:
+                    require(source["id"] == path.name and path.name in ("state", "devices"))
+                expected.append(dict(group=groups[key], resource=key, source=source["id"],
+                                     volume="root", destination=path.relative_to("/").as_posix()))
+            require(not rows or rows == expected)
+            rows = expected
+        require(rows)
+        result.extend(rows)
+    check_mappings(result, inventory, bindings)
+    return result
+
+
 def reviewed_inventory(inventory, selection, approval, proposal):
     """Project only the two reviewed absences onto the pinned writer inventory."""
     import copy
@@ -351,6 +390,8 @@ def compose(review, data, now):
         proposal = installed._parse(installed._read(installed.OWNER_PROPOSAL, uid=0, private=True))
         inventory = reviewed_inventory(inventory, selection, approval, proposal)
         pins = dict(pins, inventory_sha256=digest(inventory))
+        selected._review(inventory, graph, selection, approval, digest(approval))
+        review = dict(review, mappings=writer_layout(inventory, selection, review["mappings"]))
     bundle = dict(schema_version=2, inventory=inventory, dependencies=graph, selection=selection,
                   approval=approval, **review["paths"], owner_import_paths=review["owner_import_paths"],
                   provider_sha256=pins["provider_sha256"], system_reviews=review["system_reviews"],
