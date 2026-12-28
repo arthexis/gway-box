@@ -661,6 +661,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             path.mkdir(parents=True)
         (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\nPARTUUID=b /boot/firmware vfat defaults 0 2\n")
         (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\n")
+        (boot/"config.txt").write_text("cmdline=alternate.txt\n")
+        with self.assertRaises(composer.runtime.assembly.base_capture.Deferred) as failure:
+            composer.runtime.assembly.base_capture.archive_command(boot/"cmdline.txt")
+        self.assertIn("ambiguous archive boot command", str(failure.exception))
+        (source/"etc/gway-box").mkdir(exist_ok=True)
+        (source/"etc/gway-box/recovery-run-authority.json").write_text("fixture")
         (boot/"config.txt").write_text("arm_64bit=1\n")
         (boot/"kernel8.img").write_bytes(b"fixture")
         (source/"etc/systemd/system").mkdir(parents=True)
@@ -722,6 +728,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertFalse(list((dest/"firmware").iterdir()))
             result = copy_archive()
             self.assertEqual(result["status"], "base-generated")
+            self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
+            self.assertIn("continuity-unknown-review-before-forwarding",
+                          (dest/"root/etc/systemd/system/gway-box-archive.target").read_text())
             self.assertTrue(result["boot_reference_verified"])
             self.assertFalse(result["restore_verified"] or result["boot_tested"] or result["application_replay"])
             self.assertEqual(card.read_limits(result), card.recovery_limits(proposal["template"]["selection"]))

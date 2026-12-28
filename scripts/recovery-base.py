@@ -241,11 +241,18 @@ def _sqlite(src, dst, guard, deadline):
 
 
 ARCHIVE_TARGET = "gway-box-archive.target"
-ARCHIVE_UNIT = b"[Unit]\nDescription=Offline archive - application recovery not certified\nDefaultDependencies=no\n"
+ARCHIVE_UNIT = b"[Unit]\nDescription=Offline archive - application recovery not certified\nDefaultDependencies=no\n# reports-cursors: continuity-unknown-review-before-forwarding\n# Kindle archive only. No application replay.\n"
 
 
 def archive_command(source):
     """Refuse alternate init paths, extra systemd transactions and ambiguous commands."""
+    config = source.with_name("config.txt")
+    require(config.resolve(strict=True) == config and config.is_file() and config.stat().st_size <= 65536,
+            "archive boot command unavailable")
+    for line in config.read_text(encoding="ascii").splitlines():
+        directive = line.partition("#")[0].strip().lower()
+        require(not re.match(r"^(?:include\b|cmdline\s*=|os_prefix\s*=|kernel\s*=)", directive),
+                "ambiguous archive boot command")
     before = _stamp(source)
     require(source.resolve(strict=True) == source and stat.S_ISREG(before[2])
             and before[5] == 1 and 0 < before[6] <= 65536, "archive boot command unavailable")
@@ -543,6 +550,9 @@ def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sq
                     for t in typed for e in root_excluded), "typed base resource overlaps reviewed exclusion/overlay")
     root_excluded.update(str(path(p).relative_to("/")) for name in ("native_sqlite","mutable_files","runtime_ipc","swap")
                          for p in spec[name])
+    if archive_only:
+        root_excluded.update({"etc/gway-box/recovery-run-authority.json",
+                              "etc/gway-box/owner-delegation-candidate.json"})
     sidecars=("-wal","-shm","-journal")
     for p in selected_sqlite:
         db=path(p).relative_to("/")
@@ -986,6 +996,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                 for suffix in ("", ".wants", ".requires", ".d", ".upholds"):
                     require(not os.path.lexists(root/directory/(ARCHIVE_TARGET + suffix)),
                             "archive target already defined")
+            require((firmware/"config.txt").read_bytes() == (source_firmware/"config.txt").read_bytes(),
+                    "archive command changed")
             _archive_write(unit, ARCHIVE_UNIT)
             _check(guard, deadline)
             require(unit.read_bytes() == ARCHIVE_UNIT, "archive unit changed")
