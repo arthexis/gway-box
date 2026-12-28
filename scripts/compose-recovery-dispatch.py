@@ -479,7 +479,179 @@ def owner_material(root):
                 admitted=False, dispatch_created=False, media_authorized=False)
 
 
-def proposal_coverage(draft):
+def reconcile_local(root, draft):
+    """Derive an in-memory typed plan. Never promote a historical binding or authorize a write."""
+    fleet = load("recovery-fleet")
+    discovery = fleet.discovery
+    inventory, _, _, _ = source_inputs()
+    require(draft["requested_scope"] == "full-system-complete-kindle-archive-only")
+    observed = draft["comparison"]["resources"]
+    rows = draft["node_profile_candidate"]["resources"]
+    candidates, omitted, pending = {}, {}, {}
+    inventory_rows = {r["id"]: r for r in inventory["resources"]}
+    require(set(inventory_rows) == set(observed) == installed.PILOT_RESOURCES)
+    base = os.open(root, discovery.DIRECTORY)
+    dev = os.fstat(base).st_dev
+
+    def probe(path, kind):
+        parts = discovery.parts(path.lstrip("/"))
+        with discovery.directory(base, parts[:-1]) as parent:
+            require(os.fstat(parent).st_dev == dev)
+            meta = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            require(meta.st_dev == dev)
+            if kind == "directory":
+                require(stat.S_ISDIR(meta.st_mode))
+            else:
+                require(stat.S_ISREG(meta.st_mode) and meta.st_size > 0)
+                if kind == "sqlite":
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                 dir_fd=parent)
+                    with os.fdopen(fd, "rb", buffering=0) as handle:
+                        require(os.path.samestat(os.fstat(fd), meta))
+                        require(handle.read(16) == b"SQLite format 3\0")
+                    for suffix in ("-wal", "-shm", "-journal"):
+                        try:
+                            side = os.stat(parts[-1]+suffix, dir_fd=parent, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        require(side.st_dev == dev and stat.S_ISREG(side.st_mode))
+            require(os.path.samestat(meta, os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)))
+            return dict(path=path, kind=kind, device=meta.st_dev, inode=meta.st_ino)
+
+    def directory_names(path):
+        with discovery.directory(base, discovery.parts(path)) as fd:
+            require(os.fstat(fd).st_dev == dev)
+            with os.scandir(fd) as entries:
+                result = []
+                for entry in entries:
+                    require(len(result) < 128)
+                    result.append(entry.name)
+                return result
+
+    def absent(path):
+        try:
+            with discovery.directory(base, discovery.parts(path)[:-1]) as parent:
+                os.stat(path.split("/")[-1], dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        return False
+
+    def client_only():
+        # Limited to the Debian system cluster layout. Preserve residual config in root.
+        if root == Path("/"):
+            import subprocess
+            try:
+                names = subprocess.check_output(["/usr/bin/ps", "-eo", "comm="], timeout=5,
+                                                stderr=subprocess.DEVNULL).splitlines()
+            except subprocess.SubprocessError:
+                return False
+            if any(n.strip() in (b"postgres", b"postmaster") for n in names):
+                return False
+        if not absent("var/lib/postgresql") or not absent("usr/bin/pg_lsclusters"):
+            return False
+        versions = directory_names("usr/lib/postgresql")
+        if not versions or not all(v.isdigit() for v in versions):
+            return False
+        for version in versions:
+            probe("/usr/lib/postgresql/"+version+"/bin/psql", "file")
+            if not absent("usr/lib/postgresql/"+version+"/bin/postgres"):
+                return False
+        if not absent("etc/postgresql"):
+            for version in directory_names("etc/postgresql"):
+                if not version.isdigit() or directory_names("etc/postgresql/"+version):
+                    return False
+        return True
+
+    def choice(key):
+        return rows.get(key, {}).get("choice")
+
+    def inspect(key):
+        row = inventory_rows[key]
+        # Only exact public scope declarations can be checked here. Neither
+        # historical selectors nor an amendment can supply a probe path.
+        scope = row["scope"].split(";", 1)[0]
+        if key == "boot-root":
+            probe("/etc/machine-id", "file")
+            info = os.fstat(base)
+            return "system-base", [dict(path="/", kind="system-root", device=dev, inode=info.st_ino)]
+        if key == "node-identity":
+            return "identity-partial", [probe("/etc/machine-id", "file"), probe("/etc/hostname", "file")]
+        if key == "postgres" and choice(key) != "include" and client_only():
+            omitted[key] = "debian-local-cluster-not-applicable"
+            return
+        if key == "arthexis-state":
+            if choice("arthexis-app") in ("exclude", "regenerable"):
+                return
+            db = inventory_rows["arthexis-app"]["scope"].split(";", 1)[0]
+            probe(db, "sqlite")
+            return "historical-media", [probe(str(Path(db).parent / "media"), "directory")]
+        if key == "kindle-state":
+            if choice("worktrees") in ("exclude", "regenerable") or "worktrees" not in candidates:
+                return
+            tree = inventory_rows["worktrees"]["scope"].split(";", 1)[0] + "/kindle-postbox"
+            probe(tree + "/.git/HEAD", "file")
+            return "archive-only", [probe(tree + "/" + name, "directory") for name in ("state", "devices")]
+        if not scope.startswith(("/var/lib/", "/home/", "/opt/")):
+            return
+        if row["method"] == "sqlite":
+            return "native-sqlite", [probe(scope, "sqlite")]
+        if row["method"] == "git-worktree":
+            return "repository-parent", [probe(scope, "directory")]
+        if row["method"] == "sqlite-discovery":
+            return "discovery-root", [probe(scope, "directory")]
+
+    try:
+        for key in sorted(observed, key=lambda k: (k == "kindle-state", k)):
+            if choice(key) in ("exclude", "regenerable"):
+                omitted[key] = "retained-" + choice(key)
+                continue
+            if observed[key]["local"] in ("absent", "ownership-drift"):
+                pending[key] = observed[key]["local"]
+                continue
+            try:
+                result = inspect(key)
+                if result:
+                    method, paths = result
+                    candidates[key] = dict(method=method, sources=paths)
+                elif key not in omitted:
+                    pending[key] = "no-verified-scope"
+            except FileNotFoundError:
+                pending[key] = "missing"
+            except (OSError, ValueError):
+                pending[key] = "unverified"
+        identities = {}
+        for key, candidate in candidates.items():
+            for source in candidate["sources"]:
+                identities.setdefault((source["device"], source["inode"]), []).append(key)
+        for keys in identities.values():
+            if len(keys) > 1:
+                for key in keys:
+                    candidates.pop(key, None)
+                    pending[key] = "ambiguous"
+        if "worktrees" not in candidates and "kindle-state" in candidates:
+            candidates.pop("kindle-state")
+            pending["kindle-state"] = "ambiguous"
+        # Static base SQLite inputs only. Selected-provider bindings and exclusions
+        # remain the responsibility of the final capture_filters call at admission.
+        sqlite_rows = {k: dict(id=k, selectors=v["sources"]) for k, v in candidates.items()
+                       if v["method"] == "native-sqlite"}
+        native = runtime.assembly.base_capture.selected_databases(sqlite_rows)
+        require(len(native) == len(set(native)) == len(sqlite_rows))
+        return dict(candidates=candidates, omitted=omitted, pending=pending,
+                    native_sqlite=native, dispatch_created=False, admitted=False)
+    finally:
+        os.close(base)
+
+
+def public_plan(root, draft):
+    plan = reconcile_local(root, draft)
+    result = dict(candidates={k: v["method"] for k, v in plan["candidates"].items()},
+                  pending=plan["pending"], omitted=plan["omitted"])
+    result["counts"] = {k: len(v) for k, v in result.items()}
+    return result
+
+
+def proposal_coverage(root, draft):
     """Project only known public keys and enums from the final sanitized selection."""
     report = draft["comparison"]
     rows = {r["id"]: r for r in draft["selection_candidate"]["bindings"]}
@@ -492,7 +664,7 @@ def proposal_coverage(draft):
         states.setdefault(state, []).append(key)
     candidates = sorted(k for k, row in rows.items()
                         if row["basis"]["kind"] == "owner-source" and row["selectors"])
-    return dict(local=states, candidate_selectors=candidates,
+    return dict(local=states, candidate_selectors=candidates, local_plan=public_plan(root, draft),
                 unresolved=sorted(set(rows) - set(candidates)),
                 additional_count=report["additional_local_resources"],
                 kindle_pair_candidate=bool(report["paired_archive_selectors"]
@@ -522,14 +694,14 @@ def stage_owner_review(root):
         if before != private.encode_private(draft):
             return status("owner-review-drift")
         require(not existing())
-        return dict(status("unchanged"), coverage=proposal_coverage(draft))
+        return dict(status("unchanged"), coverage=proposal_coverage(root, draft))
     with private.private_parent(target) as (fd, _):
         parent = private.stamp(os.fstat(fd))
     require(owner_material(root) == draft and not existing())
     private.write_private(target, draft, expected_parent=parent)
     require(not existing() and installed._read(target, uid=os.geteuid(), private=True)
             == private.encode_private(draft))
-    return dict(status("private-proposal-created"), coverage=proposal_coverage(draft))
+    return dict(status("private-proposal-created"), coverage=proposal_coverage(root, draft))
 
 
 def main(argv=None):

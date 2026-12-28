@@ -277,6 +277,68 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertTrue(target.is_file())
             self.assertFalse(self.grant.exists() or self.profile.exists())
 
+    def test_live_candidates_are_not_approved_or_derived_from_history(self):
+        import sqlite3
+        target = self.owner_inputs()
+        inventory = json.loads((ROOT/"docs/recovery/gway-001.resources.json").read_bytes())
+        locations = {r["id"]: self.root / r["scope"].split(";")[0].lstrip("/")
+                     for r in inventory["resources"]}
+        db = locations["arthexis-app"]
+        db.parent.mkdir(parents=True)
+        (db.parent/"media").mkdir()
+        tree = locations["worktrees"] / "kindle-postbox"
+        for name in (".git", "state", "devices"):
+            (tree/name).mkdir(parents=True)
+        (tree/".git/HEAD").write_text("ref: refs/heads/main\n")
+        client = self.root/"usr/lib/postgresql/16/bin/psql"
+        client.parent.mkdir(parents=True)
+        client.write_bytes(b"client")
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("pragma journal_mode=wal")
+            conn.execute("create table t(id integer)")
+            conn.commit()
+            self.assertTrue(Path(str(db)+"-wal").exists())
+            first = composer.stage_owner_review(self.root)
+            plan = first["coverage"]["local_plan"]
+            self.assertEqual(plan["candidates"]["arthexis-app"], "native-sqlite")
+            self.assertEqual(plan["candidates"]["arthexis-state"], "historical-media")
+            self.assertEqual(plan["candidates"]["kindle-state"], "archive-only")
+            self.assertIn("postgres", plan["omitted"])
+            self.assertEqual(sum(plan["counts"].values()), 23)
+            self.assertFalse(first["admitted"] or first["dispatch_created"])
+            self.assertNotIn(str(db), json.dumps(plan))
+            self.assertNotIn("inode", json.dumps(plan))
+            self.assertEqual(first["coverage"]["candidate_selectors"], [])
+            import time
+            original = target.read_bytes()
+            private = composer.reconcile_local(self.root, json.loads(original))
+            self.assertEqual(private["native_sqlite"], ("/" + str(db.relative_to(self.root)),))
+            self.assertFalse(private["dispatch_created"] or private["admitted"])
+            self.assertEqual(private["candidates"]["boot-root"]["sources"][0]["path"], "/")
+            restored = self.root / "snapshot.sqlite"
+            composer.runtime.assembly.base_capture._sqlite(
+                self.root / private["native_sqlite"][0].lstrip("/"), restored,
+                lambda: True, time.monotonic() + 20)
+            with contextlib.closing(sqlite3.connect(restored)) as check:
+                self.assertEqual(check.execute("select count(*) from t").fetchone(), (0,))
+                self.assertEqual(check.execute("pragma integrity_check").fetchone(), ("ok",))
+            self.assertTrue(Path(str(db)+"-wal").exists())
+            (tree/"devices").rmdir()
+            (tree/"devices").symlink_to(tree/"state")
+            (self.root/"var/lib/postgresql").mkdir(parents=True)
+            (client.parent/"postgres").write_bytes(b"server")
+            draft = json.loads(original)
+            draft["node_profile_candidate"]["resources"]["arthexis-app"] = {"choice":"exclude"}
+            draft["selection_candidate"]["bindings"][0]["selectors"] = [{"path":"/private/hint"}]
+            updated = composer.public_plan(self.root, draft)
+            self.assertIn("kindle-state", updated["pending"])
+            self.assertIn("postgres", updated["pending"])
+            self.assertEqual(updated["omitted"]["arthexis-app"], "retained-exclude")
+            self.assertNotIn("/private/hint", json.dumps(updated))
+            self.assertEqual(original, target.read_bytes())
+            self.assertEqual(conn.execute("pragma integrity_check").fetchone(), ("ok",))
+            self.assertFalse(self.grant.exists())
+
     def test_no_staging_when_preview_requested(self):
         with patch.object(composer, "stage_owner_review", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()):
