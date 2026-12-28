@@ -1591,6 +1591,10 @@ _BASE_FAILURES = frozenset({
     "archive temporary directory is not a directory",
     "unknown prior archive artifact",
     "archive source plan outside archive",
+    "archive special object inventory exceeded",
+    "archive special parent changed",
+    "archive fifo changed",
+    "archive special object changed",
     "CPU activity counter reset",
     "base SQLite inventory changed during copy",
     "base SQLite inventory did not stabilize",
@@ -1770,6 +1774,12 @@ def public_reason(exc):
 def _reason(exc):
     # Only fixed codes and bounded numeric locators cross the private
     # provider boundary. Never emit the selector or ID.
+    base = coordinator.assembly.base_capture
+    if type(exc) is base.UnsupportedArchiveSpecials:
+        counts = exc.counts
+        return ("installed-recovery-base-unsupported-device-" + str(counts["device"]) +
+                "-linked-fifo-" + str(counts["linked-fifo"]) + "-socket-" + str(counts["socket"]) +
+                "-fifo-" + str(counts["fifo"]))
     bridge = coordinator.bridge
     if (type(exc) is bridge.OwnerFailure and len(exc.args) == 2
             and all(type(value) is str for value in exc.args)
@@ -2113,9 +2123,12 @@ def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
     """Use in-place base coverage. No selected overlays, raw DB archives or guesses."""
     paths, databases = archive_sources(proposal)
     base = coordinator.assembly.base_capture
-    for name in (*exclusions, *runtime_ipc, *swap):
+    for name in (*exclusions, *swap):
         excluded = base.path(str(name))
         _archive_check(not any(excluded == p or excluded in p.parents or p in excluded.parents for p in paths))
+    for name in runtime_ipc:
+        excluded = base.path(str(name))
+        _archive_check(not any(excluded == p or excluded in p.parents for p in paths))
     for p in paths:
         _archive_check(not any(Path("/")/d == p or Path("/")/d in p.parents for d in base.RUNTIME_DIRS
                         if d != "boot/firmware"))
@@ -2194,7 +2207,7 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
     if outcome["status"] != "base-generated":
         return result
     _archive_check(json.loads(coordinator.card._boot_file(dest, "etc/gway-box/archive-manifest.json"))
-                   == {"volatile_contents_excluded": ["/tmp/*"]})
+                   == outcome["archive_specials"])
     boot = coordinator.card.boot_references(dest, firmware, enrolled)
     unit = coordinator.assembly.base_capture.ARCHIVE_TARGET
     _archive_check(coordinator.card._boot_file(dest, "etc/systemd/system/" + unit) ==
@@ -2510,7 +2523,9 @@ def _archive_layout(proposal, policy, enrollment, review):
     projection = _archive_projection()
     usage = projection["root"]
     exclusions = sorted(str(p) for p in selected.reviewed_exclusions(policy))
-    settings = dict(mutable_files=[], runtime_ipc=[], swap=_archive_swap(), retries=3,
+    # The dedicated 001 profile declares lgpio's notification endpoint.
+    # verify_ipc refuses this disposition if the path becomes durable data.
+    settings = dict(mutable_files=[], runtime_ipc=["/home/arthe/.lgd-nfy0"], swap=_archive_swap(), retries=3,
                     max_bytes=usage["bytes"] + max(2**30, usage["bytes"]//8),
                     max_inodes=usage["entries"] + max(65536, usage["entries"]//8))
     spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
@@ -2711,6 +2726,8 @@ def pilot_main():
         summary = dict(status="pending-boot" if complete else "incomplete",
                        request_id=result["request_id"], restore_verified=False)
         summary.update(coordinator.card.read_limits(result))
+        if "archive_specials" in result:
+            summary["archive_specials"] = result["archive_specials"]
         if "volatile_contents_excluded" in result:
             summary["volatile_contents_excluded"] = result["volatile_contents_excluded"]
         selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", summary)

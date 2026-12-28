@@ -39,6 +39,14 @@ class Deferred(ValueError):
     pass
 
 
+class UnsupportedArchiveSpecials(Deferred):
+    """Report the bounded complete inventory without exposing source paths."""
+
+    def __init__(self, counts):
+        super().__init__("unsupported archive special objects")
+        self.counts = counts
+
+
 class TransferFailure(Deferred):
     def __init__(self, status, *, verifying):
         super().__init__("base verification failed" if verifying else "base copy failed")
@@ -755,6 +763,7 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
     total=0
     links=set()
     possible_sidecars={}
+    specials = {}
     def scan_specials(src, guard=guard):
         nonlocal total
         root_info=src.lstat()
@@ -802,7 +811,13 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                         if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
                             kind = ("socket" if stat.S_ISSOCK(info.st_mode) else
                                     "fifo" if stat.S_ISFIFO(info.st_mode) else "device")
-                            raise Deferred("unclassified base " + kind)
+                            if not archive_only or src != source_root:
+                                raise Deferred("unclassified base " + kind)
+                            if kind == "fifo" and info.st_nlink != 1:
+                                kind = "linked-fifo"
+                            require(len(specials) < MAX_ITEMS, "archive special object inventory exceeded")
+                            specials[rel] = kind, info
+                            continue
                         try:
                             if stat.S_ISLNK(info.st_mode):verify_link(item,rel,fd)
                             database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info,fd)
@@ -824,6 +839,11 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
             finally:
                 os.close(fd)
     scan_specials(source_root)
+    counts = {kind: sum(row[0] == kind for row in specials.values())
+              for kind in ("socket", "fifo", "device", "linked-fifo")}
+    if counts["device"] or counts["linked-fifo"]:
+        raise UnsupportedArchiveSpecials(counts)
+    root_excluded.update(map(str, specials))
     for rel in native:
         root_excluded.add(str(rel))
         root_excluded.update(str(rel)+suffix for suffix in sidecars)
@@ -848,7 +868,27 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
             require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
                     "native SQLite shadow exceeds RAM bound")
         _check(guard,deadline)
-    return native, total, vanished, scan_specials, sqlite_header
+    return native, total, vanished, scan_specials, sqlite_header, specials, counts
+
+
+def _same_special(source, relative, kind, original):
+    item = source / relative
+    require(item.parent.resolve(strict=True) == item.parent, "archive special parent changed")
+    try:
+        current = item.lstat()
+    except FileNotFoundError:
+        require(kind == "socket", "archive fifo changed")
+        return False
+    require(os.path.samestat(original, current) and current.st_mode == original.st_mode
+            and current.st_uid == original.st_uid and current.st_gid == original.st_gid,
+            "archive special object changed")
+    return True
+
+
+def archive_manifest(spec, counts):
+    return dict(volatile_contents_excluded=ARCHIVE_VOLATILE,
+                sockets_omitted=counts["socket"], fifos_recreated=counts["fifo"],
+                runtime_ipc_excluded=spec["runtime_ipc"])
 
 
 def _archive_generated_exclusions(source_root):
@@ -861,9 +901,24 @@ def _archive_generated_exclusions(source_root):
         original = source_root / name
         if os.path.lexists(original):
             info = original.lstat()
-            require(stat.S_ISREG(info.st_mode) and info.st_size == len(content)
-                    and original.resolve(strict=True) == original
-                    and original.read_bytes() == content, "unknown prior archive artifact")
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= 65536
+                    and original.resolve(strict=True) == original,
+                    "unknown prior archive artifact")
+            raw = original.read_bytes()
+            if name == ARCHIVE_MANIFEST and raw != content:
+                prior = json.loads(raw)
+                require(type(prior) is dict and set(prior) == {
+                    "volatile_contents_excluded", "sockets_omitted", "fifos_recreated", "runtime_ipc_excluded"}
+                    and prior["volatile_contents_excluded"] == ARCHIVE_VOLATILE
+                    and all(type(prior[k]) is int and 0 <= prior[k] <= MAX_ITEMS
+                            for k in ("sockets_omitted", "fifos_recreated"))
+                    and type(prior["runtime_ipc_excluded"]) is list
+                    and len(prior["runtime_ipc_excluded"]) <= MAX_ITEMS,
+                    "unknown prior archive artifact")
+                for entry in prior["runtime_ipc_excluded"]:
+                    path(entry)
+            else:
+                require(raw == content, "unknown prior archive artifact")
             exclusions.add(name)
     return exclusions
 
@@ -924,9 +979,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                                      selected_sqlite, guard, deadline, on_target, archive_only), root_excluded
     else:
         require(archive_only, "archive source plan outside archive")
-    (native, total, vanished, scan_specials, sqlite_header), root_excluded = source_plan
+    (native, total, vanished, scan_specials, sqlite_header, specials, counts), root_excluded = source_plan
     sidecars = ("-wal", "-shm", "-journal")
     if prepare_archive is not None:
+        for relative, (kind, original) in specials.items():
+            _same_special(source_root, relative, kind, original)
         prepare_archive()
         _check(guard,deadline)
         require(not any(root.iterdir()) and not any(firmware.iterdir()), "nonempty direct mount")
@@ -1068,6 +1125,16 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     record=[]
     _independent_databases(root,source_root,native,guard,deadline,resumed,record)
     if archive_only:
+        for relative, (kind, original) in sorted(specials.items()):
+            _check(guard, deadline)
+            if not _same_special(source_root, relative, kind, original) or kind == "socket":
+                continue
+            target = root / relative
+            require(target.parent.resolve(strict=True) == target.parent, "archive special parent changed")
+            os.mkfifo(target, stat.S_IMODE(original.st_mode))
+            os.chown(target, original.st_uid, original.st_gid, follow_symlinks=False)
+            shutil.copystat(source_root / relative, target, follow_symlinks=False)
+            require(stat.S_ISFIFO(target.lstat().st_mode), "archive fifo changed")
         _check(guard, deadline)
         require(not os.path.lexists(firmware/"cmdline.txt")
                 and boot_command == archive_command(source_firmware/"cmdline.txt"),
@@ -1085,7 +1152,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             _archive_write(unit, ARCHIVE_UNIT)
             manifest = root / ARCHIVE_MANIFEST
             manifest.parent.mkdir(mode=0o755, exist_ok=True)
-            _archive_write(manifest, ARCHIVE_MANIFEST_BYTES)
+            _archive_write(manifest, (json.dumps(archive_manifest(spec, counts), sort_keys=True) + "\n").encode())
             for name in ("gway-box-backup.timer", "gway-001-recovery-backup.timer"):
                 timer = unit.parent / name
                 if timer.is_symlink() and os.readlink(timer) == "/dev/null":
@@ -1109,4 +1176,5 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     _check(guard,deadline)
     if errors or any(row["status"]=="omitted" for row in record):
         return {"status":"partial","mutable_errors":errors,"vanished_entries":vanished,"databases":record,"media_written":on_target,"restore_verified":False}
-    return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":on_target}
+    return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":on_target,
+            **({"archive_specials":archive_manifest(spec, counts)} if archive_only else {})}

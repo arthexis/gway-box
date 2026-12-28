@@ -889,9 +889,18 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             inputs = dict(source_root=source, source_firmware=boot, parent=dest,
                           exclusions=[], guard=lambda:True, deadline=time.monotonic()+60)
             os.mkfifo(persistent/"persistent-fifo")
-            with self.assertRaisesRegex(ValueError, "unclassified base fifo"):
+            os.link(persistent/"persistent-fifo", persistent/"linked-fifo")
+            with self.assertRaises(base.UnsupportedArchiveSpecials) as refused:
                 base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
-            (persistent/"persistent-fifo").unlink()
+            self.assertEqual(refused.exception.counts["linked-fifo"], 2)
+            (persistent/"linked-fifo").unlink()
+            (persistent/"persistent-fifo").chmod(0o640)
+            endpoint = stack.enter_context(socket(AF_UNIX, SOCK_STREAM))
+            persistent_fd = os.open(persistent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                endpoint.bind(f"/proc/self/fd/{persistent_fd}/runtime-socket")
+            finally:
+                os.close(persistent_fd)
             self.assertEqual(calls, [])
             base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
             result = copy_archive(prepare=prepare)
@@ -904,7 +913,12 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual(len(list(temporary.iterdir())), 9)
             self.assertEqual((dest/"root/var/tmp/retained").read_bytes(), b"persistent")
             self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
-                             {"volatile_contents_excluded":["/tmp/*"]})
+                             {"volatile_contents_excluded":["/tmp/*"], "sockets_omitted":1,
+                              "fifos_recreated":1,"runtime_ipc_excluded":[]})
+            copied_fifo = (dest/"root/var/tmp/persistent-fifo").lstat()
+            self.assertTrue(__import__("stat").S_ISFIFO(copied_fifo.st_mode))
+            self.assertEqual(copied_fifo.st_mode & 0o777, 0o640)
+            self.assertFalse((dest/"root/var/tmp/runtime-socket").exists())
             self.assertEqual(result["status"], "base-generated")
             self.assertFalse((dest/"root/etc/gway-box/recovery-run-authority.json").exists())
             self.assertIn("continuity-unknown-review-before-forwarding",
@@ -1017,7 +1031,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             mounted.prepare_disposable.assert_not_called()
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(receiver.pilot_main(),0,output.getvalue())
-            self.assertEqual((trial/"root"/base.ARCHIVE_MANIFEST).read_bytes(), base.ARCHIVE_MANIFEST_BYTES)
+            self.assertEqual((trial/"root"/base.ARCHIVE_MANIFEST).read_bytes(),
+                             (dest/"root"/base.ARCHIVE_MANIFEST).read_bytes())
             self.assertEqual((trial/"root/etc/systemd/system"/unit).read_bytes(), base.ARCHIVE_UNIT)
             self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer.saved").read_bytes(), b"fixture")
             self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer").readlink(), Path("/dev/null"))
