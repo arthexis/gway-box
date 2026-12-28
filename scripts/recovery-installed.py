@@ -2147,8 +2147,7 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
     spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
     _archive_check(spec == owner.bundle["plan"]["base_capture"])
     proof = mounted.recheck()
-    _archive_check(all(proof[k] is True for k in ("owner_media_scope_held", "isolated_mount_namespace_held",
-                "all_namespace_mounts_holders_swap_clear", "disposable_target_authorized",
+    _archive_check(all(proof[k] is True for k in ("owner_media_scope_held", "disposable_target_authorized",
                 "target_health_verified", "board_power_health_clear")))
     if prepare is None:
         mounted.require_capacity()
@@ -2431,7 +2430,7 @@ def _archive_pins(proposal, raw, enrollment, source):
                 operational_policy_sha256=policy)
 
 
-ARCHIVE_MODULES = {"media": "54d66ce396e7b2ee4fd33ef0361bc69aa1e1c3532311e7d4041930e286d9eed1",
+ARCHIVE_MODULES = {"media": "2c9d5d890b48d0aa413047981d4cb17b91b78c5a743bfb565b1ec71b0b1c5a98",
                    "root": "c6e710e1340c6a31f1bfc84bfac98327bec0f8fc66b2098474a32d7be947853c"}
 
 
@@ -2446,7 +2445,7 @@ def _archive_components():
         raw = _read(path, uid=0, private=False)
         require(hashlib.sha256(raw).hexdigest() == pin, "owner-contract-invalid")
         components[name] = _compile_builder(raw, path)
-    return components["media"], components["root"].__globals__["_power"]
+    return components["media"].__globals__["build_archive_authorities"], components["root"].__globals__["_power"]
 
 
 def _archive_window(raw, policy, instant, request):

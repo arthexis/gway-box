@@ -57,13 +57,13 @@ def _private(path, rows):
     require(len(hits) == 1 and not hits[0][7] and hits[0][1] != str(path))
 
 
-def _check_mounts(rows, numbers, allowed):
+def _check_mounts(rows, numbers, allowed, *, allow_shared=False):
     seen = {}
     for dev, path, root, kind, flags, fsflags, mount_id, shared in rows:
         if dev in numbers:
             require(dev in allowed and dev not in seen)
             expected, fs, mode, ident = allowed[dev]
-            require(path == str(expected) and root == "/" and fs == kind and not shared and
+            require(path == str(expected) and root == "/" and fs == kind and (allow_shared or not shared) and
                     mode in flags and mode in fsflags and {"nosuid","nodev","noexec"} <= flags and
                     (ident is None or ident == mount_id))
             seen[dev] = mount_id
@@ -439,6 +439,8 @@ def _staging_evidence(bundle):
 class Custody:
     """One transaction, from empty-target preflight to normal unmount."""
 
+    isolated = True
+
     def __init__(self, runtime, bundle, deadline, guard):
         self.runtime, self.bundle = runtime, bundle
         self.deadline, self.guard = deadline, guard
@@ -468,7 +470,11 @@ class Custody:
                            self.previous[5]) == self.prior_seq)
         for number, (fd, path, size, seq) in self.opened.items():
             require(_block(fd, path, number, size) == seq)
-        _namespaces(self.numbers, self.allowed, self.namespace, self.deadline)
+        if self.isolated:
+            _namespaces(self.numbers, self.allowed, self.namespace, self.deadline)
+        else:
+            _check_mounts(_mountinfo(_text("/proc/self/mountinfo")), self.numbers,
+                          self.allowed, allow_shared=True)
         _holders_swap(self.numbers)
         observation = self._observe()
         if not self.single:
@@ -529,7 +535,8 @@ class Custody:
     def _partition(self, number, fs, mode, path):
         self._inspect(probe=True)
         require(path.resolve(strict=True) == path and not any(path.iterdir()))
-        _private(path, _mountinfo(_text("/proc/self/mountinfo")))
+        if self.isolated:
+            _private(path, _mountinfo(_text("/proc/self/mountinfo")))
         before = path.lstat()
         if mode == "rw":
             require(self.mount_guard() is True)
@@ -578,7 +585,8 @@ class Custody:
     def hold(self):
         require(os.getresuid() == (0, 0, 0) and not self.live and self.guard() is True)
         self.namespace = os.readlink("/proc/self/ns/mnt")
-        require(self.namespace != os.readlink("/proc/1/ns/mnt"))
+        if self.isolated:
+            require(self.namespace != os.readlink("/proc/1/ns/mnt"))
         observation = self._observe()
         device = self.device = self.runtime.card.media.match(self.enrollment, observation)
         require(device["device"] not in {"/dev/sda", "/dev/mmcblk0"})
@@ -739,7 +747,7 @@ class Mounted:
         for number, (fd, path, size, seq) in owner.opened.items():
             require(_block(fd, path, number, size) == seq)
         rows = _mountinfo(_text("/proc/self/mountinfo"))
-        _check_mounts(rows,owner.numbers,owner.allowed)
+        _check_mounts(rows, owner.numbers, owner.allowed, allow_shared=not owner.isolated)
         for volume,number in zip(("firmware","root"),owner.parts):
             path=owner.paths[volume]
             require(owner.allowed[number][:3]==(path,owner.enrollment["partitions"][owner.parts.index(number)]["fstype"],"rw")
@@ -776,19 +784,34 @@ class Mounted:
                 all(row[2] == "rw" for row in owner.allowed.values()))
         owner.recheck()
         reuse = "replacement_sha256" in owner.binding
-        return {**owner.binding, "replacement_authorized": reuse, "post_prepare_capacity_verified": reuse or owner.disposable, "disposable_target_authorized": owner.disposable, "owner_media_scope_held": True, "isolated_mount_namespace_held": True,
-                "all_namespace_mounts_holders_swap_clear": True, "target_health_verified": True,
+        return {**owner.binding, "replacement_authorized": reuse, "post_prepare_capacity_verified": reuse or owner.disposable, "disposable_target_authorized": owner.disposable, "owner_media_scope_held": True, "isolated_mount_namespace_held": owner.isolated,
+                "all_namespace_mounts_holders_swap_clear": owner.isolated, "target_health_verified": True,
                 "prior_generation_independent": not owner.single, "single_reader_authorized": owner.single,
                 "board_power_health_clear": True}
 
 
+class ArchiveCustody(Custody):
+    """Check the caller's mount table for a dedicated archive destination."""
+
+    isolated = False
+
+
 def build_authorities(bundle, *, runtime):
+    return _authorities(Custody, bundle, runtime)
+
+
+def build_archive_authorities(bundle, *, runtime):
+    require(bundle["custody"]["prior_format"] == "disposable-target-v1")
+    return _authorities(ArchiveCustody, bundle, runtime)
+
+
+def _authorities(custody_type, bundle, runtime):
     active = []
 
     @contextmanager
     def hold_custody(deadline, guard):
         require(not active)
-        with Custody(runtime, bundle, deadline, guard).hold() as custody:
+        with custody_type(runtime, bundle, deadline, guard).hold() as custody:
             active.append(custody)
             try:
                 yield custody
