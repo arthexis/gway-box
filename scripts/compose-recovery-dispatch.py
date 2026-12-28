@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]

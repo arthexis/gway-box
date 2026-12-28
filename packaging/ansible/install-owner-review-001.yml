@@ -42,5 +42,6 @@
           - "{{ playbook_dir }}/../../scripts/compose-recovery-dispatch.py"
           - --stage-owner-review
       register: owner_proposal
-      changed_when: (owner_proposal.stdout | from_json).status == 'private-proposal-created'
+      no_log: true
+      changed_when: owner_proposal.rc == 0 and (owner_proposal.stdout | from_json).status == 'private-proposal-created'
       when: not ansible_check_mode
