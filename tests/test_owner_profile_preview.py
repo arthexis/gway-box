@@ -504,7 +504,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         target.write_bytes(composer.private.encode_private(old))
         target.chmod(0o600)
         before = self.snapshot()
-        self.assertEqual(composer.stage_owner_review(self.root)["status"], "unchanged")
+        preview = composer.stage_owner_review(self.root)
+        self.assertEqual(preview["status"], "unchanged")
+        self.assertTrue(preview["coverage"]["system_preview_only"])
+        self.assertNotIn("dispatch_proposal", preview["coverage"])
         self.assertEqual(before, self.snapshot())
         old["policy_sha256"] = "a"*64
         target.write_bytes(composer.private.encode_private(old))
@@ -524,6 +527,25 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 composer.boot_devices(bad, table, devices.get)
         with self.assertRaises(ValueError):
             composer.boot_devices(mounts, table.replace("abcd-02","abcd-01"), devices.get)
+
+    def test_boot_snapshot_keeps_base_rewrites_out_of_overlays(self):
+        fw = self.root/"boot/firmware"
+        fw.mkdir(parents=True)
+        for name in ("cmdline.txt", "config.txt", "kernel8.img", "device.dtb"):
+            (fw/name).write_bytes(b"fixture")
+        (self.root/"etc/fstab").write_bytes(b"fixture")
+        (self.root/"etc/debian_version").write_bytes(b"fixture")
+        device = self.root.stat().st_dev
+        # Only the mount lookup is simulated. boot_devices separately
+        # rejects same-device volumes, wrong identities and duplicate mounts.
+        with patch.object(composer, "live_mounts", return_value={"/":device, "/boot/firmware":device}):
+            method, files = composer.system_sources(self.root, "boot-root")
+            self.assertEqual(method, "system-snapshot")
+            self.assertEqual({s["path"] for s in files},
+                             {"/etc/debian_version", "/boot/firmware/device.dtb"})
+            (fw/"alias.dtb").symlink_to(fw/"device.dtb")
+            with self.assertRaises(ValueError):
+                composer.system_sources(self.root, "boot-root")
 
     def test_identity_metadata_only_no_external_links(self):
         etc = self.root/"etc"

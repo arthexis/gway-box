@@ -660,13 +660,17 @@ def boot_devices(mountinfo, fstab, resolve):
     return mounted
 
 
-def system_sources(root, key):
-    """Only metadata leaves the descriptor walk. Boot rewrites remain base-owned."""
+def live_mounts(root, raw):
+    require(root == Path("/"))
     def resolve(name):
         meta = os.stat(name)
         require(stat.S_ISBLK(meta.st_mode))
         return meta.st_rdev
+    return boot_devices(Path("/proc/self/mountinfo").read_text(), raw.decode(), resolve)
 
+
+def system_sources(root, key):
+    """Only metadata leaves the descriptor walk. Boot rewrites remain base-owned."""
     admin = os.geteuid()
     rootdev = root.stat().st_dev
     found = []
@@ -731,8 +735,7 @@ def system_sources(root, key):
         require(os.path.samestat(os.fstat(stream.fileno()), info))
         raw = stream.read(65537)
         require(len(raw) == info.st_size and os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns)
-    require(root == Path("/"))
-    mounts = boot_devices(Path("/proc/self/mountinfo").read_text(), raw.decode(), resolve)
+    mounts = live_mounts(root, raw)
     firmware = root/"boot/firmware"
     device = mounts["/boot/firmware"]
     require(mounts["/"] == rootdev and firmware.stat().st_dev == device)
@@ -1004,7 +1007,10 @@ def prior_review(draft):
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
     manifest.update(PRIOR_RUNTIME)
-    previous = dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))
+    components = dict(pins["public_components"])
+    components["group-adapters"] = "b848a99da32445a3f6ea44d3e1bbf0d20c39b64e0d67ba807bcc42bb1a453b65"
+    previous = dict(pins, public_components=components,
+                    runtime_manifest_sha256=raw_hash(media.canonical(manifest)))
     return dict(draft, source_sha256=digest(previous))
 
 
@@ -1099,6 +1105,8 @@ def public_plan(root, draft, plan=None):
                   pending=plan["pending"], omitted=plan["omitted"])
     result["counts"] = {k: len(v) for k, v in result.items()}
     result["restore_exceptions"] = plan["exceptions"]
+    result["system_files"] = {k: len(plan["candidates"][k]["sources"])
+                              for k in ("boot-root", "node-identity") if k in plan["candidates"]}
     return result
 
 
@@ -1141,7 +1149,12 @@ def stage_owner_review(root):
         coverage = proposal_coverage(root, draft, local)
         def changed():
             return existing() or installed._read(target, uid=os.geteuid(), private=True) != previous
-        if (not local["pending"] and set(local["omitted"]) <= {"postgres", "reports-cursors"}
+        if previous != private.encode_private(draft):
+            # A new runtime cannot silently adopt or replace an old private
+            # layout. Return only the new metadata counts from the live walk.
+            require(not changed() and owner_material(root) == draft)
+            coverage["system_preview_only"] = True
+        elif (not local["pending"] and set(local["omitted"]) <= {"postgres", "reports-cursors"}
                 and not draft["comparison"]["additional_local_resources"]):
             coverage["dispatch_proposal"] = stage_dispatch_proposal(root, draft, local, changed)
         return dict(status(value), coverage=coverage)
