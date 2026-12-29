@@ -2815,6 +2815,8 @@ def pilot_main():
             elif any(row.get("reason") == "sqlite-schema-engine-incompatible" for row in omitted):
                 summary["reason"] = "sqlite-schema-engine-incompatible"
         private = dict(summary)
+        if "phase_ms" in result:
+            private["phase_ms"] = result["phase_ms"]
         if omitted:
             private["database_exceptions"] = omitted
         selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", private)
