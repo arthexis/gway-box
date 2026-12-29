@@ -2183,6 +2183,10 @@ def archive_codex_homes(proposal, policy):
                    for item in binding["selectors"] if item["kind"] == "directory"}
     content = policy["content"]
     homes = inventoried | {base.path(value) for value in content.get("codex_homes", ())}
+    # The retired snapshot producer mirrored absolute source paths under this
+    # root. Apply the same operational-state policy to those exact mirrors.
+    snapshot_root = Path("/var/lib/gway-backup/sqlite-snapshots")
+    homes.update(snapshot_root / home.relative_to("/") for home in tuple(homes))
     durable = {base.path(item["path"]) for binding in bindings if binding["id"] not in roles
                for item in binding["selectors"]}
     # The old profiles listed the exact two discovery roots as includes.
