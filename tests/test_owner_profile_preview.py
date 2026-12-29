@@ -763,10 +763,13 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         import copy
         import sqlite3
         import time
-        configured = "/var/lib/test-configurable-codex-home"
+        configured = "/repos/kindle-postbox/profile-runtime"
+        legacy = sorted(item["path"] for row in proposal["template"]["selection"]["bindings"]
+                        if row["id"] in ("codex-primary", "codex-agent") for item in row["selectors"])
         settings = dict(exclusions=[], mutable_files=[], runtime_ipc=[], swap=[],
-                        codex_homes=[configured],
-                        codex_preserve=[configured+"/worktrees", configured+"/CONTEXT.md"],
+                        codex_homes=[configured, *legacy],
+                        codex_preserve=[configured+"/worktrees", configured+"/CONTEXT.md",
+                                        *(home+"/worktrees" for home in legacy)],
                         max_bytes=32*1024**2, max_inodes=2000, retries=2)
         spec = composer.archive_base_spec(proposal, **settings)
         self.assertEqual(len(spec["native_sqlite"]), 2)
@@ -785,8 +788,11 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             path.mkdir(parents=True)
         operational = source / configured.lstrip("/")
         operational.mkdir(parents=True)
+        (operational.parent/"local-change.md").write_bytes(b"unpublished project change")
         broken = operational/"arbitrary-db-name"
-        broken.write_bytes(b"SQLite format 3\x00" + bytes(496))
+        with broken.open("wb") as handle:
+            handle.write(b"SQLite format 3\x00")
+            handle.truncate(64*1024**2)
         for suffix in ("-wal", "-shm", "-journal"):
             (operational/(broken.name+suffix)).write_bytes(b"excluded family")
         (operational/"auth.json").write_bytes(b"fixture runtime credentials")
@@ -929,7 +935,11 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertFalse((saved_home/"sessions").exists())
             self.assertEqual((saved_home/"CONTEXT.md").read_bytes(), b"persistent context")
             self.assertEqual((saved_home/"worktrees/project/unsaved.txt").read_bytes(), b"work in progress")
-            self.assertEqual(broken.stat().st_size, 512)
+            self.assertEqual(broken.stat().st_size, 64*1024**2)
+            self.assertLess(scan[-2]["bytes"], broken.stat().st_size)
+            self.assertEqual((saved_home.parent/"local-change.md").read_bytes(), b"unpublished project change")
+            for home in legacy:
+                self.assertFalse((dest/"root"/home.lstrip("/")).exists())
             self.assertEqual(calls, [True])
             saved_tmp = dest/"root/tmp"
             self.assertEqual(saved_tmp.stat().st_mode & 0o7777, 0o1777)
@@ -941,7 +951,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
                              {"volatile_contents_excluded":["/tmp/*"], "sockets_omitted":1,
                               "fifos_recreated":1,"runtime_fifos_omitted":1,"runtime_ipc_excluded":[],
-                              "codex_runtime_roots_excluded":1})
+                              "codex_runtime_roots_excluded":3})
             copied_fifo = (dest/"root/var/tmp/persistent-fifo").lstat()
             self.assertTrue(__import__("stat").S_ISFIFO(copied_fifo.st_mode))
             self.assertEqual(copied_fifo.st_mode & 0o777, 0o640)
@@ -1077,13 +1087,17 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         receiver = composer.installed
         proposal = {"template":{"selection":{"bindings":[
             {"id":"codex-primary", "selectors":[{"path":"/home/worker/.codex","kind":"directory"}]},
+            {"id":"codex-agent", "selectors":[{"path":"/home/worker/.local/share/agent/codex-home","kind":"directory"}]},
             {"id":"worktrees", "selectors":[{"path":"/srv/code","kind":"directory"}]},
         ]}}}
         policy = {"content":{"include":["/home/worker/.codex","/srv/project-runtime/CONTEXT.md"],
                              "codex_homes":["/srv/project-runtime"]}}
         homes, preserve = receiver.archive_codex_homes(proposal, policy)
-        self.assertEqual(homes, ["/home/worker/.codex", "/srv/project-runtime"])
-        self.assertEqual(preserve, ["/home/worker/.codex/worktrees", "/srv/project-runtime/CONTEXT.md",
+        self.assertEqual(homes, ["/home/worker/.codex", "/home/worker/.local/share/agent/codex-home",
+                                 "/srv/project-runtime"])
+        self.assertEqual(preserve, ["/home/worker/.codex/worktrees",
+                                    "/home/worker/.local/share/agent/codex-home/worktrees",
+                                    "/srv/project-runtime/CONTEXT.md",
                                     "/srv/project-runtime/worktrees"])
         policy["content"]["include"].append("/srv/project-runtime")
         with self.assertRaises(ValueError):

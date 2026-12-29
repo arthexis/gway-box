@@ -20,3 +20,15 @@ The source and copy filters use the same roots. Destination verification
 retains the exclusion and records the number of roots omitted. Space and inode
 requirements for the archive use the retained source inventory. Independent
 SQLite in application or AgentOps state remains eligible for normal capture.
+
+## Recovery checklist
+
+1. Verify the core node services and the restored durable files.
+2. Reprovision Codex configuration and credentials through the normal owner flow.
+3. Verify a fresh Codex/WLE observation separately. The owner can adopt their
+   normal session or configure the [optional read-only quota-display identity](https://github.com/arthexis/gway-agent-ops/blob/main/docs/quota-display-pacing.md#optional-owner-identity-for-the-display-reader-only).
+   The restored image does not supply an account session or cached quota state.
+
+The interactive home and the AgentOps-adopted home are distinct inventory
+roles. If a configured home sits inside a worktree, only that home's
+operational entries are excluded. The surrounding worktree remains in scope.

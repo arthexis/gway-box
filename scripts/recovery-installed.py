@@ -2134,7 +2134,7 @@ def archive_codex_homes(proposal, policy):
     durable = {base.path(item["path"]) for binding in bindings if binding["id"] not in roles
                for item in binding["selectors"]}
     # The old profiles listed the exact two discovery roots as includes.
-    # Explicit durable paths under them still require a profile correction.
+    # Retain any explicitly durable paths beneath those operational roots.
     durable.update(base.path(value) for value in content["include"] if base.path(value) not in inventoried)
     # Preserve normal Codex worktrees as well as explicitly selected durable leaves.
     _archive_check(not homes.intersection(durable))
