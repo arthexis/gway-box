@@ -1,0 +1,29 @@
+name: Isolated SQLite compatibility
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sqlite-isolated-lab.yml'
+      - 'tests/lab/isolated-sqlite/**'
+      - 'scripts/recovery-base.py'
+      - 'docs/recovery/isolated-sqlite.md'
+permissions:
+  contents: read
+jobs:
+  legacy-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: debian:12-slim
+    timeout-minutes: 15
+    steps:
+      - name: Install lab prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev binutils python3
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build verified SQLite and exercise the legacy Box capture
+        run: /bin/sh tests/lab/isolated-sqlite/check.sh
