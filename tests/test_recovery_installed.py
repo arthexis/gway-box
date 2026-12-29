@@ -751,6 +751,25 @@ class PrivateReadTests(unittest.TestCase):
 
 
 class AdmissionReceipts(unittest.TestCase):
+    def test_private_sqlite_omission_keeps_archive_incomplete(self):
+        import io
+        from contextlib import redirect_stdout
+        row = dict(resource="sensitive/db", status="omitted", reason="sqlite-shadow-integrity",
+                   stage="shadow-integrity", sqlite_code=11)
+        result = dict(status="partial", request_id="c"*32, databases=[row], restore_verified=False)
+        output = io.StringIO()
+        with patch.object(installed, "_pilot_execute", return_value=result), \
+             patch.object(installed.selected.supervisor, "write_receipt") as write, \
+             redirect_stdout(output):
+            self.assertEqual(installed.pilot_main(), 3)
+        receipt = write.call_args.args[2]
+        self.assertEqual(receipt["database_exceptions"], [row])
+        self.assertFalse(receipt["restore_verified"])
+        self.assertEqual(receipt["status"], "incomplete")
+        self.assertNotIn("sensitive", output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["reason"], "sqlite-shadow-integrity")
+
+
     def test_all_base_deferrals_have_fixed_redacted_reasons(self):
         import ast
         import inspect

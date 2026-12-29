@@ -255,17 +255,28 @@ def _sqlite(src, dst, guard, deadline):
             _copy_file(p, shadow/p.name, guard, deadline)
         require(family() == files and all(_stamp(p) == s for p,s in before.items()),
                 "native SQLite source set changed")
-        with closing(sqlite3.connect(shadow/src.name)) as inp, closing(sqlite3.connect(dst)) as out:
-            inp.execute("PRAGMA trusted_schema=OFF")
-            inp.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
-            out.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
-            require(inp.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
-                    "native SQLite source integrity failed")
-            inp.backup(out, pages=128, progress=lambda *_: _check(guard, deadline), sleep=.05)
-            require(out.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
-                    and out.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
-                    "native SQLite restored integrity failed")
-            out.commit()
+        stage = "shadow-open"
+        try:
+            with closing(sqlite3.connect(shadow/src.name)) as inp:
+                inp.execute("PRAGMA trusted_schema=OFF")
+                inp.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+                stage = "shadow-integrity"
+                require(inp.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
+                        "native SQLite source integrity failed")
+                stage = "destination-open"
+                with closing(sqlite3.connect(dst)) as out:
+                    out.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+                    stage = "backup"
+                    inp.backup(out, pages=128, progress=lambda *_: _check(guard, deadline), sleep=.05)
+                    stage = "destination-integrity"
+                    require(out.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+                            and out.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
+                            "native SQLite restored integrity failed")
+                    out.commit()
+                    stage = "close"
+        except (sqlite3.Error, Deferred) as error:
+            error.sqlite_stage = stage
+            raise
         require(family() == files and all(_stamp(p) == s for p,s in before.items()),
                 "native SQLite source changed during capture")
     require(not any(os.path.lexists(str(dst)+s) for s in ("-wal","-shm","-journal")),
@@ -403,12 +414,12 @@ def _package_closure(source_root, candidate_root, exclusions, guard, deadline):
     return True
 
 
-def _independent_databases(root, source, native, guard, deadline, resumed, record):
+def _independent_databases(root, source, native, guard, deadline, resumed, record, *, archive_only=False):
     """Only database-local read failures may omit a resource.
 
     SQLite works on a shadow and writes into a private temporary directory.
     Publish verified files only after all handles close. A failure in the
-    guard, cleanup, publication, storage, or integrity check always escapes.
+    guard, cleanup, publication, storage or destination integrity always escapes.
     """
     for rel in sorted(native):
         _check(guard,deadline)
@@ -435,10 +446,23 @@ def _independent_databases(root, source, native, guard, deadline, resumed, recor
                 # Separate missing live input from actual scratch exhaustion.
                 src.lstat()
                 _sqlite(src,tmp,checked,deadline)
-            except (FileNotFoundError,PermissionError,Deferred) as exc:
+            except (FileNotFoundError, PermissionError, Deferred, sqlite3.Error) as exc:
                 if guarding or exc.__context__ is not None:
                     raise
-                if isinstance(exc,OSError):
+                stage = getattr(exc, "sqlite_stage", None)
+                if stage is not None:
+                    exc.sqlite_resource = str(rel)
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    # Only a corrupt RAM shadow can be isolated before opening
+                    # any output. Never certify a partial archive for boot.
+                    if not (archive_only and stage == "shadow-integrity"
+                            and (code == sqlite3.SQLITE_CORRUPT or
+                                 exc.args == ("native SQLite source integrity failed",))):
+                        raise
+                    issue = {"reason":"sqlite-shadow-integrity", "stage":stage, "sqlite_code":code}
+                elif isinstance(exc, sqlite3.Error):
+                    raise
+                elif isinstance(exc,OSError):
                     if exc.filename not in {str(src)+suffix for suffix in ("","-wal","-shm","-journal")}:
                         raise
                     issue={"reason":"source-unavailable","errno":exc.errno,
@@ -1238,7 +1262,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     if on_target and progress is not None:
         progress.phase("database")
     record=[]
-    _independent_databases(root,source_root,native,guard,deadline,resumed,record)
+    _independent_databases(root,source_root,native,guard,deadline,resumed,record,archive_only=archive_only)
     if archive_only:
         for relative, (kind, original) in sorted(specials.items()):
             _check(guard, deadline)

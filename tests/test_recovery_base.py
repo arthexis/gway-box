@@ -325,6 +325,46 @@ else:
         self.assertFalse(list(self.parent.glob(".sqlite-*")))
         self.assertTrue((self.parent/"root/state/zzz.sqlite").is_file())
 
+    def test_corrupt_shadow_is_private_and_does_not_stop_independent_archive(self):
+        broken = self.source/"state/aaa.sqlite"
+        good = self.source/"state/active.sqlite"
+        shutil.copyfile(good, broken)
+        # Damage only the synthetic sqlite_schema root page type.
+        with broken.open("r+b") as stream:
+            stream.seek(100)
+            stream.write(bytes(1))
+        original = broken.read_bytes()
+        target = self.top/"archive"
+        (target/"state").mkdir(parents=True)
+        record = []
+        base._independent_databases(target, self.source, [Path("state/aaa.sqlite"),
+            Path("state/active.sqlite")], lambda:True, time.monotonic()+30, False, record,
+            archive_only=True)
+        self.assertEqual(record[0]["resource"], "state/aaa.sqlite")
+        self.assertEqual(record[0]["status"], "omitted")
+        self.assertEqual(record[0]["stage"], "shadow-integrity")
+        self.assertEqual(record[0]["sqlite_code"], sqlite3.SQLITE_CORRUPT)
+        self.assertEqual(record[1]["status"], "verified")
+        self.assertFalse((target/"state/aaa.sqlite").exists())
+        self.assertEqual(broken.read_bytes(), original)
+        with sqlite3.connect(target/"state/active.sqlite") as restored:
+            self.assertEqual(restored.execute("SELECT value FROM data").fetchone(), (42,))
+        with self.assertRaises(sqlite3.DatabaseError):
+            base._independent_databases(target, self.source, [Path("state/aaa.sqlite")],
+                lambda:True, time.monotonic()+30, False, [])
+
+    def test_archive_destination_corruption_is_fatal(self):
+        from unittest.mock import patch
+        target = self.top/"archive"
+        (target/"state").mkdir(parents=True)
+        error = sqlite3.DatabaseError("private")
+        error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+        error.sqlite_stage = "destination-integrity"
+        with patch.object(base, "_sqlite", side_effect=error), self.assertRaises(sqlite3.DatabaseError):
+            base._independent_databases(target, self.source, [Path("state/active.sqlite")],
+                lambda:True, time.monotonic()+30, False, [], archive_only=True)
+        self.assertFalse((target/"state/active.sqlite").exists())
+
     def test_hard_fault_stops_independent_capture(self):
         from unittest.mock import patch
         target=self.top/"private"
