@@ -231,6 +231,15 @@ def _copy_file(src, dst, guard, deadline):
     return before
 
 
+def _sqlite_schema_incompatible(error):
+    """Detect a schema rejected by the untrusted SQLite engine, including error 11."""
+    return (isinstance(error, sqlite3.Error)
+            and getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT)
+            and re.fullmatch(r"(?:malformed database schema \([^\r\n]*\) - )?"
+                             r"unsafe use of (?:jsonb?_[a-z0-9_]+|jsonb?)\(\)", str(error))
+            is not None)
+
+
 def _sqlite(src, dst, guard, deadline):
     # Capture the DB and its sidecars as a stable local set in RAM; SQLite
     # recovery never opens live source databases or creates source auxiliaries.
@@ -292,6 +301,7 @@ def _sqlite(src, dst, guard, deadline):
                 stage = "close"
         except (sqlite3.Error, Deferred) as error:
             error.sqlite_stage = stage
+            error.sqlite_schema_incompatible = _sqlite_schema_incompatible(error)
             raise
         require(family() == files and all(_stamp(p) == s for p,s in before.items()),
                 "native SQLite source changed during capture")
@@ -469,13 +479,17 @@ def _independent_databases(root, source, native, guard, deadline, resumed, recor
                 if stage is not None:
                     exc.sqlite_resource = str(rel)
                     code = getattr(exc, "sqlite_errorcode", None)
-                    # Only a corrupt RAM shadow can be isolated before opening
-                    # any output. Never certify a partial archive for boot.
-                    if not (archive_only and stage == "shadow-integrity"
-                            and (code == sqlite3.SQLITE_CORRUPT or
-                                 exc.args == ("native SQLite source integrity failed",))):
+                    incompatible = getattr(exc, "sqlite_schema_incompatible", False)
+                    if archive_only and incompatible and stage in (
+                            "shadow-open", "shadow-recovery", "shadow-integrity"):
+                        issue = {"reason":"sqlite-schema-engine-incompatible", "stage":stage,
+                                 "sqlite_version":sqlite3.sqlite_version}
+                    elif (archive_only and stage == "shadow-integrity"
+                          and (code == sqlite3.SQLITE_CORRUPT or
+                               exc.args == ("native SQLite source integrity failed",))):
+                        issue = {"reason":"sqlite-shadow-integrity", "stage":stage, "sqlite_code":code}
+                    else:
                         raise
-                    issue = {"reason":"sqlite-shadow-integrity", "stage":stage, "sqlite_code":code}
                 elif isinstance(exc, sqlite3.Error):
                     raise
                 elif isinstance(exc,OSError):
