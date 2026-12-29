@@ -1017,12 +1017,19 @@ RUNTIME_189 = {
 }
 
 
-def prior_review(draft, *, activity_upgrade=False, special_upgrade=False, temporary_upgrade=False, dedicated_upgrade=False, isolated_upgrade=False, archive_upgrade=False, proposal_release=False, system_release=False, on_demand_upgrade=False):
+def prior_review(draft, *, runtime_state_upgrade=False, activity_upgrade=False, special_upgrade=False, temporary_upgrade=False, dedicated_upgrade=False, isolated_upgrade=False, archive_upgrade=False, proposal_release=False, system_release=False, on_demand_upgrade=False):
     inventory, _, _, pins = source_inputs()
     order = [row["id"] for row in inventory["groups"]]
     _, _, _, manifest = runtime_inputs(order)
     require(PRIOR_RUNTIME.keys() <= manifest.keys())
     require(not (proposal_release and system_release))
+    if runtime_state_upgrade:
+        manifest.update({
+            "scripts/recovery-installed.py": "576e86ee06b63cf9c7f966bbddff33bbdbed3309ad89ee15211fc836982ac147",
+            "scripts/recovery-base.py": "38a2c23d365423171872ffd7dab6484482bf8970f8d39d67f21211ee43a171c6",
+            "docs/recovery/policy-v1.schema.json": "08b6aa6d42c9caa2ecd73d2221a61e93fc7bf81639a043dec01847d0d0648fde",
+        })
+        return dict(draft, source_sha256=digest(dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))))
     if activity_upgrade:
         manifest["scripts/recovery-installed.py"] = "b50787463bd5195222c747aefb39a241510fe80595644454e91a197a86eabe26"
         return dict(draft, source_sha256=digest(dict(pins, runtime_manifest_sha256=raw_hash(media.canonical(manifest)))))
@@ -1206,6 +1213,8 @@ def stage_dispatch_proposal(root, draft, local, existing, *, upgrading=False):
             old = dict(proposal, inputs_sha256=digest(prior_review(draft, special_upgrade=True)))
         if stored != private.encode_private(old):
             old = dict(proposal, inputs_sha256=digest(prior_review(draft, activity_upgrade=True)))
+        if stored != private.encode_private(old):
+            old = dict(proposal, inputs_sha256=digest(prior_review(draft, runtime_state_upgrade=True)))
         require(stored == private.encode_private(old))
         archive_sources(old)
     else:
@@ -1384,7 +1393,8 @@ def stage_owner_review(root):
                           private.encode_private(prior_review(draft, dedicated_upgrade=True)),
                           private.encode_private(prior_review(draft, temporary_upgrade=True)),
                           private.encode_private(prior_review(draft, special_upgrade=True)),
-                          private.encode_private(prior_review(draft, activity_upgrade=True))):
+                          private.encode_private(prior_review(draft, activity_upgrade=True)),
+                          private.encode_private(prior_review(draft, runtime_state_upgrade=True))):
             return status("owner-review-drift")
         require(not existing())
         return receipt("unchanged", draft, before)

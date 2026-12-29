@@ -763,7 +763,13 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         import copy
         import sqlite3
         import time
+        configured = "/repos/kindle-postbox/profile-runtime"
+        legacy = sorted(item["path"] for row in proposal["template"]["selection"]["bindings"]
+                        if row["id"] in ("codex-primary", "codex-agent") for item in row["selectors"])
         settings = dict(exclusions=[], mutable_files=[], runtime_ipc=[], swap=[],
+                        codex_homes=[configured, *legacy],
+                        codex_preserve=[configured+"/worktrees", configured+"/CONTEXT.md",
+                                        *(home+"/worktrees" for home in legacy)],
                         max_bytes=32*1024**2, max_inodes=2000, retries=2)
         spec = composer.archive_base_spec(proposal, **settings)
         self.assertEqual(len(spec["native_sqlite"]), 2)
@@ -780,7 +786,26 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         source, boot, dest = self.root/"fixture", self.root/"firmware", self.root/"assembly"
         for path in (source/"etc", boot, dest/"root", dest/"firmware"):
             path.mkdir(parents=True)
+        operational = source / configured.lstrip("/")
+        operational.mkdir(parents=True)
+        (operational.parent/"local-change.md").write_bytes(b"unpublished project change")
+        broken = operational/"arbitrary-db-name"
+        with broken.open("wb") as handle:
+            handle.write(b"SQLite format 3\x00")
+            handle.truncate(64*1024**2)
+        for suffix in ("-wal", "-shm", "-journal"):
+            (operational/(broken.name+suffix)).write_bytes(b"excluded family")
+        (operational/"auth.json").write_bytes(b"fixture runtime credentials")
+        (operational/"sessions").mkdir()
+        (operational/"sessions/thread.md").write_bytes(b"not durable")
+        (operational/"worktrees/project").mkdir(parents=True)
+        (operational/"worktrees/project/unsaved.txt").write_bytes(b"work in progress")
+        (operational/"CONTEXT.md").write_bytes(b"persistent context")
         (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\nPARTUUID=b /boot/firmware vfat defaults 0 2\n")
+        dpkg = source/"var/lib/dpkg"
+        (dpkg/"info").mkdir(parents=True)
+        (dpkg/"status").write_text("Package: fixture\nStatus: install ok installed\n")
+        (dpkg/"info/fixture.list").write_text("/etc/fstab\n")
         (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\n")
         (boot/"config.txt").write_text("cmdline=alternate.txt\n")
         with self.assertRaises(composer.runtime.assembly.base_capture.Deferred) as failure:
@@ -836,6 +861,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                         (path/"file").write_bytes(b"archive")
                     else:
                         path.write_bytes(b"fixture")
+            for home in legacy:
+                worktree = source/home.lstrip("/")/"worktrees/project"
+                worktree.mkdir(parents=True)
+                (worktree/"unpublished.txt").write_bytes(b"legacy worktree change")
             from unittest.mock import Mock
             enrollment = dict(schema_version=1, box_id="gway-001", model="fixture", reader_serial="test",
                 size_bytes=104857600, partitions=[
@@ -897,8 +926,31 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             finally:
                 os.close(persistent_fd)
             self.assertEqual(calls, [])
-            base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
-            result = copy_archive(prepare=prepare)
+            real_open = os.open
+            def deny_runtime_open(filename, flags, *args, **kwargs):
+                if isinstance(filename, (str, Path)):
+                    self.assertFalse(Path(filename).name.startswith(broken.name))
+                return real_open(filename, flags, *args, **kwargs)
+
+            with patch.object(base.os, "open", side_effect=deny_runtime_open):
+                scan, _ = base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
+                self.assertNotIn(Path(configured.lstrip("/"))/broken.name, scan[0])
+                self.assertGreater(scan[-2]["bytes"], 0)
+                result = copy_archive(prepare=prepare)
+            saved_home = dest/"root"/configured.lstrip("/")
+            self.assertFalse((saved_home / broken.name).exists())
+            self.assertFalse((saved_home/"auth.json").exists())
+            self.assertFalse((saved_home/"sessions").exists())
+            self.assertEqual((saved_home/"CONTEXT.md").read_bytes(), b"persistent context")
+            self.assertEqual((saved_home/"worktrees/project/unsaved.txt").read_bytes(), b"work in progress")
+            self.assertEqual(broken.stat().st_size, 64*1024**2)
+            self.assertLess(scan[-2]["bytes"], broken.stat().st_size)
+            self.assertEqual((saved_home.parent/"local-change.md").read_bytes(), b"unpublished project change")
+            for home in legacy:
+                restored = dest/"root"/home.lstrip("/")
+                self.assertFalse((restored/"file").exists())
+                self.assertEqual((restored/"worktrees/project/unpublished.txt").read_bytes(),
+                                 b"legacy worktree change")
             self.assertEqual(calls, [True])
             saved_tmp = dest/"root/tmp"
             self.assertEqual(saved_tmp.stat().st_mode & 0o7777, 0o1777)
@@ -909,7 +961,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual((dest/"root/var/tmp/retained").read_bytes(), b"persistent")
             self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
                              {"volatile_contents_excluded":["/tmp/*"], "sockets_omitted":1,
-                              "fifos_recreated":1,"runtime_fifos_omitted":1,"runtime_ipc_excluded":[]})
+                              "fifos_recreated":1,"runtime_fifos_omitted":1,"runtime_ipc_excluded":[],
+                              "codex_runtime_roots_excluded":3})
             copied_fifo = (dest/"root/var/tmp/persistent-fifo").lstat()
             self.assertTrue(__import__("stat").S_ISFIFO(copied_fifo.st_mode))
             self.assertEqual(copied_fifo.st_mode & 0o777, 0o640)
@@ -982,7 +1035,8 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 kw.update(source_root=source, source_firmware=boot)
                 return real_writer(*args, **kw)
             def layout(proposal, policy, target, review):
-                return (dict(review=review, enrollment=target, plan={"base_capture":spec}), [],
+                return (dict(review=review, enrollment=target, plan={"base_capture":spec},
+                             custody={"target_projection":{}}), [],
                         {k:v for k,v in settings.items() if k!="exclusions"})
             def mock(obj, name, **kwargs):
                 return stack.enter_context(patch.object(obj, name, **kwargs))
@@ -1000,6 +1054,11 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 kw.update(source_root=source, source_firmware=boot)
                 return real_scan(*args, **kw)
             mock(base, "prepare_archive_source", side_effect=local_scan)
+            real_closure = base.verify_source_closure
+            def local_closure(root, *args):
+                self.assertEqual(root, Path("/"))
+                return real_closure(source, *args)
+            mock(base, "verify_source_closure", side_effect=local_closure)
             mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
             packages = SimpleNamespace(recheck=lambda: {"root_package_lock_held":True})
             mock(receiver.coordinator.system, "hold_debian_packages", return_value=contextlib.nullcontext(packages))
@@ -1039,6 +1098,26 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             with self.assertRaises(ValueError):
                 receiver._pilot_execute()
             mounted.prepare_disposable.assert_called_once()
+
+    def test_private_policy_and_inventory_resolve_configurable_codex_home(self):
+        receiver = composer.installed
+        proposal = {"template":{"selection":{"bindings":[
+            {"id":"codex-primary", "selectors":[{"path":"/home/worker/.codex","kind":"directory"}]},
+            {"id":"codex-agent", "selectors":[{"path":"/home/worker/.local/share/agent/codex-home","kind":"directory"}]},
+            {"id":"worktrees", "selectors":[{"path":"/srv/code","kind":"directory"}]},
+        ]}}}
+        policy = {"content":{"include":["/home/worker/.codex","/srv/project-runtime/CONTEXT.md"],
+                             "codex_homes":["/srv/project-runtime"]}}
+        homes, preserve = receiver.archive_codex_homes(proposal, policy)
+        self.assertEqual(homes, ["/home/worker/.codex", "/home/worker/.local/share/agent/codex-home",
+                                 "/srv/project-runtime"])
+        self.assertEqual(preserve, ["/home/worker/.codex/worktrees",
+                                    "/home/worker/.local/share/agent/codex-home/worktrees",
+                                    "/srv/project-runtime/CONTEXT.md",
+                                    "/srv/project-runtime/worktrees"])
+        policy["content"]["include"].append("/srv/project-runtime")
+        with self.assertRaises(ValueError):
+            receiver.archive_codex_homes(proposal, policy)
 
     def test_archive_device_inputs_require_independent_identity(self):
         import test_recovery_media as fixture
