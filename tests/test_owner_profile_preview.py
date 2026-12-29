@@ -861,6 +861,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                         (path/"file").write_bytes(b"archive")
                     else:
                         path.write_bytes(b"fixture")
+            for home in legacy:
+                worktree = source/home.lstrip("/")/"worktrees/project"
+                worktree.mkdir(parents=True)
+                (worktree/"unpublished.txt").write_bytes(b"legacy worktree change")
             from unittest.mock import Mock
             enrollment = dict(schema_version=1, box_id="gway-001", model="fixture", reader_serial="test",
                 size_bytes=104857600, partitions=[
@@ -943,7 +947,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertLess(scan[-2]["bytes"], broken.stat().st_size)
             self.assertEqual((saved_home.parent/"local-change.md").read_bytes(), b"unpublished project change")
             for home in legacy:
-                self.assertFalse((dest/"root"/home.lstrip("/")).exists())
+                restored = dest/"root"/home.lstrip("/")
+                self.assertFalse((restored/"file").exists())
+                self.assertEqual((restored/"worktrees/project/unpublished.txt").read_bytes(),
+                                 b"legacy worktree change")
             self.assertEqual(calls, [True])
             saved_tmp = dest/"root/tmp"
             self.assertEqual(saved_tmp.stat().st_mode & 0o7777, 0o1777)
