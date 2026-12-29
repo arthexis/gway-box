@@ -2,9 +2,11 @@
 from contextlib import closing
 import importlib.util
 import sqlite3
+import os
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ID = ("2026-12-07 14:18:39 "
@@ -25,6 +27,16 @@ def main():
     with closing(sqlite3.connect(":memory:")) as check:
         assert check.execute("SELECT sqlite_source_id()").fetchone() == (SOURCE_ID,)
         assert check.execute("PRAGMA trusted_schema").fetchone() == (0,)
+
+    receiver_spec = importlib.util.spec_from_file_location(
+        "recovery_installed", ROOT / "scripts/recovery-installed.py")
+    receiver = importlib.util.module_from_spec(receiver_spec)
+    receiver_spec.loader.exec_module(receiver)
+    # Exercise the deployed writer's runtime admission with the real package.
+    # Only node identity is substituted in the disposable Debian environment.
+    with patch.object(receiver.socket, "gethostname", return_value="gway-001"), \
+         patch.dict(os.environ, {receiver.SQLITE_PROCESS_MARKER: SOURCE_ID}):
+        receiver._private_sqlite_entry()
 
     with tempfile.TemporaryDirectory(prefix="box-sqlite-lab-") as directory:
         work = Path(directory).resolve()
