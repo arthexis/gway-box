@@ -231,6 +231,15 @@ def _copy_file(src, dst, guard, deadline):
     return before
 
 
+def _sqlite_schema_incompatible(error):
+    """Detect a schema rejected by the untrusted SQLite engine, including error 11."""
+    return (isinstance(error, sqlite3.Error)
+            and getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT)
+            and re.fullmatch(r"(?:malformed database schema \([^\r\n]*\) - )?"
+                             r"unsafe use of (?:jsonb?_[a-z0-9_]+|jsonb?)\(\)", str(error))
+            is not None)
+
+
 def _sqlite(src, dst, guard, deadline):
     # Capture the DB and its sidecars as a stable local set in RAM; SQLite
     # recovery never opens live source databases or creates source auxiliaries.
@@ -292,6 +301,7 @@ def _sqlite(src, dst, guard, deadline):
                 stage = "close"
         except (sqlite3.Error, Deferred) as error:
             error.sqlite_stage = stage
+            error.sqlite_schema_incompatible = _sqlite_schema_incompatible(error)
             raise
         require(family() == files and all(_stamp(p) == s for p,s in before.items()),
                 "native SQLite source changed during capture")
@@ -469,13 +479,17 @@ def _independent_databases(root, source, native, guard, deadline, resumed, recor
                 if stage is not None:
                     exc.sqlite_resource = str(rel)
                     code = getattr(exc, "sqlite_errorcode", None)
-                    # Only a corrupt RAM shadow can be isolated before opening
-                    # any output. Never certify a partial archive for boot.
-                    if not (archive_only and stage == "shadow-integrity"
-                            and (code == sqlite3.SQLITE_CORRUPT or
-                                 exc.args == ("native SQLite source integrity failed",))):
+                    incompatible = getattr(exc, "sqlite_schema_incompatible", False)
+                    if archive_only and incompatible and stage in (
+                            "shadow-open", "shadow-recovery", "shadow-integrity"):
+                        issue = {"reason":"sqlite-schema-engine-incompatible", "stage":stage,
+                                 "sqlite_version":sqlite3.sqlite_version}
+                    elif (archive_only and stage == "shadow-integrity"
+                          and (code == sqlite3.SQLITE_CORRUPT or
+                               exc.args == ("native SQLite source integrity failed",))):
+                        issue = {"reason":"sqlite-shadow-integrity", "stage":stage, "sqlite_code":code}
+                    else:
                         raise
-                    issue = {"reason":"sqlite-shadow-integrity", "stage":stage, "sqlite_code":code}
                 elif isinstance(exc, sqlite3.Error):
                     raise
                 elif isinstance(exc,OSError):
@@ -1183,7 +1197,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if code:
             raise TransferFailure(code, verifying=True)
         raise Deferred("base source did not stabilize within reviewed retry bound")
+    phase_started = time.monotonic()
     copy(source_root,root,root_excluded,False)
+    root_copy_ms = int((time.monotonic() - phase_started) * 1000)
     if on_target and checkpoint is not None:
         sync_root(root)
         _check(guard,deadline)
@@ -1192,6 +1208,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         progress.phase("classify")
     # Reconcile the actual static payload: a new database introduced after
     # discovery must not slip through as an ordinary flat copy.
+    phase_started = time.monotonic()
     known=set(native)
     codex_links = scan_specials(root, guard)
     added=native-known
@@ -1218,11 +1235,14 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         known=set(native)
         codex_links = scan_specials(root, guard)
         require(native==known,"base SQLite inventory did not stabilize")
+    classify_ms = int((time.monotonic() - phase_started) * 1000)
     if "codex-links" in counts:
         counts["codex-links"] = codex_links
     if archive_only:
         firmware_excluded.add("cmdline.txt")
+    phase_started = time.monotonic()
     copy(source_firmware,firmware,firmware_excluded,True)
+    firmware_copy_ms = int((time.monotonic() - phase_started) * 1000)
     if on_target and checkpoint is not None:
         checkpoint.save("firmware")
     for rel in RUNTIME_DIRS:
@@ -1278,7 +1298,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     if on_target and progress is not None:
         progress.phase("database")
     record=[]
+    phase_started = time.monotonic()
     _independent_databases(root,source_root,native,guard,deadline,resumed,record,archive_only=archive_only)
+    phase_ms = dict(root_copy=root_copy_ms, destination_classify=classify_ms,
+                    firmware_copy=firmware_copy_ms,
+                    database_capture=int((time.monotonic()-phase_started)*1000))
     if archive_only:
         for relative, (kind, original) in sorted(specials.items()):
             _check(guard, deadline)
@@ -1325,11 +1349,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require(unit.read_bytes() == ARCHIVE_UNIT, "archive unit changed")
         else:
             return dict(status="partial", mutable_errors=errors, vanished_entries=vanished,
-                        databases=record, media_written=True, restore_verified=False)
+                        databases=record, media_written=True, restore_verified=False, phase_ms=phase_ms)
     _rewrite_boot(root,firmware,enrollment,source_identity, archive_line=boot_command if archive_only else None)
     verify_ipc(spec,source_root)
     _check(guard,deadline)
     if errors or any(row["status"]=="omitted" for row in record):
         return {"status":"partial","mutable_errors":errors,"vanished_entries":vanished,"databases":record,"media_written":on_target,"restore_verified":False}
     return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":on_target,
-            **({"archive_specials":archive_manifest(spec, counts)} if archive_only else {})}
+            **({"archive_specials":archive_manifest(spec, counts), "phase_ms":phase_ms} if archive_only else {})}

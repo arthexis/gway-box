@@ -1760,7 +1760,8 @@ def target_may_have_changed(exc):
 
 def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
-    reason = _reason(exc)
+    reason = ("installed-recovery-sqlite-schema-engine-incompatible"
+              if getattr(exc, "sqlite_schema_incompatible", False) else _reason(exc))
     stage = getattr(exc, "sqlite_stage", None)
     if stage in ("shadow-open", "shadow-recovery", "shadow-integrity", "destination-open", "backup",
                  "destination-integrity", "close"):
@@ -2811,7 +2812,11 @@ def pilot_main():
             summary.update(status="incomplete", omitted_databases=len(omitted))
             if any(row.get("reason") == "sqlite-shadow-integrity" for row in omitted):
                 summary["reason"] = "sqlite-shadow-integrity"
+            elif any(row.get("reason") == "sqlite-schema-engine-incompatible" for row in omitted):
+                summary["reason"] = "sqlite-schema-engine-incompatible"
         private = dict(summary)
+        if "phase_ms" in result:
+            private["phase_ms"] = result["phase_ms"]
         if omitted:
             private["database_exceptions"] = omitted
         selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", private)
@@ -2822,7 +2827,46 @@ def pilot_main():
         return 3
 
 
+SQLITE_LAUNCHER = Path("/opt/gway-box-sqlite/3.55.0/bin/python")
+SQLITE_LIBRARY = Path("/opt/gway-box-sqlite/3.55.0/lib/libsqlite3.so.0")
+SQLITE_SOURCE_ID = ("2026-12-07 14:18:39 "
+                    "c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985")
+SQLITE_PROCESS_MARKER = "GWAY_BOX_PRIVATE_SQLITE"
+
+
+def _private_sqlite_entry():
+    """Select the installed runtime before reading any live backup inputs."""
+    require(os.getresuid() == (0, 0, 0) and sys.flags.isolated and sys.dont_write_bytecode
+            and socket.gethostname().split(".")[0] == "gway-001", "run-authority-invalid")
+    for path in (SQLITE_LAUNCHER, SQLITE_LIBRARY):
+        for parent in reversed(path.parents):
+            s = parent.lstat()
+            require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022,
+                    "private-sqlite-runtime-invalid")
+        s = path.lstat()
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1 and not s.st_mode & 0o022,
+                "private-sqlite-runtime-invalid")
+    if os.environ.get(SQLITE_PROCESS_MARKER) != SQLITE_SOURCE_ID:
+        os.execve(SQLITE_LAUNCHER, [str(SQLITE_LAUNCHER), str(Path(__file__)), "--owner-once"],
+                  dict(os.environ, **{SQLITE_PROCESS_MARKER: SQLITE_SOURCE_ID}))
+    maps = Path("/proc/self/maps").read_text()
+    require(any(line.split(maxsplit=5)[-1] == str(SQLITE_LIBRARY) for line in maps.splitlines()),
+            "private-sqlite-runtime-invalid")
+    connection = sqlite3.connect(":memory:")
+    try:
+        require(connection.execute("SELECT sqlite_source_id()").fetchone() == (SQLITE_SOURCE_ID,)
+                and connection.execute("PRAGMA trusted_schema").fetchone() == (0,),
+                "private-sqlite-runtime-invalid")
+    finally:
+        connection.close()
+
+
 if __name__ == "__main__":
     if sys.argv[1:] != ["--owner-once"]:
         raise SystemExit(2)
+    try:
+        _private_sqlite_entry()
+    except (OSError, ValueError, sqlite3.Error):
+        print(json.dumps(dict(status="not-confirmed", reason="private-sqlite-runtime-invalid")))
+        raise SystemExit(3)
     raise SystemExit(pilot_main())
