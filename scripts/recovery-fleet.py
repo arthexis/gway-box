@@ -317,6 +317,47 @@ def _import_choices(directory, pin, node):
     return {key:dict(row,choice="include",present=False) for key,row in claims.items()}
 
 
+def _retire_absent(root, directory, node, args):
+    """Edit only the private, inert system selection. Never invent a fleet declaration."""
+    ensure(args.operation == "update" and not args.from_dispatch
+           and not any(getattr(args, choice) for choice in CHOICES), "retirement-only-update")
+    ensure(not any(os.path.lexists(directory / name)
+                   for name in (NODE_PROFILE, "recovery-dispatch.json", "recurring.draft.json")),
+           "ambiguous-profile")
+    receiver = load("recovery-installed")
+    target = directory / receiver.OWNER_PROPOSAL.name
+    prior = _local_bytes(target, private=True)
+    doc = decode(prior)
+    receiver.archive_sources(doc, root=root)
+    selection = doc["template"]["selection"]
+    plan = doc["template"]["plan"]
+    ensure(selection["box_id"] == node, "foreign-profile")
+    requested = set(args.retire_absent)
+    ensure(len(requested) == len(args.retire_absent), "duplicate-choice")
+    rows = selection["bindings"]
+    retired = selection.setdefault("retired", [])
+    ensure(requested <= {r["id"] for r in rows + retired}, "unknown-resource")
+    removing = [r for r in rows if r["id"] in requested]
+    retired.extend(removing)
+    selection["bindings"] = [r for r in rows if r["id"] not in requested]
+    plan["source_layout"] = [m for m in plan["source_layout"] if m["resource"] not in requested]
+    plan["native_sqlite"] = sorted(s["path"] for r in selection["bindings"]
+                                   for s in r["selectors"] if s["kind"] == "sqlite")
+    plan["selection_sha256"] = receiver.digest(selection)
+    doc["plan_sha256"] = receiver.digest(plan)
+    receiver.archive_sources(doc, root=root)
+    data = receiver.coordinator.supervisor.canonical_json(doc) if removing else prior
+    ensure(len(data) <= discovery.MIB, "profile-too-large")
+    pin = contract.digest((contract.digest(prior) + "\n").encode() + data)
+    result = dict(version=1, operation="update", box_id=node, changed=data != prior,
+                  status="preview" if removing else "unchanged", proposal_sha256=pin,
+                  resources={r["id"]: dict(choice="exclude", present=False) for r in retired},
+                  diff={r["id"]: dict(before=dict(choice="include"), after=dict(choice="exclude"))
+                        for r in removing}, provider_diff={}, retained=len(selection["bindings"]),
+                  plan_sha256=doc["plan_sha256"], backup_started=False, media_authorized=False)
+    return result, target, prior, data
+
+
 def proposal(root, args):
     etc = root/"etc"
     _trusted(etc,directory=True)
@@ -328,6 +369,8 @@ def proposal(root, args):
     ensure(re.fullmatch(r"gway-[0-9]{3}",node) and re.fullmatch(b"[a-f0-9]{32}",identity)
            and identity!=b"0"*32,"invalid-local-identity")
     machine = contract.digest(identity)
+    if getattr(args, "retire_absent", None):
+        return _retire_absent(root, directory, node, args)
     target = directory/NODE_PROFILE
     prior = _local_bytes(target,private=True) if os.path.lexists(target) else None
     ensure(prior is not None or args.operation=="init","run-profile-init-first")
@@ -420,6 +463,8 @@ def profile_cli(argv):
     for choice in CHOICES:
         parser.add_argument("--"+choice,action="append",default=[],metavar="RESOURCE",
                             help="Set a proposed resource disposition. Repeat for different resources.")
+    parser.add_argument("--retire-absent", action="append", default=[], metavar="RESOURCE",
+                        help="Update the private system profile after retiring an absent SQLite family or data directory.")
     parser.add_argument("--from-dispatch",metavar="SHA256",help="Import pinned private profile-import.json on init")
     parser.add_argument("--apply",metavar="SHA256",help="Apply only this exact reviewed proposal")
     parser.add_argument("-M","--no-mutate",action="store_true",help="Preview even with --apply")
