@@ -1760,7 +1760,8 @@ def target_may_have_changed(exc):
 
 def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
-    reason = _reason(exc)
+    reason = ("installed-recovery-sqlite-schema-engine-incompatible"
+              if getattr(exc, "sqlite_schema_incompatible", False) else _reason(exc))
     stage = getattr(exc, "sqlite_stage", None)
     if stage in ("shadow-open", "shadow-recovery", "shadow-integrity", "destination-open", "backup",
                  "destination-integrity", "close"):
@@ -2182,6 +2183,10 @@ def archive_codex_homes(proposal, policy):
                    for item in binding["selectors"] if item["kind"] == "directory"}
     content = policy["content"]
     homes = inventoried | {base.path(value) for value in content.get("codex_homes", ())}
+    # The retired snapshot producer mirrored absolute source paths under this
+    # root. Apply the same operational-state policy to those exact mirrors.
+    snapshot_root = Path("/var/lib/gway-backup/sqlite-snapshots")
+    homes.update(snapshot_root / home.relative_to("/") for home in tuple(homes))
     durable = {base.path(item["path"]) for binding in bindings if binding["id"] not in roles
                for item in binding["selectors"]}
     # The old profiles listed the exact two discovery roots as includes.
@@ -2807,6 +2812,8 @@ def pilot_main():
             summary.update(status="incomplete", omitted_databases=len(omitted))
             if any(row.get("reason") == "sqlite-shadow-integrity" for row in omitted):
                 summary["reason"] = "sqlite-shadow-integrity"
+            elif any(row.get("reason") == "sqlite-schema-engine-incompatible" for row in omitted):
+                summary["reason"] = "sqlite-schema-engine-incompatible"
         private = dict(summary)
         if "phase_ms" in result:
             private["phase_ms"] = result["phase_ms"]

@@ -1130,15 +1130,23 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             {"id":"codex-agent", "selectors":[{"path":"/home/worker/.local/share/agent/codex-home","kind":"directory"}]},
             {"id":"worktrees", "selectors":[{"path":"/srv/code","kind":"directory"}]},
         ]}}}
-        policy = {"content":{"include":["/home/worker/.codex","/srv/project-runtime/CONTEXT.md"],
+        policy = {"content":{"include":["/home/worker/.codex","/srv/project-runtime/CONTEXT.md",
+                                        "/var/lib/gway-backup/sqlite-snapshots/srv/project-runtime/OWNER.md"],
                              "codex_homes":["/srv/project-runtime"]}}
         homes, preserve = receiver.archive_codex_homes(proposal, policy)
         self.assertEqual(homes, ["/home/worker/.codex", "/home/worker/.local/share/agent/codex-home",
-                                 "/srv/project-runtime"])
+                                 "/srv/project-runtime",
+                                 "/var/lib/gway-backup/sqlite-snapshots/home/worker/.codex",
+                                 "/var/lib/gway-backup/sqlite-snapshots/home/worker/.local/share/agent/codex-home",
+                                 "/var/lib/gway-backup/sqlite-snapshots/srv/project-runtime"])
         self.assertEqual(preserve, ["/home/worker/.codex/worktrees",
                                     "/home/worker/.local/share/agent/codex-home/worktrees",
                                     "/srv/project-runtime/CONTEXT.md",
-                                    "/srv/project-runtime/worktrees"])
+                                    "/srv/project-runtime/worktrees",
+                                    "/var/lib/gway-backup/sqlite-snapshots/home/worker/.codex/worktrees",
+                                    "/var/lib/gway-backup/sqlite-snapshots/home/worker/.local/share/agent/codex-home/worktrees",
+                                    "/var/lib/gway-backup/sqlite-snapshots/srv/project-runtime/OWNER.md",
+                                    "/var/lib/gway-backup/sqlite-snapshots/srv/project-runtime/worktrees"])
         policy["content"]["include"].append("/srv/project-runtime")
         with self.assertRaises(ValueError):
             receiver.archive_codex_homes(proposal, policy)
