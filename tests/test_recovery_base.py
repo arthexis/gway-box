@@ -325,6 +325,31 @@ else:
         self.assertFalse(list(self.parent.glob(".sqlite-*")))
         self.assertTrue((self.parent/"root/state/zzz.sqlite").is_file())
 
+    def test_untrusted_json_constraint_survives_real_wal_snapshot(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        source = self.source/"state/JSON #1?.sqlite"
+        target = self.top/"destination #1?.sqlite"
+        connect = sqlite3.connect
+        with closing(connect(source)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE events(payload TEXT CHECK(json_valid(payload)))")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("INSERT INTO events VALUES ('{}')")
+            writer.commit()
+            wal = Path(str(source)+"-wal")
+            self.assertGreater(wal.stat().st_size, 0)
+            before = (source.read_bytes(), wal.read_bytes())
+            with patch.object(base.sqlite3, "connect", wraps=connect) as opened:
+                base._sqlite(source, target, lambda:True, time.monotonic()+30)
+            reads = [call.args[0] for call in opened.call_args_list if call.kwargs.get("uri")]
+            self.assertEqual(len(reads), 2)
+            self.assertTrue(all(uri.endswith("?mode=ro") for uri in reads))
+            self.assertEqual(before, (source.read_bytes(), wal.read_bytes()))
+            with closing(connect(target)) as restored:
+                self.assertEqual(restored.execute("SELECT count(*) FROM events").fetchone(), (1,))
+                self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
     def test_corrupt_shadow_is_private_and_does_not_stop_independent_archive(self):
         broken = self.source/"state/aaa.sqlite"
         good = self.source/"state/active.sqlite"

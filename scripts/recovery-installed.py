@@ -1762,7 +1762,7 @@ def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
     reason = _reason(exc)
     stage = getattr(exc, "sqlite_stage", None)
-    if stage in ("shadow-open", "shadow-integrity", "destination-open", "backup",
+    if stage in ("shadow-open", "shadow-recovery", "shadow-integrity", "destination-open", "backup",
                  "destination-integrity", "close"):
         reason += "-sqlite-stage-" + stage
     trace = exc.__traceback__

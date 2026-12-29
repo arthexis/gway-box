@@ -257,7 +257,19 @@ def _sqlite(src, dst, guard, deadline):
                 "native SQLite source set changed")
         stage = "shadow-open"
         try:
-            with closing(sqlite3.connect(shadow/src.name)) as inp:
+            database = shadow / src.name
+            # A hot rollback journal needs writable recovery on the disposable
+            # shadow. Reading the header lets the pager finish that work first.
+            if Path(str(database) + "-journal").exists():
+                stage = "shadow-recovery"
+                with closing(sqlite3.connect(database)) as recovery:
+                    recovery.execute("PRAGMA trusted_schema=OFF")
+                    recovery.execute("PRAGMA user_version").fetchone()
+            # SQLite 3.40 rejects valid json_valid() CHECK constraints when
+            # parsing a writable schema with trusted_schema disabled. mode=ro
+            # keeps the schema untrusted and still reads committed WAL frames.
+            stage = "shadow-open"
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as inp:
                 inp.execute("PRAGMA trusted_schema=OFF")
                 inp.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
                 stage = "shadow-integrity"
@@ -269,11 +281,15 @@ def _sqlite(src, dst, guard, deadline):
                     stage = "backup"
                     inp.backup(out, pages=128, progress=lambda *_: _check(guard, deadline), sleep=.05)
                     stage = "destination-integrity"
-                    require(out.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
-                            and out.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
+                    require(out.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
                             "native SQLite restored integrity failed")
                     out.commit()
-                    stage = "close"
+                with closing(sqlite3.connect(dst.as_uri() + "?mode=ro", uri=True)) as restored:
+                    restored.execute("PRAGMA trusted_schema=OFF")
+                    restored.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
+                    require(restored.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",),
+                            "native SQLite restored integrity failed")
+                stage = "close"
         except (sqlite3.Error, Deferred) as error:
             error.sqlite_stage = stage
             raise
