@@ -708,6 +708,23 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
     sidecars=("-wal","-shm","-journal")
     homes = tuple(map(Path, spec.get("codex_homes", ())))
     preserved = tuple(map(Path, spec.get("codex_preserve", ())))
+    home_paths = {home.relative_to("/") for home in homes}
+    preserved_paths = {item.relative_to("/") for item in preserved}
+    header_seconds = guard_seconds = 0.0
+
+    def check_inventory(current_guard):
+        nonlocal guard_seconds
+        started = time.monotonic()
+        try:
+            _check(current_guard, deadline)
+        finally:
+            guard_seconds += time.monotonic() - started
+
+    def record_deadline(error, stage, walk_seconds, family_seconds):
+        if archive_only and error.args == ("base capture deadline exceeded",):
+            error.source_plan_timing = (stage, *(int(seconds * 1000) for seconds in
+                (walk_seconds, header_seconds, guard_seconds, family_seconds)))
+
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
         item=source_root/path(p).relative_to("/")
@@ -722,12 +739,17 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
         # database payloads with arbitrary names.
         if info.st_size<16 or (info.st_size%512 and item.suffix.lower() not in (".db",".sqlite",".sqlite3")):
             return False
-        fd=os.open(item if parent_fd is None else item.name,
-                   os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC,dir_fd=parent_fd)
-        with os.fdopen(fd,"rb",buffering=0) as stream:
-            require(os.path.samestat(os.fstat(stream.fileno()),info),"base source identity changed")
-            os.posix_fadvise(fd,0,16,os.POSIX_FADV_RANDOM)
-            return stream.read(16)==b"SQLite format 3\0"
+        nonlocal header_seconds
+        started = time.monotonic()
+        try:
+            fd=os.open(item if parent_fd is None else item.name,
+                       os.O_RDONLY|os.O_NOFOLLOW|os.O_NOATIME|os.O_CLOEXEC,dir_fd=parent_fd)
+            with os.fdopen(fd,"rb",buffering=0) as stream:
+                require(os.path.samestat(os.fstat(stream.fileno()),info),"base source identity changed")
+                os.posix_fadvise(fd,0,16,os.POSIX_FADV_RANDOM)
+                return stream.read(16)==b"SQLite format 3\0"
+        finally:
+            header_seconds += time.monotonic() - started
     def verify_link(item,relative,parent_fd):
         target=os.readlink(item.name,dir_fd=parent_fd)
         # Lexical source namespace: never follow the live link.
@@ -760,7 +782,7 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
     def confirm_once(rel, ancestors):
         """Re-walk the live namespace only. Never infer absence from a failed open."""
         nonlocal vanished
-        _check(guard,deadline)
+        check_inventory(guard)
         flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY|os.O_CLOEXEC
         fd=os.open(source_root,flags)
         try:
@@ -818,12 +840,12 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
         codex_links = 0
         # Stream directory entries instead of retaining every filename in a
         # wide directory. Keep only pending directories and the SQLite set.
-        pending=[(src,(root_info,))]
+        pending=[(src,(root_info,),False)]
         while pending:
-            directory,chain=pending.pop()
+            directory,chain,filter_codex=pending.pop()
             relative=directory.relative_to(src)
             if time.monotonic()-last>=5:
-                _check(guard,deadline)
+                check_inventory(guard)
                 last=time.monotonic()
             require(time.monotonic()<deadline,"base capture deadline exceeded")
             try:
@@ -837,10 +859,15 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                 with os.scandir(fd) as entries:
                     for index,entry in enumerate(entries,1):
                         if index%256==0 and time.monotonic()-last>=5:
-                            _check(guard,deadline)
+                            check_inventory(guard)
                             last=time.monotonic()
                         rel=relative/entry.name
-                        if rel in exact or (homes and not _codex_visible(Path("/") / rel, homes, preserved)):
+                        if rel in exact:
+                            continue
+                        # Outside a Codex home, only its exact entry can start
+                        # filtering. A retained subtree needs no further checks.
+                        codex_entry = filter_codex or rel in home_paths
+                        if codex_entry and not _codex_visible(Path("/") / rel, homes, preserved):
                             continue
                         item=directory/entry.name
                         try:
@@ -854,7 +881,7 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                             source_entries += 1
                         if stat.S_ISDIR(info.st_mode):
                             if rel not in contents and info.st_dev==dev:
-                                pending.append((item,chain+(info,)))
+                                pending.append((item,chain+(info,),codex_entry and rel not in preserved_paths))
                             continue
                         if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
                             kind = ("socket" if stat.S_ISSOCK(info.st_mode) else
@@ -892,39 +919,50 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
             finally:
                 os.close(fd)
         return codex_links
-    codex_links = scan_specials(source_root)
-    counts = {kind: sum(row[0] == kind for row in specials.values())
-              for kind in ("socket", "fifo", "runtime-fifo", "device", "linked-fifo")}
-    if counts["device"] or counts["linked-fifo"]:
-        raise UnsupportedArchiveSpecials(counts)
-    if homes:
-        counts["codex-links"] = codex_links
-    root_excluded.update(map(str, specials))
-    for rel in native:
-        root_excluded.add(str(rel))
-        root_excluded.update(str(rel)+suffix for suffix in sidecars)
-    total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
-    _check(guard, deadline)
-    if archive_only:
-        require(total <= spec["max_bytes"],
-                "base allocation below reviewed bound")
+    walk_started = time.monotonic()
+    try:
+        codex_links = scan_specials(source_root)
+        counts = {kind: sum(row[0] == kind for row in specials.values())
+                  for kind in ("socket", "fifo", "runtime-fifo", "device", "linked-fifo")}
+        if counts["device"] or counts["linked-fifo"]:
+            raise UnsupportedArchiveSpecials(counts)
+        if homes:
+            counts["codex-links"] = codex_links
+        root_excluded.update(map(str, specials))
         for rel in native:
-            src = source_root/rel
-            info = src.lstat()
-            require(stat.S_ISREG(info.st_mode) and sqlite_header(src, info),
-                    "base SQLite inventory changed during copy")
-            size = info.st_size
-            for suffix in sidecars:
-                try:
-                    member = Path(str(src)+suffix).lstat()
-                except FileNotFoundError:
-                    continue
-                require(stat.S_ISREG(member.st_mode), "base SQLite inventory changed during copy")
-                size += member.st_size
-            family_bytes += size
-            require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
-                    "native SQLite shadow exceeds RAM bound")
-        _check(guard,deadline)
+            root_excluded.add(str(rel))
+            root_excluded.update(str(rel)+suffix for suffix in sidecars)
+        total-=sum(n for p,n in possible_sidecars.items() if str(p) in root_excluded)
+        check_inventory(guard)
+    except Deferred as error:
+        record_deadline(error, "walk", time.monotonic() - walk_started, 0)
+        raise
+    walk_seconds = time.monotonic() - walk_started
+    family_started = time.monotonic()
+    try:
+        if archive_only:
+            require(total <= spec["max_bytes"],
+                    "base allocation below reviewed bound")
+            for rel in native:
+                src = source_root/rel
+                info = src.lstat()
+                require(stat.S_ISREG(info.st_mode) and sqlite_header(src, info),
+                        "base SQLite inventory changed during copy")
+                size = info.st_size
+                for suffix in sidecars:
+                    try:
+                        member = Path(str(src)+suffix).lstat()
+                    except FileNotFoundError:
+                        continue
+                    require(stat.S_ISREG(member.st_mode), "base SQLite inventory changed during copy")
+                    size += member.st_size
+                family_bytes += size
+                require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
+                        "native SQLite shadow exceeds RAM bound")
+            check_inventory(guard)
+    except Deferred as error:
+        record_deadline(error, "families", walk_seconds, time.monotonic() - family_started)
+        raise
     return native, total, vanished, scan_specials, sqlite_header, specials, dict(bytes=total + family_bytes, entries=source_entries), counts
 
 

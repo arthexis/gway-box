@@ -771,6 +771,16 @@ class AdmissionReceipts(unittest.TestCase):
             self.assertRegex(reason,r"^installed-recovery-[a-z0-9-]+$")
             self.assertNotIn("unexpected",reason)
 
+    def test_only_valid_source_plan_timing_is_included_in_deadline_reason(self):
+        base = installed.coordinator.assembly.base_capture
+        error = base.Deferred("base capture deadline exceeded")
+        error.source_plan_timing = ("families", 539000, 215000, 6000, 2000)
+        self.assertEqual(installed.public_reason(error),
+            "installed-recovery-base-capture-deadline-exceeded-families"
+            "-walk-ms-539000-headers-ms-215000-guard-ms-6000-families-ms-2000")
+        error.source_plan_timing = ("/private/path", 1, 1, 1, 1)
+        self.assertEqual(installed.public_reason(error), "installed-recovery-base-capture-deadline-exceeded")
+
     def test_error_classes_exit_codes_and_pacing_are_private(self):
         c=installed.coordinator
         base=c.assembly.base_capture
