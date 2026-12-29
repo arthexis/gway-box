@@ -20,6 +20,9 @@ The source and copy filters use the same roots. Destination verification
 retains the exclusion and records the number of roots omitted. Space and inode
 requirements for the archive use the retained source inventory. Independent
 SQLite in application or AgentOps state remains eligible for normal capture.
+Symbolic links into excluded Codex state are archived as link text. Box does
+not follow them or archive their targets. The manifest counts those links.
+Reinstall Codex to regenerate any launcher targets before testing readiness.
 
 ## Recovery checklist
 

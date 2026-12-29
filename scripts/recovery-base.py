@@ -732,9 +732,11 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
         target=os.readlink(item.name,dir_fd=parent_fd)
         # Lexical source namespace: never follow the live link.
         value=Path(os.path.normpath("/"+str(relative.parent/target).lstrip("/"))).relative_to("/")
-        require(_codex_visible(Path("/") / value, homes, preserved)
-                and not any(value==p or p in value.parents for p in disposables),
+        require(not any(value==p or p in value.parents for p in disposables),
                 "retained symlink depends on an excluded disposition")
+        # The archive stores the link text. A Codex operational target is
+        # restored by provisioning and must never be followed or copied.
+        return not _codex_visible(Path("/") / value, homes, preserved)
     vanished=0
     required={path(p).relative_to("/") for name in ("native_sqlite","raw_sqlite_archives",
               "mutable_files","swap") for p in spec[name]}
@@ -813,6 +815,7 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
         exact={Path(p) for p in root_excluded if not p.endswith("/*")}
         contents={Path(p[:-2]) for p in root_excluded if p.endswith("/*")}
         last=0.0
+        codex_links = 0
         # Stream directory entries instead of retaining every filename in a
         # wide directory. Keep only pending directories and the SQLite set.
         pending=[(src,(root_info,))]
@@ -868,7 +871,8 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                             specials[rel] = kind, info
                             continue
                         try:
-                            if stat.S_ISLNK(info.st_mode):verify_link(item,rel,fd)
+                            if stat.S_ISLNK(info.st_mode) and verify_link(item,rel,fd):
+                                codex_links += 1
                             database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info,fd)
                         except FileNotFoundError:
                             if src!=source_root:
@@ -887,11 +891,14 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                             require(len(native)<=MAX_ITEMS,"native base SQLite count exceeds reviewed bound")
             finally:
                 os.close(fd)
-    scan_specials(source_root)
+        return codex_links
+    codex_links = scan_specials(source_root)
     counts = {kind: sum(row[0] == kind for row in specials.values())
               for kind in ("socket", "fifo", "runtime-fifo", "device", "linked-fifo")}
     if counts["device"] or counts["linked-fifo"]:
         raise UnsupportedArchiveSpecials(counts)
+    if homes:
+        counts["codex-links"] = codex_links
     root_excluded.update(map(str, specials))
     for rel in native:
         root_excluded.add(str(rel))
@@ -942,6 +949,7 @@ def archive_manifest(spec, counts):
                 runtime_ipc_excluded=spec["runtime_ipc"])
     if spec.get("codex_homes"):
         result["codex_runtime_roots_excluded"] = len(spec["codex_homes"])
+        result["codex_links_with_omitted_targets"] = counts["codex-links"]
     return result
 
 
@@ -961,12 +969,15 @@ def _archive_generated_exclusions(source_root):
             raw = original.read_bytes()
             if name == ARCHIVE_MANIFEST and raw != content:
                 prior = json.loads(raw)
-                require(type(prior) is dict and set(prior) - {"codex_runtime_roots_excluded"} == {
+                require(type(prior) is dict and set(prior) - {
+                    "codex_runtime_roots_excluded", "codex_links_with_omitted_targets"} == {
                     "volatile_contents_excluded", "sockets_omitted", "fifos_recreated",
                     "runtime_fifos_omitted", "runtime_ipc_excluded"}
                     and prior["volatile_contents_excluded"] == ARCHIVE_VOLATILE
                     and all(type(prior[k]) is int and 0 <= prior[k] <= MAX_ITEMS
                             for k in ("sockets_omitted", "fifos_recreated", "runtime_fifos_omitted"))
+                    and type(prior.get("codex_links_with_omitted_targets", 0)) is int
+                    and 0 <= prior.get("codex_links_with_omitted_targets", 0) <= 8_000_000
                     and type(prior.get("codex_runtime_roots_excluded", 0)) is int
                     and 0 <= prior.get("codex_runtime_roots_excluded", 0) <= 32
                     and type(prior["runtime_ipc_excluded"]) is list
@@ -1104,7 +1115,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     # Reconcile the actual static payload: a new database introduced after
     # discovery must not slip through as an ordinary flat copy.
     known=set(native)
-    scan_specials(root, guard)
+    codex_links = scan_specials(root, guard)
     added=native-known
     if added:
         for rel in added:
@@ -1127,8 +1138,10 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if not on_target:
             copy(source_root,root,root_excluded,False)
         known=set(native)
-        scan_specials(root, guard)
+        codex_links = scan_specials(root, guard)
         require(native==known,"base SQLite inventory did not stabilize")
+    if "codex-links" in counts:
+        counts["codex-links"] = codex_links
     if archive_only:
         firmware_excluded.add("cmdline.txt")
     copy(source_firmware,firmware,firmware_excluded,True)

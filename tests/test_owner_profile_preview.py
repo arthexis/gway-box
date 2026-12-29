@@ -865,6 +865,17 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 worktree = source/home.lstrip("/")/"worktrees/project"
                 worktree.mkdir(parents=True)
                 (worktree/"unpublished.txt").write_bytes(b"legacy worktree change")
+            absolute_alias = source/"home/worker/.local/bin/codex"
+            absolute_alias.parent.mkdir(parents=True)
+            alias_target = legacy[0]+"/packages/standalone/current/bin/codex"
+            absolute_alias.symlink_to(alias_target)
+            alias_payload = source/alias_target.lstrip("/")
+            alias_payload.parent.mkdir(parents=True)
+            alias_payload.write_bytes(b"regenerable executable")
+            relative_alias = operational.parent/"codex-context-reference"
+            relative_alias.symlink_to("profile-runtime/sessions/thread.md")
+            blocked_alias = operational.parent/"blocked-reference"
+            blocked_alias.symlink_to("/var/cache/reviewed-exclusion/item")
             from unittest.mock import Mock
             enrollment = dict(schema_version=1, box_id="gway-001", model="fixture", reader_serial="test",
                 size_bytes=104857600, partitions=[
@@ -910,6 +921,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             base = composer.runtime.assembly.base_capture
             inputs = dict(source_root=source, source_firmware=boot, parent=dest,
                           exclusions=[], guard=lambda:True, deadline=time.monotonic()+60)
+            with self.assertRaisesRegex(ValueError, "retained symlink depends on an excluded disposition"):
+                base.prepare_archive_source(owner.bundle["plan"]["base_capture"],
+                    **dict(inputs, exclusions=["/var/cache/reviewed-exclusion"]))
+            blocked_alias.unlink()
             os.mkfifo(persistent/"persistent-fifo")
             os.link(persistent/"persistent-fifo", persistent/"linked-fifo")
             with self.assertRaises(base.UnsupportedArchiveSpecials) as refused:
@@ -936,11 +951,17 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 scan, _ = base.prepare_archive_source(owner.bundle["plan"]["base_capture"], **inputs)
                 self.assertNotIn(Path(configured.lstrip("/"))/broken.name, scan[0])
                 self.assertGreater(scan[-2]["bytes"], 0)
+                self.assertEqual(scan[-1]["codex-links"], 2)
                 result = copy_archive(prepare=prepare)
             saved_home = dest/"root"/configured.lstrip("/")
             self.assertFalse((saved_home / broken.name).exists())
             self.assertFalse((saved_home/"auth.json").exists())
             self.assertFalse((saved_home/"sessions").exists())
+            self.assertEqual((dest/"root"/absolute_alias.relative_to(source)).readlink(), Path(alias_target))
+            self.assertFalse((dest/"root"/alias_payload.relative_to(source)).exists())
+            self.assertEqual(alias_payload.read_bytes(), b"regenerable executable")
+            self.assertEqual((saved_home.parent/relative_alias.name).readlink(),
+                             Path("profile-runtime/sessions/thread.md"))
             self.assertEqual((saved_home/"CONTEXT.md").read_bytes(), b"persistent context")
             self.assertEqual((saved_home/"worktrees/project/unsaved.txt").read_bytes(), b"work in progress")
             self.assertEqual(broken.stat().st_size, 64*1024**2)
@@ -962,7 +983,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual(json.loads((dest/"root/etc/gway-box/archive-manifest.json").read_bytes()),
                              {"volatile_contents_excluded":["/tmp/*"], "sockets_omitted":1,
                               "fifos_recreated":1,"runtime_fifos_omitted":1,"runtime_ipc_excluded":[],
-                              "codex_runtime_roots_excluded":3})
+                              "codex_runtime_roots_excluded":3,"codex_links_with_omitted_targets":2})
             copied_fifo = (dest/"root/var/tmp/persistent-fifo").lstat()
             self.assertTrue(__import__("stat").S_ISFIFO(copied_fifo.st_mode))
             self.assertEqual(copied_fifo.st_mode & 0o777, 0o640)
