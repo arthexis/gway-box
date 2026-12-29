@@ -1206,6 +1206,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 dict(path=path, kind="sqlite", device=12, inode=400+i)])
             local["native_sqlite"] += (path,)
             (self.root / path[1:]).parent.mkdir(parents=True)
+        media = self.root / "opt/legacy/app/media"
+        local["candidates"]["arthexis-state"] = dict(method="historical-media", sources=[
+            dict(path="/opt/legacy/app/media", kind="directory", device=12, inode=402)])
         original = composer.dispatch_proposal(draft, local)
         receiver = composer.installed
         file = self.directory / receiver.OWNER_PROPOSAL.name
@@ -1224,7 +1227,24 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertEqual(set(preview["diff"]), set(names))
         self.assertEqual(preview["retained"], 19)
         self.assertNotIn("/var/lib", json.dumps(preview))
+        names.append("arthexis-state")
+        args += ["--retire-absent", names[-1]]
+        run(args + ["--apply", preview["proposal_sha256"]], 2)
+        preview = run(args + ["-M"])
+        self.assertEqual(set(preview["diff"]), set(names))
+        self.assertEqual(preview["retained"], 18)
+        self.assertFalse(media.parent.exists())
         apply = args + ["--apply", preview["proposal_sha256"]]
+        media.mkdir(parents=True)
+        run(apply, 2)
+        media.rmdir()
+        media.symlink_to(self.root / "missing")
+        run(apply, 2)
+        media.unlink()
+        media.parent.rmdir()
+        media.parent.symlink_to(self.root / "nonexistent")
+        run(apply, 2)
+        media.parent.unlink()
         run(args + ["--retire-absent", "unknown"], 2)
         run(args + ["--retire-absent", "boot-root"], 2)
         run(args + ["--apply", "0"*64], 2)
@@ -1246,10 +1266,23 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         self.assertEqual(selection["bindings"], [r for r in original["template"]["selection"]["bindings"]
                                                  if r["id"] not in names])
         self.assertEqual(selection["omitted"], local["omitted"])
+        self.assertEqual(len(selection["omitted"]), 2)
+        self.assertEqual({r["id"] for r in selection["retired"]}, set(names))
+        self.assertEqual(len(selection["bindings"]), 18)
+        self.assertFalse(media.parent.exists())
+        self.assertFalse(set(names) & {r["resource"] for r in after["template"]["plan"]["source_layout"]})
         self.assertEqual(after["template"]["plan"]["restore_exceptions"], local["exceptions"])
         self.assertFalse(after["approved"] or after["media_authorized"])
         self.assertEqual(receiver.archive_sources(after, root=self.root)[1],
                          sorted(local["native_sqlite"][:2]))
+        media.mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            receiver.archive_sources(after, root=self.root)
+        run(args, 2)
+        media.rmdir()
+        # A sibling with a SQLite-looking suffix is unrelated to a directory.
+        media.with_name("media-wal").touch()
+        receiver.archive_sources(after, root=self.root)
         main.touch()
         with self.assertRaises(ValueError):
             receiver.archive_sources(after, root=self.root)

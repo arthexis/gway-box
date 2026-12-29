@@ -2086,7 +2086,7 @@ def archive_device_inputs(observation):
     return enrollment, source
 
 
-def _retired_databases(selection, root):
+def _retired_sources(selection, root):
     """Require complete absence. A symlink, inaccessible parent or orphan WAL is not absence."""
     retired = selection.get("retired", [])
     _archive_check(type(retired) is list)
@@ -2095,11 +2095,15 @@ def _retired_databases(selection, root):
         key = row["id"]
         _archive_check(key not in ids and key not in {"reports-warehouse", "kindle-state",
                        "worktrees", "boot-root", "node-identity", "codex-primary", "codex-agent"}
-                       and row["method"] == "native-sqlite" and row["selectors"])
+                       and row["selectors"])
+        kind = {"native-sqlite": "sqlite", "historical-media": "directory",
+                "retain-in-system-base": "directory"}.get(row["method"])
+        _archive_check(kind is not None)
+        suffixes = ("", "-wal", "-shm", "-journal") if kind == "sqlite" else ("",)
         ids.add(key)
         for src in row["selectors"]:
             path = coordinator.assembly.base_capture.path(src["path"])
-            _archive_check(src["kind"] == "sqlite" and path not in names)
+            _archive_check(src["kind"] == kind and path not in names)
             names.add(path)
             parent = root
             for part in path.parent.parts[1:]:
@@ -2110,12 +2114,12 @@ def _retired_databases(selection, root):
                     break
                 _archive_check(stat.S_ISDIR(info.st_mode) and info.st_dev == root.stat().st_dev)
             else:
-                for suffix in ("", "-wal", "-shm", "-journal"):
+                for suffix in suffixes:
                     try:
                         (parent / (path.name + suffix)).lstat()
                     except FileNotFoundError:
                         continue
-                    raise ValueError("retired SQLite family present")
+                    raise ValueError("retired resource present")
     return ids, names
 
 
@@ -2134,7 +2138,7 @@ def archive_sources(proposal, *, root=Path("/")):
             and plan["restore_exceptions"] == coordinator.card.REPORTS_WARNING
             and plan["initialize_cursor"] is False and plan["forwarding_enabled"] is False)
     by_id = {b["id"]: b for b in selection["bindings"]}
-    retired, absent_paths = _retired_databases(selection, root)
+    retired, absent_paths = _retired_sources(selection, root)
     # Account for the original inventory, without demanding destinations for retired rows.
     _archive_check(len(by_id) == len(selection["bindings"]) and retired.isdisjoint(by_id)
             and by_id.keys() | retired == PILOT_RESOURCES - PILOT_ABSENCES.keys())
@@ -2252,8 +2256,8 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
         if source == Path("/"):
             _archive_check(_archive_swap() == settings["swap"])
             _archive_absences()
-            _retired_databases(proposal["template"]["selection"], source)
-            _retired_databases(proposal["template"]["selection"], dest)
+            _retired_sources(proposal["template"]["selection"], source)
+            _retired_sources(proposal["template"]["selection"], dest)
         for row in proposal["template"]["selection"]["bindings"]:
             for entry in row["selectors"]:
                 if entry["path"] in homes and row["id"] in {"codex-primary", "codex-agent"}:

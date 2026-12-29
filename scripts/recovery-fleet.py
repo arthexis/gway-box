@@ -464,7 +464,7 @@ def profile_cli(argv):
         parser.add_argument("--"+choice,action="append",default=[],metavar="RESOURCE",
                             help="Set a proposed resource disposition. Repeat for different resources.")
     parser.add_argument("--retire-absent", action="append", default=[], metavar="RESOURCE",
-                        help="Update the private system profile after retiring a missing SQLite family.")
+                        help="Update the private system profile after retiring an absent SQLite family or data directory.")
     parser.add_argument("--from-dispatch",metavar="SHA256",help="Import pinned private profile-import.json on init")
     parser.add_argument("--apply",metavar="SHA256",help="Apply only this exact reviewed proposal")
     parser.add_argument("-M","--no-mutate",action="store_true",help="Preview even with --apply")
