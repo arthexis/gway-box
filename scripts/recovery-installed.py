@@ -1591,6 +1591,10 @@ _BASE_FAILURES = frozenset({
     "archive temporary directory is not a directory",
     "unknown prior archive artifact",
     "archive source plan outside archive",
+    "invalid Codex runtime roots",
+    "invalid durable selection inside Codex home",
+    "Codex runtime overlaps a typed capture resource",
+    "Codex runtime root is not a canonical directory",
     "archive special object inventory exceeded",
     "archive special parent changed",
     "archive fifo changed",
@@ -2118,7 +2122,28 @@ def archive_sources(proposal):
     return paths, sorted(native)
 
 
-def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
+def archive_codex_homes(proposal, policy):
+    """Bind regenerable homes to reviewed inventory and private profile data."""
+    bindings = proposal["template"]["selection"]["bindings"]
+    roles = {"codex-primary", "codex-agent"}
+    base = coordinator.assembly.base_capture
+    inventoried = {base.path(item["path"]) for binding in bindings if binding["id"] in roles
+                   for item in binding["selectors"] if item["kind"] == "directory"}
+    content = policy["content"]
+    homes = inventoried | {base.path(value) for value in content.get("codex_homes", ())}
+    durable = {base.path(item["path"]) for binding in bindings if binding["id"] not in roles
+               for item in binding["selectors"]}
+    # The old profiles listed the exact two discovery roots as includes.
+    # Explicit durable paths under them still require a profile correction.
+    durable.update(base.path(value) for value in content["include"] if base.path(value) not in inventoried)
+    # Preserve normal Codex worktrees as well as explicitly selected durable leaves.
+    _archive_check(not homes.intersection(durable))
+    preserve = {home / "worktrees" for home in homes}
+    preserve.update(item for item in durable if any(home in item.parents for home in homes))
+    return sorted(map(str, homes)), sorted(map(str, preserve))
+
+
+def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap, codex_homes=(), codex_preserve=(),
                       max_bytes, max_inodes, retries):
     """Use in-place base coverage. No selected overlays, raw DB archives or guesses."""
     paths, databases = archive_sources(proposal)
@@ -2132,11 +2157,15 @@ def archive_base_spec(proposal, *, exclusions, mutable_files, runtime_ipc, swap,
     for p in paths:
         _archive_check(not any(Path("/")/d == p or Path("/")/d in p.parents for d in base.RUNTIME_DIRS
                         if d != "boot/firmware"))
-    return base.validate(dict(schema_version=1, strategy="local-system-v1",
-                              native_sqlite=databases, raw_sqlite_archives=[],
-                              mutable_files=list(mutable_files), runtime_ipc=list(runtime_ipc),
-                              swap=list(swap), max_bytes=max_bytes, max_inodes=max_inodes,
-                              retries=retries))
+    spec = dict(schema_version=1, strategy="local-system-v1",
+                native_sqlite=databases, raw_sqlite_archives=[],
+                mutable_files=list(mutable_files), runtime_ipc=list(runtime_ipc),
+                swap=list(swap), max_bytes=max_bytes, max_inodes=max_inodes, retries=retries)
+    if codex_homes:
+        spec["codex_homes"] = list(codex_homes)
+        spec["codex_preserve"] = list(codex_preserve)
+    base.validate(spec)
+    return spec
 
 
 def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadline, enrollment,
@@ -2176,11 +2205,14 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
     _archive_check(active())
     def seal(root):
         _archive_check(root == dest and active())
+        homes = set(spec.get("codex_homes", ()))
         if source == Path("/"):
             _archive_check(_archive_swap() == settings["swap"])
             _archive_absences()
         for row in proposal["template"]["selection"]["bindings"]:
             for entry in row["selectors"]:
+                if entry["path"] in homes and row["id"] in {"codex-primary", "codex-agent"}:
+                    continue
                 rel = Path(entry["path"]).relative_to("/")
                 if rel == Path("boot/firmware/cmdline.txt"):
                     continue  # published only after the sealed root
@@ -2376,6 +2408,8 @@ def _archive_selection(proposal):
     archive_sources(proposal)
     for resource in proposal["template"]["selection"]["bindings"]:
         for item in resource["selectors"]:
+            if resource["id"] in {"codex-primary", "codex-agent"} and item["kind"] == "directory":
+                continue
             path = Path(item["path"])
             _archive_check(path.parent.resolve(strict=True) == path.parent)
             info = path.lstat()
@@ -2504,7 +2538,9 @@ def _archive_layout(proposal, policy, enrollment, review):
     projection = _archive_projection()
     usage = projection["root"]
     exclusions = sorted(str(p) for p in selected.reviewed_exclusions(policy))
+    homes, preserve = archive_codex_homes(proposal, policy)
     settings = dict(mutable_files=[], runtime_ipc=[], swap=_archive_swap(), retries=3,
+                    codex_homes=homes, codex_preserve=preserve,
                     max_bytes=usage["bytes"] + max(2**30, usage["bytes"]//8),
                     max_inodes=usage["entries"] + max(65536, usage["entries"]//8))
     spec = archive_base_spec(proposal, exclusions=exclusions, **settings)
@@ -2536,10 +2572,19 @@ def _archive_transfer(bundle, proposal, source, exclusions, settings, authority,
     media = authority(bundle, runtime=coordinator)
     pin = review["enrollment_sha256"]
     result = None
-    _archive_check(coordinator.assembly.base_capture.verify_source_closure(Path("/"), exclusions, check, deadline))
+    _archive_check(coordinator.assembly.base_capture.verify_source_closure(
+        Path("/"), [*exclusions, *settings.get("codex_homes", ())], check, deadline))
     source_plan = coordinator.assembly.base_capture.prepare_archive_source(
         bundle["plan"]["base_capture"], source_root=Path("/"), source_firmware=Path("/boot/firmware"),
         parent=attempt/"assembly", exclusions=exclusions, guard=check, deadline=deadline)
+    if settings.get("codex_homes"):
+        usage = source_plan[0][-2]
+        adjusted = dict(settings,
+                        max_bytes=usage["bytes"] + max(2**30, usage["bytes"]//8),
+                        max_inodes=usage["entries"] + max(65536, usage["entries"]//8))
+        settings = adjusted
+        bundle["plan"]["base_capture"] = archive_base_spec(proposal, exclusions=exclusions, **settings)
+        bundle["custody"]["target_projection"]["root"] = usage
     with media["hold_custody"](deadline, check) as custody:
         _pilot_target(custody.device, coordinator._observe(deadline))
         pins = dict(custody.recheck(), disposable_target=True, **{k:review[k] for k in

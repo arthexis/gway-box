@@ -146,6 +146,11 @@
           },
           "uniqueItems": true
         },
+        "codex_homes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^/"}
+        },
         "component_rules_review_required": {
           "const": true
         },

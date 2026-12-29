@@ -49,3 +49,7 @@ profile and inventory, opened system and release directories, policy, provider
 and exact standalone component bytes. It checks both modes when requested
 and returns a new schema 3 document for independent approval. It never
 issues a run authorization. The legacy composer remains specific to 001.
+
+## Codex operational homes
+
+Declare nonstandard local Codex homes in the private recovery policy. Use the [operational-state policy](codex-operational-state.md) for worktrees, explicitly persistent files and reproducible provisioning.

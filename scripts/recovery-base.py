@@ -68,7 +68,7 @@ def path(value):
 
 
 def validate(spec):
-    require(type(spec) is dict and set(spec) == {
+    require(type(spec) is dict and set(spec) - {"codex_homes", "codex_preserve"} == {
         "schema_version", "strategy", "native_sqlite", "raw_sqlite_archives", "mutable_files",
         "runtime_ipc", "swap", "retries", "max_bytes", "max_inodes"},
         "exact base capture policy required")
@@ -81,7 +81,22 @@ def validate(spec):
                 "invalid base capture resource list")
         for row in rows:
             path(row)
+    homes = spec.get("codex_homes", [])
+    require(type(homes) is list and len(homes) <= 32 and all(type(item) is str for item in homes) and len(set(homes)) == len(homes),
+            "invalid Codex runtime roots")
+    roots = [path(p) for p in homes]
+    require(all(len(home.parts) >= 3 and ".git" not in home.parts for home in roots)
+            and not any(a in b.parents for a in roots for b in roots if a != b),
+            "invalid Codex runtime roots")
+    preserve = spec.get("codex_preserve", [])
+    require(type(preserve) is list and len(preserve) <= MAX_ITEMS
+            and all(type(item) is str for item in preserve)
+            and len(set(preserve)) == len(preserve)
+            and all(any(home in path(item).parents for home in roots) for item in preserve),
+            "invalid durable selection inside Codex home")
     rows = [path(p) for name in ("native_sqlite", "raw_sqlite_archives", "mutable_files", "runtime_ipc", "swap") for p in spec[name]]
+    require(all(_codex_visible(row, roots, tuple(map(Path, preserve))) for row in rows),
+            "Codex runtime overlaps a typed capture resource")
     require(len(rows)<=MAX_ITEMS and sum(len(os.fsencode(p)) for p in rows)<=512*1024 and len(rows) == len(set(rows)) and not any(
         a != b and a in b.parents for a in rows for b in rows),
         "overlapping typed base capture resources")
@@ -553,6 +568,28 @@ def selected_databases(bindings):
                  if row["kind"] == "sqlite" or (binding["id"] == "csms" and row["id"] == "active-store"))
 
 
+def _codex_visible(absolute, homes, preserved):
+    if not any(home == absolute or home in absolute.parents for home in homes):
+        return True
+    return any(keep == absolute or keep in absolute.parents or absolute in keep.parents
+               for keep in preserved)
+
+
+def _codex_transfer_filters(spec):
+    retained = [Path(value).relative_to("/") for value in spec.get("codex_preserve", ())]
+    filters = []
+    for home in map(lambda value: Path(value).relative_to("/"), spec.get("codex_homes", ())):
+        branches = [branch for branch in retained if home in branch.parents]
+        ancestors = {parent for branch in branches for parent in branch.parents
+                     if parent == home or home in parent.parents}
+        filters.extend("--include=" + exact_pattern(str(parent)) + "/" for parent in sorted(ancestors))
+        filters.extend("--include=" + exact_pattern(str(branch)) + "/***" for branch in sorted(branches))
+        # A leaf can also be an explicitly selected persistent file.
+        filters.extend("--include=" + exact_pattern(str(branch)) for branch in sorted(branches))
+        filters.append("--exclude=" + exact_pattern(str(home)) + "/***")
+    return filters
+
+
 def capture_filters(spec, source_root, parent, exclusions, mappings, selected_sqlite):
     """Shared static capture boundaries, before live database discovery."""
     root_excluded={str(Path(p).relative_to("/")) for p in exclusions}
@@ -669,6 +706,8 @@ def retain_static(root, source, excludes, previous, guard, deadline):
 def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                    selected_sqlite, guard, deadline, on_target, archive_only):
     sidecars=("-wal","-shm","-journal")
+    homes = tuple(map(Path, spec.get("codex_homes", ())))
+    preserved = tuple(map(Path, spec.get("codex_preserve", ())))
     verify_ipc(spec,source_root)
     for p in spec["swap"]:
         item=source_root/path(p).relative_to("/")
@@ -693,7 +732,8 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
         target=os.readlink(item.name,dir_fd=parent_fd)
         # Lexical source namespace: never follow the live link.
         value=Path(os.path.normpath("/"+str(relative.parent/target).lstrip("/"))).relative_to("/")
-        require(not any(value==p or p in value.parents for p in disposables),
+        require(_codex_visible(Path("/") / value, homes, preserved)
+                and not any(value==p or p in value.parents for p in disposables),
                 "retained symlink depends on an excluded disposition")
     vanished=0
     required={path(p).relative_to("/") for name in ("native_sqlite","raw_sqlite_archives",
@@ -763,9 +803,11 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
     total=0
     links=set()
     possible_sidecars={}
+    source_entries = 0
+    family_bytes = 0
     specials = {}
     def scan_specials(src, guard=guard):
-        nonlocal total
+        nonlocal total, source_entries
         root_info=src.lstat()
         dev=root_info.st_dev
         exact={Path(p) for p in root_excluded if not p.endswith("/*")}
@@ -795,7 +837,8 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                             _check(guard,deadline)
                             last=time.monotonic()
                         rel=relative/entry.name
-                        if rel in exact:continue
+                        if rel in exact or (homes and not _codex_visible(Path("/") / rel, homes, preserved)):
+                            continue
                         item=directory/entry.name
                         try:
                             info=entry.stat(follow_symlinks=False)
@@ -804,6 +847,8 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                                 raise
                             confirm_missing(rel,chain)
                             continue
+                        if src == source_root:
+                            source_entries += 1
                         if stat.S_ISDIR(info.st_mode):
                             if rel not in contents and info.st_dev==dev:
                                 pending.append((item,chain+(info,)))
@@ -869,10 +914,11 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                     continue
                 require(stat.S_ISREG(member.st_mode), "base SQLite inventory changed during copy")
                 size += member.st_size
+            family_bytes += size
             require(size <= 512*1024**2 and shutil.disk_usage("/dev/shm").free >= size + 16*1024**2,
                     "native SQLite shadow exceeds RAM bound")
         _check(guard,deadline)
-    return native, total, vanished, scan_specials, sqlite_header, specials, counts
+    return native, total, vanished, scan_specials, sqlite_header, specials, dict(bytes=total + family_bytes, entries=source_entries), counts
 
 
 def _same_special(source, relative, kind, original):
@@ -890,10 +936,13 @@ def _same_special(source, relative, kind, original):
 
 
 def archive_manifest(spec, counts):
-    return dict(volatile_contents_excluded=ARCHIVE_VOLATILE,
+    result = dict(volatile_contents_excluded=ARCHIVE_VOLATILE,
                 sockets_omitted=counts["socket"], fifos_recreated=counts["fifo"],
                 runtime_fifos_omitted=counts["runtime-fifo"],
                 runtime_ipc_excluded=spec["runtime_ipc"])
+    if spec.get("codex_homes"):
+        result["codex_runtime_roots_excluded"] = len(spec["codex_homes"])
+    return result
 
 
 def _archive_generated_exclusions(source_root):
@@ -912,12 +961,14 @@ def _archive_generated_exclusions(source_root):
             raw = original.read_bytes()
             if name == ARCHIVE_MANIFEST and raw != content:
                 prior = json.loads(raw)
-                require(type(prior) is dict and set(prior) == {
+                require(type(prior) is dict and set(prior) - {"codex_runtime_roots_excluded"} == {
                     "volatile_contents_excluded", "sockets_omitted", "fifos_recreated",
                     "runtime_fifos_omitted", "runtime_ipc_excluded"}
                     and prior["volatile_contents_excluded"] == ARCHIVE_VOLATILE
                     and all(type(prior[k]) is int and 0 <= prior[k] <= MAX_ITEMS
                             for k in ("sockets_omitted", "fifos_recreated", "runtime_fifos_omitted"))
+                    and type(prior.get("codex_runtime_roots_excluded", 0)) is int
+                    and 0 <= prior.get("codex_runtime_roots_excluded", 0) <= 32
                     and type(prior["runtime_ipc_excluded"]) is list
                     and len(prior["runtime_ipc_excluded"]) <= MAX_ITEMS,
                     "unknown prior archive artifact")
@@ -940,6 +991,11 @@ def prepare_archive_source(spec, *, source_root, source_firmware, parent, exclus
     tmp = source_root / "tmp"
     if os.path.lexists(tmp):
         require(stat.S_ISDIR(tmp.lstat().st_mode), "archive temporary directory is not a directory")
+    for name in spec.get("codex_homes", ()):
+        home = source_root / path(name).relative_to("/")
+        if os.path.lexists(home):
+            require(stat.S_ISDIR(home.lstat().st_mode) and home.resolve(strict=True) == home,
+                    "Codex runtime root is not a canonical directory")
     omit, _, disposables = capture_filters(spec, source_root, parent, exclusions, (), ())
     omit.update(_archive_generated_exclusions(source_root))
     return _discover_base(spec, source_root, omit, disposables, (), (), guard, deadline, True, True), omit
@@ -985,7 +1041,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                                      selected_sqlite, guard, deadline, on_target, archive_only), root_excluded
     else:
         require(archive_only, "archive source plan outside archive")
-    (native, total, vanished, scan_specials, sqlite_header, specials, counts), root_excluded = source_plan
+    (native, total, vanished, scan_specials, sqlite_header, specials, _, counts), root_excluded = source_plan
     sidecars = ("-wal", "-shm", "-journal")
     if prepare_archive is not None:
         for relative, (kind, original) in specials.items():
@@ -1006,6 +1062,8 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         filters=[]
         for p in sorted(omits):
             filters.append("--exclude="+(exact_pattern(p[:-2])+"/***" if p.endswith("/*") else exact_pattern(p)))
+        if not fat:
+            filters.extend(_codex_transfer_filters(spec))
         opts=["-rt" if fat else "-aHAXxS","--numeric-ids","--open-noatime","--no-devices","--no-specials",*filters]
         if on_target:
             if restarting and not fat:
@@ -1146,7 +1204,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
                 and boot_command == archive_command(source_firmware/"cmdline.txt"),
                 "archive command changed")
         if not errors and not any(r["status"] == "omitted" for r in record):
-            verify_package_closure(source_root, root, exclusions, guard, deadline)
+            verify_package_closure(source_root, root, [*exclusions, *spec.get("codex_homes", ())], guard, deadline)
             unit = root/"etc/systemd/system"/ARCHIVE_TARGET
             for directory in ("etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system",
                               "usr/local/lib/systemd/system"):
