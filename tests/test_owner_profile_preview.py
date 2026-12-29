@@ -1054,6 +1054,11 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
                 kw.update(source_root=source, source_firmware=boot)
                 return real_scan(*args, **kw)
             mock(base, "prepare_archive_source", side_effect=local_scan)
+            real_closure = base.verify_source_closure
+            def local_closure(root, *args):
+                self.assertEqual(root, Path("/"))
+                return real_closure(source, *args)
+            mock(base, "verify_source_closure", side_effect=local_closure)
             mock(receiver.systemd, "verify_legacy_inactive", return_value=True)
             packages = SimpleNamespace(recheck=lambda: {"root_package_lock_held":True})
             mock(receiver.coordinator.system, "hold_debian_packages", return_value=contextlib.nullcontext(packages))
