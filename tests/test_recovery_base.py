@@ -64,6 +64,49 @@ class BaseTests(unittest.TestCase):
                 enrollment=self.enrollment,source_identity=self.identity,guard=guard,
                 deadline=time.monotonic()+60,capture_pin="a"*64,runner=runner or self.copy_fixture)
 
+    def test_codex_path_checks_stay_inside_operational_roots(self):
+        from unittest.mock import patch
+
+        outside = self.source/"repository"
+        outside.mkdir()
+        for index in range(256):
+            (outside/f"ordinary-{index}").write_bytes(b"durable")
+        home = self.source/"home/configured-codex"
+        worktree = home/"worktrees"/"project"
+        worktree.mkdir(parents=True)
+        for index in range(64):
+            (worktree/f"pending-{index}").write_bytes(b"unpublished")
+        (home/"session.sqlite").write_bytes(b"SQLite format 3\x00")
+        spec = dict(self.spec, codex_homes=["/home/configured-codex"],
+                    codex_preserve=["/home/configured-codex/worktrees"])
+        with patch.object(base, "_codex_visible", wraps=base._codex_visible) as visible:
+            scan, _ = base.prepare_archive_source(
+                spec, source_root=self.source, source_firmware=self.fw, parent=self.parent,
+                exclusions=[], guard=lambda:True, deadline=time.monotonic()+60)
+        self.assertIn(Path("state/active.sqlite"), scan[0])
+        self.assertNotIn(Path("home/configured-codex/session.sqlite"), scan[0])
+        self.assertGreaterEqual(scan[-2]["entries"], 320)
+        inspected = [call.args[0] for call in visible.call_args_list]
+        self.assertTrue(inspected)
+        self.assertLess(len(inspected), 10)
+        self.assertNotIn(Path("/repository/ordinary-0"), inspected)
+        self.assertNotIn(Path("/home/configured-codex/worktrees/project/pending-0"), inspected)
+
+    def test_source_walk_timeout_records_only_bounded_timing(self):
+        from unittest.mock import patch
+
+        clock = [10.0]
+        def checked():
+            clock[0] += 2
+            return True
+
+        with patch.object(base.time, "monotonic", side_effect=lambda:clock[0]), \
+             self.assertRaisesRegex(base.Deferred, "base capture deadline exceeded") as refused:
+            base.prepare_archive_source(
+                self.spec, source_root=self.source, source_firmware=self.fw, parent=self.parent,
+                exclusions=[], guard=checked, deadline=11)
+        self.assertEqual(refused.exception.source_plan_timing, ("walk", 2000, 0, 2000, 0))
+
     def test_live_copy_group_pauses_until_revalidated(self):
         from unittest.mock import patch
         import subprocess

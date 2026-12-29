@@ -1864,7 +1864,14 @@ def _reason(exc):
         return "installed-recovery-rsync-"+action+"-exit-"+status
     if (isinstance(exc, ValueError) and len(exc.args) == 1 and type(exc.args[0]) is str
             and exc.args[0] in _BASE_FAILURES):
-        return "installed-recovery-"+exc.args[0].lower().replace("/", "-").replace(" ", "-")
+        reason = "installed-recovery-"+exc.args[0].lower().replace("/", "-").replace(" ", "-")
+        timing = getattr(exc, "source_plan_timing", None)
+        if (type(exc) is base.Deferred and exc.args[0] == "base capture deadline exceeded"
+                and type(timing) is tuple and len(timing) == 5 and type(timing[0]) is str
+                and timing[0] in ("walk", "families")
+                and all(type(ms) is int and 0 <= ms <= 86_400_000 for ms in timing[1:])):
+            reason += "-%s-walk-ms-%d-headers-ms-%d-guard-ms-%d-families-ms-%d" % timing
+        return reason
     reason = _failure_operation(exc)+"-"+_failure_kind(exc)
     component = False
     location = None
