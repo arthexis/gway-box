@@ -1,5 +1,6 @@
 name: Box private SQLite package
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/sqlite-package.yml'
@@ -60,3 +61,38 @@ jobs:
           name: box-sqlite-debian-12-${{ matrix.runner }}
           path: ${{ runner.temp }}/box-sqlite/
           if-no-files-found: error
+  release:
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'arthexis/gway-box' && github.ref == 'refs/heads/main' && github.actor == 'arthexis' && github.triggering_actor == 'arthexis'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: box-sqlite-debian-12-*
+          path: release
+          merge-multiple: true
+      - name: Publish the exact verified runtime packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release
+          package=gway-box-sqlite-3-55-0_3.55.0-1
+          arm="${package}_arm64.deb"
+          amd="${package}_amd64.deb"
+          sha256sum --strict --check "$arm.sha256" "$amd.sha256"
+          tag=box-sqlite-3.55.0-1
+          if gh release view "$tag" --json tagName >/dev/null; then
+            saved="$(mktemp -d)"
+            gh release download "$tag" --pattern '*.deb' --dir "$saved"
+            cmp "$arm" "$saved/$arm"
+            cmp "$amd" "$saved/$amd"
+          else
+            gh release create "$tag" "$arm" "$arm.sha256" "$amd" "$amd.sha256" \
+              --target "$GITHUB_SHA" --title "Private Box SQLite 3.55.0-1" \
+              --notes "Native Debian 12 packages verified by the Box package workflow."
+          fi
+          sha256sum "$arm" "$amd"
