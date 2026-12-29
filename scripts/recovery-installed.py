@@ -1761,6 +1761,10 @@ def target_may_have_changed(exc):
 def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
     reason = _reason(exc)
+    stage = getattr(exc, "sqlite_stage", None)
+    if stage in ("shadow-open", "shadow-recovery", "shadow-integrity", "destination-open", "backup",
+                 "destination-integrity", "close"):
+        reason += "-sqlite-stage-" + stage
     trace = exc.__traceback__
     while trace:
         frame = trace.tb_frame
@@ -2753,9 +2757,11 @@ def _pilot_execute():
             except Exception as exc:
                 request = record["request_id"]
                 if isinstance(request, str) and selected.REQUEST.fullmatch(request):
-                    selected.supervisor.write_receipt(PILOT_STATE, "terminal.json",
-                        dict(status="incomplete", request_id=request, reason=public_reason(exc),
-                             restore_verified=False, restore_exceptions=coordinator.card.REPORTS_WARNING))
+                    receipt = dict(status="incomplete", request_id=request, reason=public_reason(exc),
+                                   restore_verified=False, restore_exceptions=coordinator.card.REPORTS_WARNING)
+                    if hasattr(exc, "sqlite_resource"):
+                        receipt["sqlite_resource"] = exc.sqlite_resource
+                    selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", receipt)
                 raise
     pin = record["dispatch_sha256"]
     envelope, policy, provider = _installed_inputs(pin, "manual")
@@ -2795,7 +2801,16 @@ def pilot_main():
             summary["archive_specials"] = result["archive_specials"]
         if "volatile_contents_excluded" in result:
             summary["volatile_contents_excluded"] = result["volatile_contents_excluded"]
-        selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", summary)
+        omitted = [row for row in result.get("databases", ()) if row.get("status") == "omitted"]
+        if omitted:
+            complete = False
+            summary.update(status="incomplete", omitted_databases=len(omitted))
+            if any(row.get("reason") == "sqlite-shadow-integrity" for row in omitted):
+                summary["reason"] = "sqlite-shadow-integrity"
+        private = dict(summary)
+        if omitted:
+            private["database_exceptions"] = omitted
+        selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", private)
         print(json.dumps(summary))
         return 0 if complete else 3
     except Exception as exc:
