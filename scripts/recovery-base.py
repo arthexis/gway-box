@@ -873,7 +873,6 @@ def _discover_base(spec, source_root, root_excluded, disposables, mappings,
                         try:
                             if stat.S_ISLNK(info.st_mode) and verify_link(item,rel,fd):
                                 codex_links += 1
-                                require(codex_links <= MAX_ITEMS, "Codex link inventory exceeded")
                             database=stat.S_ISREG(info.st_mode) and rel not in archive and sqlite_header(item,info,fd)
                         except FileNotFoundError:
                             if src!=source_root:
@@ -978,7 +977,7 @@ def _archive_generated_exclusions(source_root):
                     and all(type(prior[k]) is int and 0 <= prior[k] <= MAX_ITEMS
                             for k in ("sockets_omitted", "fifos_recreated", "runtime_fifos_omitted"))
                     and type(prior.get("codex_links_with_omitted_targets", 0)) is int
-                    and 0 <= prior.get("codex_links_with_omitted_targets", 0) <= MAX_ITEMS
+                    and 0 <= prior.get("codex_links_with_omitted_targets", 0) <= 8_000_000
                     and type(prior.get("codex_runtime_roots_excluded", 0)) is int
                     and 0 <= prior.get("codex_runtime_roots_excluded", 0) <= 32
                     and type(prior["runtime_ipc_excluded"]) is list
