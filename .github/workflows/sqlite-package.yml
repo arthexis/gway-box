@@ -1,0 +1,62 @@
+name: Box private SQLite package
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sqlite-package.yml'
+      - 'packaging/sqlite/**'
+      - 'scripts/recovery-base.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sqlite-package.yml'
+      - 'packaging/sqlite/**'
+      - 'scripts/recovery-base.py'
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: debian:12-slim
+    timeout-minutes: 20
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev python3
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build reproducible packages against Debian 12
+        run: |
+          download="$(mktemp)"
+          curl --fail --silent --show-error --proto '=https' --tlsv1.2 --retry 2 --max-time 90 \
+            https://sqlite.org/2026/sqlite-amalgamation-3550000.zip --output "$download"
+          /usr/bin/python3 -IB packaging/sqlite/build.py "$download" "${RUNNER_TEMP}/box-sqlite"
+          /usr/bin/python3 -IB packaging/sqlite/build.py "$download" "${RUNNER_TEMP}/box-sqlite-repeat"
+          for package in "${RUNNER_TEMP}"/box-sqlite/*.deb; do
+            cmp "$package" "${RUNNER_TEMP}/box-sqlite-repeat/$(basename "$package")"
+          done
+      - name: Verify install, reinstall, capture and removal
+        run: |
+          python=/opt/gway-box-sqlite/3.55.0/bin/python
+          system_sqlite() {
+            /usr/bin/python3 -IB -c 'import sqlite3; print(sqlite3.sqlite_version)'
+          }
+          before="$(system_sqlite)"
+          dpkg -i "${RUNNER_TEMP}"/box-sqlite/*.deb
+          "$python" packaging/sqlite/probe.py
+          test "$(system_sqlite)" = "$before"
+          dpkg -i "${RUNNER_TEMP}"/box-sqlite/*.deb
+          "$python" packaging/sqlite/probe.py
+          dpkg --purge gway-box-sqlite-3-55-0
+          test ! -e "$python"
+          test "$(system_sqlite)" = "$before"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: box-sqlite-debian-12-${{ matrix.runner }}
+          path: ${{ runner.temp }}/box-sqlite/
+          if-no-files-found: error
