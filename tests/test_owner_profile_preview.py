@@ -802,6 +802,10 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         (operational/"worktrees/project/unsaved.txt").write_bytes(b"work in progress")
         (operational/"CONTEXT.md").write_bytes(b"persistent context")
         (source/"etc/fstab").write_text("PARTUUID=r / ext4 defaults 0 1\nPARTUUID=b /boot/firmware vfat defaults 0 2\n")
+        dpkg = source/"var/lib/dpkg"
+        (dpkg/"info").mkdir(parents=True)
+        (dpkg/"status").write_text("Package: fixture\nStatus: install ok installed\n")
+        (dpkg/"info/fixture.list").write_text("/etc/fstab\n")
         (boot/"cmdline.txt").write_text("root=PARTUUID=r rootwait\n")
         (boot/"config.txt").write_text("cmdline=alternate.txt\n")
         with self.assertRaises(composer.runtime.assembly.base_capture.Deferred) as failure:
