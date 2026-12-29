@@ -2808,6 +2808,8 @@ def pilot_main():
             if any(row.get("reason") == "sqlite-shadow-integrity" for row in omitted):
                 summary["reason"] = "sqlite-shadow-integrity"
         private = dict(summary)
+        if "phase_ms" in result:
+            private["phase_ms"] = result["phase_ms"]
         if omitted:
             private["database_exceptions"] = omitted
         selected.supervisor.write_receipt(PILOT_STATE, "terminal.json", private)

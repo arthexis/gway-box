@@ -1183,7 +1183,9 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         if code:
             raise TransferFailure(code, verifying=True)
         raise Deferred("base source did not stabilize within reviewed retry bound")
+    phase_started = time.monotonic()
     copy(source_root,root,root_excluded,False)
+    root_copy_ms = int((time.monotonic() - phase_started) * 1000)
     if on_target and checkpoint is not None:
         sync_root(root)
         _check(guard,deadline)
@@ -1192,6 +1194,7 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         progress.phase("classify")
     # Reconcile the actual static payload: a new database introduced after
     # discovery must not slip through as an ordinary flat copy.
+    phase_started = time.monotonic()
     known=set(native)
     codex_links = scan_specials(root, guard)
     added=native-known
@@ -1218,11 +1221,14 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
         known=set(native)
         codex_links = scan_specials(root, guard)
         require(native==known,"base SQLite inventory did not stabilize")
+    classify_ms = int((time.monotonic() - phase_started) * 1000)
     if "codex-links" in counts:
         counts["codex-links"] = codex_links
     if archive_only:
         firmware_excluded.add("cmdline.txt")
+    phase_started = time.monotonic()
     copy(source_firmware,firmware,firmware_excluded,True)
+    firmware_copy_ms = int((time.monotonic() - phase_started) * 1000)
     if on_target and checkpoint is not None:
         checkpoint.save("firmware")
     for rel in RUNTIME_DIRS:
@@ -1278,7 +1284,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
     if on_target and progress is not None:
         progress.phase("database")
     record=[]
+    phase_started = time.monotonic()
     _independent_databases(root,source_root,native,guard,deadline,resumed,record,archive_only=archive_only)
+    phase_ms = dict(root_copy=root_copy_ms, destination_classify=classify_ms,
+                    firmware_copy=firmware_copy_ms,
+                    database_capture=int((time.monotonic()-phase_started)*1000))
     if archive_only:
         for relative, (kind, original) in sorted(specials.items()):
             _check(guard, deadline)
@@ -1325,11 +1335,11 @@ def build(spec, *, root, firmware, source_root, source_firmware, exclusions, map
             require(unit.read_bytes() == ARCHIVE_UNIT, "archive unit changed")
         else:
             return dict(status="partial", mutable_errors=errors, vanished_entries=vanished,
-                        databases=record, media_written=True, restore_verified=False)
+                        databases=record, media_written=True, restore_verified=False, phase_ms=phase_ms)
     _rewrite_boot(root,firmware,enrollment,source_identity, archive_line=boot_command if archive_only else None)
     verify_ipc(spec,source_root)
     _check(guard,deadline)
     if errors or any(row["status"]=="omitted" for row in record):
         return {"status":"partial","mutable_errors":errors,"vanished_entries":vanished,"databases":record,"media_written":on_target,"restore_verified":False}
     return {"status":"base-generated","vanished_entries":vanished,"resumed":resumed,"source_untouched":True,"media_written":on_target,
-            **({"archive_specials":archive_manifest(spec, counts)} if archive_only else {})}
+            **({"archive_specials":archive_manifest(spec, counts), "phase_ms":phase_ms} if archive_only else {})}

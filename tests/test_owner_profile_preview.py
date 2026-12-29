@@ -1114,6 +1114,9 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             self.assertEqual((trial/"root/etc/systemd/system/gway-box-backup.timer").readlink(), Path("/dev/null"))
             terminal=json.loads((state/"terminal.json").read_bytes())
             self.assertEqual(terminal["status"],"pending-boot")
+            self.assertEqual(set(terminal["phase_ms"]),
+                             {"root_copy", "destination_classify", "firmware_copy", "database_capture"})
+            self.assertTrue(all(type(v) is int and v >= 0 for v in terminal["phase_ms"].values()))
             self.assertEqual(terminal["restore_exceptions"],card.REPORTS_WARNING)
             self.assertFalse(terminal["restore_verified"])
             with self.assertRaises(ValueError):
