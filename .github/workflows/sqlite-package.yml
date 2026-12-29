@@ -63,7 +63,7 @@ jobs:
           if-no-files-found: error
   release:
     needs: package
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'arthexis/gway-box' && github.ref == 'refs/heads/main' && github.actor == 'arthexis' && github.triggering_actor == 'arthexis'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'arthexis/gway-box' && github.ref == 'refs/heads/main' && github.actor == 'arthexis' && github.triggering_actor == 'arthexis'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
