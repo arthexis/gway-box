@@ -1169,8 +1169,7 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
             with patch.dict(second, partuuid="deadbeef-02"), self.assertRaises(ValueError):
                 receiver.archive_device_inputs(case.obs)
 
-    def test_effective_plan_no_phantom_destinations_or_approval(self):
-        import copy
+    def system_candidates(self):
         self.owner_inputs()
         draft = composer.owner_material(self.root)
         draft["comparison"]["additional_local_resources"] = 0
@@ -1196,6 +1195,69 @@ with patch.object(module, "stage_owner_review", isolated), patch("socket.gethost
         local = dict(candidates=candidates, omitted=absent, pending={}, admitted=False,
                      dispatch_created=False, native_sqlite=("/db/warehouse", "/var/lib/private/gway-fault-retention/faults.sqlite3"),
                      exceptions={"reports-cursors":"continuity-unknown-review-before-forwarding"})
+        return draft, local
+
+    def test_retire_missing_databases_through_profile_update(self):
+        draft, local = self.system_candidates()
+        names = ["arthexis-app", "arthexis-local"]
+        for i, key in enumerate(names):
+            path = "/var/lib/" + key + "/db.sqlite3"
+            local["candidates"][key] = dict(method="native-sqlite", sources=[
+                dict(path=path, kind="sqlite", device=12, inode=400+i)])
+            local["native_sqlite"] += (path,)
+            (self.root / path[1:]).parent.mkdir(parents=True)
+        original = composer.dispatch_proposal(draft, local)
+        receiver = composer.installed
+        file = self.directory / receiver.OWNER_PROPOSAL.name
+        file.write_bytes(receiver.coordinator.supervisor.canonical_json(original))
+        file.chmod(0o600)
+        before = file.read_bytes()
+        args = ["update", "-j", "--retire-absent", names[0], "--retire-absent", names[1]]
+
+        def run(options, code=0):
+            stream = io.StringIO()
+            with patch.object(fleet, "NODE_ROOT", self.root), contextlib.redirect_stdout(stream):
+                self.assertEqual(fleet.profile_cli(options), code)
+            return json.loads(stream.getvalue())
+
+        preview = run(args + ["-M"])
+        self.assertEqual(set(preview["diff"]), set(names))
+        self.assertEqual(preview["retained"], 19)
+        self.assertNotIn("/var/lib", json.dumps(preview))
+        apply = args + ["--apply", preview["proposal_sha256"]]
+        run(args + ["--retire-absent", "unknown"], 2)
+        run(args + ["--retire-absent", "boot-root"], 2)
+        run(args + ["--apply", "0"*64], 2)
+        main = self.root / "var/lib/arthexis-app/db.sqlite3"
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(str(main) + suffix)
+            path.touch()
+            run(apply, 2)
+            path.unlink()
+        main.symlink_to(self.root / "missing")
+        run(apply, 2)
+        main.unlink()
+        self.assertEqual(file.read_bytes(), before)
+        self.assertEqual(run(apply)["status"], "applied")
+        self.assertEqual(run(args)["status"], "unchanged")
+        self.assertFalse(self.profile.exists() or self.grant.exists())
+        after = json.loads(file.read_bytes())
+        selection = after["template"]["selection"]
+        self.assertEqual(selection["bindings"], [r for r in original["template"]["selection"]["bindings"]
+                                                 if r["id"] not in names])
+        self.assertEqual(selection["omitted"], local["omitted"])
+        self.assertEqual(after["template"]["plan"]["restore_exceptions"], local["exceptions"])
+        self.assertFalse(after["approved"] or after["media_authorized"])
+        self.assertEqual(receiver.archive_sources(after, root=self.root)[1],
+                         sorted(local["native_sqlite"][:2]))
+        main.touch()
+        with self.assertRaises(ValueError):
+            receiver.archive_sources(after, root=self.root)
+
+    def test_effective_plan_no_phantom_destinations_or_approval(self):
+        import copy
+        draft, local = self.system_candidates()
+        candidates, absent = local["candidates"], local["omitted"]
         proposal = composer.dispatch_proposal(draft, local)
         self.exercise_archive_copy(proposal)
         plan = proposal["template"]["plan"]

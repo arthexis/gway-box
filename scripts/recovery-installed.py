@@ -2086,7 +2086,40 @@ def archive_device_inputs(observation):
     return enrollment, source
 
 
-def archive_sources(proposal):
+def _retired_databases(selection, root):
+    """Require complete absence. A symlink, inaccessible parent or orphan WAL is not absence."""
+    retired = selection.get("retired", [])
+    _archive_check(type(retired) is list)
+    ids, names = set(), set()
+    for row in retired:
+        key = row["id"]
+        _archive_check(key not in ids and key not in {"reports-warehouse", "kindle-state",
+                       "worktrees", "boot-root", "node-identity", "codex-primary", "codex-agent"}
+                       and row["method"] == "native-sqlite" and row["selectors"])
+        ids.add(key)
+        for src in row["selectors"]:
+            path = coordinator.assembly.base_capture.path(src["path"])
+            _archive_check(src["kind"] == "sqlite" and path not in names)
+            names.add(path)
+            parent = root
+            for part in path.parent.parts[1:]:
+                parent = parent / part
+                try:
+                    info = parent.lstat()
+                except FileNotFoundError:
+                    break
+                _archive_check(stat.S_ISDIR(info.st_mode) and info.st_dev == root.stat().st_dev)
+            else:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    try:
+                        (parent / (path.name + suffix)).lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError("retired SQLite family present")
+    return ids, names
+
+
+def archive_sources(proposal, *, root=Path("/")):
     """Derive the existing base writer's inputs, never application replay proof."""
     _archive_check(proposal["schema_version"] == 3 and proposal["kind"] == "owner-dispatch-proposal"
             and proposal["modes"] == ["manual"] and all(proposal[k] is False for k in
@@ -2101,8 +2134,10 @@ def archive_sources(proposal):
             and plan["restore_exceptions"] == coordinator.card.REPORTS_WARNING
             and plan["initialize_cursor"] is False and plan["forwarding_enabled"] is False)
     by_id = {b["id"]: b for b in selection["bindings"]}
-    _archive_check(len(by_id) == len(selection["bindings"])
-            and by_id.keys() == PILOT_RESOURCES - PILOT_ABSENCES.keys())
+    retired, absent_paths = _retired_databases(selection, root)
+    # Account for the original inventory, without demanding destinations for retired rows.
+    _archive_check(len(by_id) == len(selection["bindings"]) and retired.isdisjoint(by_id)
+            and by_id.keys() | retired == PILOT_RESOURCES - PILOT_ABSENCES.keys())
     layout = {(r["resource"], r["source"]):r for r in plan["source_layout"]}
     _archive_check(len(layout) == len(plan["source_layout"]))
     native, paths, identities = set(), set(), set()
@@ -2120,7 +2155,8 @@ def archive_sources(proposal):
                     and row["destination"] == (path.name if firmware else str(path.relative_to("/"))))
             if src["kind"] == "sqlite":
                 native.add(str(path))
-    _archive_check(not layout and sorted(native) == plan["native_sqlite"])
+    _archive_check(not layout and sorted(native) == plan["native_sqlite"]
+                   and absent_paths.isdisjoint(paths))
     trees, = by_id["worktrees"]["selectors"]
     archive = Path(trees["path"]) / "kindle-postbox"
     _archive_check(by_id["kindle-state"]["method"] == "archive-only"
@@ -2216,6 +2252,8 @@ def write_admitted_archive(proposal, *, approved_digest, mounted, guard, deadlin
         if source == Path("/"):
             _archive_check(_archive_swap() == settings["swap"])
             _archive_absences()
+            _retired_databases(proposal["template"]["selection"], source)
+            _retired_databases(proposal["template"]["selection"], dest)
         for row in proposal["template"]["selection"]["bindings"]:
             for entry in row["selectors"]:
                 if entry["path"] in homes and row["id"] in {"codex-primary", "codex-agent"}:
