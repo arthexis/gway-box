@@ -350,6 +350,46 @@ else:
                 self.assertEqual(restored.execute("SELECT count(*) FROM events").fetchone(), (1,))
                 self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+    def test_untrusted_json_expression_index_is_verified_or_reported_as_incompatible(self):
+        from contextlib import closing
+        source = self.source/"state/expression.sqlite"
+        target = self.top/"archive"
+        (target/"state").mkdir(parents=True)
+        rel = Path("state/expression.sqlite")
+        with closing(sqlite3.connect(source)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE events(payload TEXT)")
+            writer.execute("CREATE INDEX by_kind ON events(json_extract(payload, '$.kind'))")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("INSERT INTO events VALUES (?)", ('{"kind":"new"}',))
+            writer.commit()
+            wal = Path(str(source)+"-wal")
+            self.assertGreater(wal.stat().st_size, 0)
+            before = source.read_bytes(), wal.read_bytes()
+            record = []
+            base._independent_databases(target, self.source, [rel, Path("state/active.sqlite")],
+                    lambda:True, time.monotonic()+30, False, record, archive_only=True)
+            self.assertEqual(record[0]["status"], "verified")
+            row = record[1]
+            if row["status"] == "omitted":
+                self.assertEqual(row["reason"], "sqlite-schema-engine-incompatible")
+                self.assertFalse((target/rel).exists())
+            else:
+                with closing(sqlite3.connect((target/rel).as_uri()+"?mode=ro", uri=True)) as restored:
+                    restored.execute("PRAGMA trusted_schema=OFF")
+                    self.assertEqual(restored.execute("SELECT count(*) FROM events").fetchone(), (1,))
+            self.assertEqual(before, (source.read_bytes(), wal.read_bytes()))
+
+    def test_sqlite_schema_error_is_distinct_from_page_corruption(self):
+        for message in ("unsafe use of json_extract()",
+                        "malformed database schema (private_index) - unsafe use of json_extract()"):
+            error = sqlite3.DatabaseError(message)
+            error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+            self.assertTrue(base._sqlite_schema_incompatible(error))
+        broken = sqlite3.DatabaseError("database disk image is malformed")
+        broken.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+        self.assertFalse(base._sqlite_schema_incompatible(broken))
+
     def test_corrupt_shadow_is_private_and_does_not_stop_independent_archive(self):
         broken = self.source/"state/aaa.sqlite"
         good = self.source/"state/active.sqlite"

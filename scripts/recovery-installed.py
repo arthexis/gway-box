@@ -1760,7 +1760,8 @@ def target_may_have_changed(exc):
 
 def public_reason(exc):
     """Only disclose fixed phase and reason tokens, never exception text."""
-    reason = _reason(exc)
+    reason = ("installed-recovery-sqlite-schema-engine-incompatible"
+              if getattr(exc, "sqlite_schema_incompatible", False) else _reason(exc))
     stage = getattr(exc, "sqlite_stage", None)
     if stage in ("shadow-open", "shadow-recovery", "shadow-integrity", "destination-open", "backup",
                  "destination-integrity", "close"):
@@ -2807,6 +2808,8 @@ def pilot_main():
             summary.update(status="incomplete", omitted_databases=len(omitted))
             if any(row.get("reason") == "sqlite-shadow-integrity" for row in omitted):
                 summary["reason"] = "sqlite-shadow-integrity"
+            elif any(row.get("reason") == "sqlite-schema-engine-incompatible" for row in omitted):
+                summary["reason"] = "sqlite-schema-engine-incompatible"
         private = dict(summary)
         if omitted:
             private["database_exceptions"] = omitted
