@@ -1,0 +1,9 @@
+# Isolated SQLite on Debian
+
+The lab downloads the official SQLite 3.46.1 source archive and verifies its pinned archive digest from the Bazel Central Registry and the official SQLite release SHA3-256 of the amalgamation. The probe verifies the linked SQLite source ID and runs the existing legacy Box SQLite capture on Debian Bookworm on x86_64 and ARM64. It covers untrusted schema, a JSON expression index, committed WAL, and rejection of a genuinely damaged page.
+
+The lab uses the platform dynamic loader with a private library path for one Python process. It does not modify the system SQLite package or export a loader environment to child services. Build and test happen in disposable CI workspaces. The result is compatibility evidence, not a releasable binary. The normal installer and runtime are unchanged.
+
+For a production package, pick a supported maintained upstream revision that passes the same fixtures. Build both architectures against the supported Debian baseline. Bind the library and launcher to the existing reviewed Box release closure, with installed path ownership and content checks. Verify source ID and isolation through the same entrypoints before activating a release. Keep the system library and non-Box processes unchanged. Use an already installed, verified engine for each operation and fail explicitly on missing or incompatible runtime.
+
+Validate the 22 Planet Aeon databases from the approved manifest before any backup. Verify the manifest digest and each database family identity. Reuse the native Box capture with the compatible runtime, one database at a time. Limit the private input shadow and output to available RAM, keep WAL and journal members, and destroy each test copy before the next family. Record resource ID, stage, elapsed time and outcome. Treat movement, insufficient RAM or an incompatible schema as pending. This exercise copies only the selected database families and never opens the backup media.
